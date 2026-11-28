@@ -74,6 +74,18 @@ it('both owners receive one bell when an owner approves her own work, with only 
   expect(serialized).not.toMatch(/\+9\d/);
 });
 
+it.each(['legacy', 'expanded'] as const)(
+  'a queued %s event is consumed and rings the owner bell',
+  async (eventShape) => {
+    const scope = await f.otherScope();
+    const prepared = await f.selfApproval({ scope, eventShape });
+    expect(await f.deliver(prepared.event)).toEqual({ delivered: true });
+    expect(await f.consumed(prepared.event.id)).toHaveLength(1);
+    expect(await f.notices(prepared.event.id)).toMatchObject([{ recipient_count: 1 }]);
+    expect(await f.bells(prepared.event.id)).toHaveLength(1);
+  },
+);
+
 it('the approving owner receives her own bell in a single-owner salon', async () => {
   const scope = await f.otherCompany();
   const owner = await companyMember(scope, 'owner');

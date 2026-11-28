@@ -20,6 +20,7 @@ import {
   discountApprovalNoticeRequested,
   discountApprovalRequested,
   discountApprovedByPerformer,
+  discountApprovedByPerformerConsumer,
   discountSelfApprovalNoticeRequested,
 } from './discount-approval-events.js';
 import {
@@ -32,6 +33,7 @@ import {
 const A = '01990000-0000-7000-8000-00000000000a';
 const B = '01990000-0000-7000-8000-00000000000b';
 const C = '01990000-0000-7000-8000-00000000000c';
+const D = '01990000-0000-7000-8000-00000000000d';
 const HASH = 'a'.repeat(64);
 const line = {
   service_id: A,
@@ -165,6 +167,23 @@ it('names the performer approval for the owner bell with distinct proposals only
   expect(discountApprovedByPerformer.safeParse(event).success).toBe(true);
   expect(discountApprovedByPerformer.safeParse({ ...event, proposals: [proposal, proposal] }).success).toBe(false);
   expect(discountApprovedByPerformer.safeParse({ ...event, decided_via: 'DEVICE' }).success).toBe(false);
+});
+
+it('reads the performer approval in the legacy shape and in the expanded one, and never in half', () => {
+  const proposal = { id: A, service_id: C, name_en: 'Colour', name_ar: 'صبغة', effective_bps: 3000 };
+  const legacy = {
+    schema_version: 1, business_id: B, branch_id: C, decided_by: A, decider_label_en: 'Heba', decider_label_ar: 'هبة',
+    decided_via: 'PIN', proposals: [proposal],
+  };
+  const expanded = { ...legacy, decision_id: D, decided_at: '2026-10-21T10:00:00.000Z' };
+  expect(discountApprovedByPerformerConsumer.safeParse(legacy).success).toBe(true);
+  expect(discountApprovedByPerformerConsumer.safeParse(expanded).success).toBe(true);
+  expect(discountApprovedByPerformerConsumer.safeParse({ ...legacy, decision_id: D }).success).toBe(false);
+  expect(discountApprovedByPerformerConsumer.safeParse({ ...legacy, decided_at: '2026-10-21T10:00:00.000Z' }).success).toBe(false);
+  expect(discountApprovedByPerformerConsumer.safeParse({ ...expanded, unknown_field: 'x' }).success).toBe(false);
+  expect(discountApprovedByPerformerConsumer.safeParse({ ...expanded, proposals: [proposal, proposal] }).success).toBe(false);
+  // عقد الكتابة يبقى على الشكل القديم وحده في مرحلة القارئ.
+  expect(discountApprovedByPerformer.safeParse(expanded).success).toBe(false);
 });
 
 it('lets a saved-line edit carry an approval like recording does (DA-Q5)', () => {
