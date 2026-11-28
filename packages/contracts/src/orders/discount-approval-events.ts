@@ -44,12 +44,13 @@ export const discountApprovalNoticeRequested = z.strictObject({
 }).meta({ id: 'DiscountApprovalNoticeRequested' });
 export type DiscountApprovalNoticeRequested = z.infer<typeof discountApprovalNoticeRequested>;
 
-/**
- * DA-Q3 (وليد، 2026-10-21؛ spec 057 D-19): حدث واحد لكل معاملة موافقة فيها مقترح واحد على الأقل approver_is_performer
- * (لقطة وقت الطلب ∪ الربط الحالي)؛ proposals هي المقترحات الموسومة فقط. الرفض والموافقة بلا وسم لا يُصدرانه.
- */
-export const discountApprovedByPerformer = z.strictObject({
-  schema_version: z.literal(1),
+/** سطر الموافقة الموسوم: لقطة الخدمة والنسبة وقت القرار؛ يُعاد استخدامه في عقد الكتابة وعقد القراءة. */
+const approvedProposal = z.strictObject({
+  id, ...serviceName.shape, effective_bps: z.number().int().min(1).max(10000),
+});
+
+/** حقول القرار المجمّدة: مكان القرار وتسمية الموافِق وقناته؛ مشتركة بين عقد الكتابة وعقد القراءة. */
+const decisionFields = {
   business_id: id,
   branch_id: id,
   decided_by: id,
@@ -57,12 +58,37 @@ export const discountApprovedByPerformer = z.strictObject({
   decider_label_en: z.string().min(1).max(255),
   decider_label_ar: z.string().min(1).max(255),
   decided_via: z.enum(['PIN', 'REMOTE']),
-  proposals: z.array(z.strictObject({
-    id, ...serviceName.shape, effective_bps: z.number().int().min(1).max(10000),
-  })).min(1).max(20),
+};
+
+/**
+ * DA-Q3 (وليد، 2026-10-21؛ spec 057 D-19): حدث واحد لكل معاملة موافقة فيها مقترح واحد على الأقل approver_is_performer
+ * (لقطة وقت الطلب ∪ الربط الحالي)؛ proposals هي المقترحات الموسومة فقط. الرفض والموافقة بلا وسم لا يُصدرانه.
+ * عقد الكتابة: الشكل القديم وحده، حتى لا يتغيّر ما ينشره الـ API في هذه المرحلة.
+ */
+export const discountApprovedByPerformer = z.strictObject({
+  schema_version: z.literal(1),
+  ...decisionFields,
+  proposals: z.array(approvedProposal).min(1).max(20),
 }).refine((event) => new Set(event.proposals.map((proposal) => proposal.id)).size === event.proposals.length)
   .meta({ id: 'DiscountApprovedByPerformer' });
 export type DiscountApprovedByPerformer = z.infer<typeof discountApprovedByPerformer>;
+
+/**
+ * قارئ حدث الموافقة في العامل: يقبل الشكل القديم بلا مفاتيح القرار، والشكل الموسّع الذي يضيف
+ * decision_id وdecided_at معًا، فرفض نصف الشكل ومعرّفًا مكررًا وحقلًا مجهولًا.
+ * عقد قراءةٍ لا يُسجَّل في OpenAPI: الكتابة في الـ API هي المرجع، وهذا العقد لا يغيّرها.
+ */
+export const discountApprovedByPerformerConsumer = z.strictObject({
+  schema_version: z.literal(1),
+  decision_id: id.optional(),
+  ...decisionFields,
+  decided_at: timestamp.optional(),
+  proposals: z.array(approvedProposal).min(1).max(20),
+}).refine((event) =>
+  new Set(event.proposals.map((proposal) => proposal.id)).size === event.proposals.length
+  && (event.decision_id === undefined) === (event.decided_at === undefined),
+);
+export type DiscountApprovedByPerformerConsumer = z.infer<typeof discountApprovedByPerformerConsumer>;
 
 /** جرس المالك (D-19) في مجموعات ≤ 100: كل عضوية owner نشطة تغطي الفرع، والموافِق غير مستبعد (ED-Q10). */
 export const discountSelfApprovalNoticeRequested = z.strictObject({

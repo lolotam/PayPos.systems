@@ -1,4 +1,4 @@
-import { discountApprovedByPerformer } from '@pospay/contracts';
+import { discountApprovedByPerformerConsumer } from '@pospay/contracts';
 import { appendOutboxEvent, type ClaimedEvent } from '@pospay/db';
 import { TENANT, USER } from '../../../../../../packages/db/test/tenancy-fixtures.ts';
 import { ORDER_IDS } from '../../../../../../packages/db/test/orders-fixture.ts';
@@ -29,6 +29,8 @@ export interface SelfApprovalSpec {
   readonly extraEventProposal?: boolean;
   readonly unknownId?: boolean;
   readonly malformed?: boolean;
+  /** شكل حمولة الحدث: القديم بلا مفاتيح القرار، أو الموسّع الذي يضيفها معًا. */
+  readonly eventShape?: 'legacy' | 'expanded';
 }
 
 interface StoredProposal {
@@ -51,7 +53,7 @@ export function selfApprovalData(context: DiscountApprovalContext) {
   return {
     selfApproval: (spec: SelfApprovalSpec = {}) => prepare(context, spec),
     noticeEvent: (prepared: PreparedSelfApproval): DiscountSelfApprovalNoticeEvent => {
-      const payload = discountApprovedByPerformer.parse(prepared.event.payload);
+      const payload = discountApprovedByPerformerConsumer.parse(prepared.event.payload);
       return {
         companyId: prepared.companyId,
         sourceEventId: prepared.event.id,
@@ -133,8 +135,12 @@ function eventPayload(
   }));
   const first = proposals[0];
   if (spec.extraEventProposal && first) proposals.push({ ...first, id: context.ids.newId() });
+  const decisionKeys = spec.eventShape === 'expanded'
+    ? { decision_id: context.ids.newId(), decided_at: context.at.toISOString() }
+    : {};
   return {
     schema_version: 1 as const,
+    ...decisionKeys,
     business_id: spec.eventBusiness ?? scope.business,
     branch_id: spec.eventBranch ?? scope.branch,
     decided_by: spec.eventDecidedBy ?? stored[0]?.decidedBy.userId ?? decidedBy.userId,
