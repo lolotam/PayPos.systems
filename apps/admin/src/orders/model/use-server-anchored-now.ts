@@ -72,19 +72,40 @@ export function useServerAnchoredValue<T>(
   return active.value;
 }
 
+interface PinnedInstant {
+  scopeKey: string;
+  reseedKey: unknown;
+  source: string;
+  sourceAt: number;
+  instant: string;
+}
+
 /**
- * يثبّت أول لحظة وصلها الخادم لنطاق معيّن، عشان مراقب جديد أو تغيير مسجّل أو رجوع التركيز ما يزيحش مرساة القراءات.
- * التثبيت بيتصفّر بتبديل النطاق بس؛ أي قراءة تانية من الخادم ما بتفكّشه.
+ * يثبّت لحظة الخادم لزيارة جارية، عشان مراقب جديد أو تغيير مسجّل أو رجوع التركيز ما يزيحش مرساة القراءات.
+ * التثبيت بيتصفّر بتبديل النطاق أو بطلب تثبيت جديد (زيارة جديدة، أو قراءة سياق موثوقة بعد رجوع اتصال حقيقي)؛
+ * التثبيت الجديد بياخد ساعة الخادم الحيّة: لحظة الخادم الأخيرة مضاف ليها الزمن المنقضي في المتصفح.
+ * القراءة العادية من الخادم (رجوع التركيز أو تغيير العضوية) ما بتفكّش التثبيت، بس بتحدّث نافذة ساعة المصدر بتاعتها.
  *
  * @param generatedAt اللحظة التي أنشأ عندها الخادم السياق
  * @param scopeKey    مفتاح النطاق؛ تغيّره بيعيد التثبيت من أول استجابة
+ * @param reseedKey   مفتاح طلب إعادة التثبيت؛ تغيّره بيعيد التثبيت من ساعة الخادم الحيّة
  * @returns اللحظة المثبّتة
  */
-export function usePinnedServerInstant(generatedAt: string, scopeKey: string): string {
-  const [pinned, setPinned] = useState(() => ({ scopeKey, instant: generatedAt }));
-  if (pinned.scopeKey !== scopeKey) {
-    setPinned({ scopeKey, instant: generatedAt });
-    return generatedAt;
+export function usePinnedServerInstant(generatedAt: string, scopeKey: string, reseedKey: unknown): string {
+  const [pinned, setPinned] = useState<PinnedInstant>(() => {
+    const sourceAt = performance.now();
+    return { scopeKey, reseedKey, source: generatedAt, sourceAt, instant: anchorInstant(generatedAt, sourceAt) };
+  });
+  let active = pinned;
+  const scopeChanged = pinned.scopeKey !== scopeKey;
+  const reseed = scopeChanged || !Object.is(pinned.reseedKey, reseedKey);
+  const sourceChanged = scopeChanged || pinned.source !== generatedAt;
+  if (sourceChanged || reseed) {
+    // اللحظة الجديدة من الخادم بتفتح نافذة ساعة جديدة؛ التثبيت نفسه ما بيتغيّرش إلا بطلب صريح.
+    const sourceAt = sourceChanged ? performance.now() : pinned.sourceAt;
+    active = { scopeKey, reseedKey, source: generatedAt, sourceAt,
+      instant: reseed ? anchorInstant(generatedAt, sourceAt) : pinned.instant };
+    setPinned(active);
   }
-  return pinned.instant;
+  return active.instant;
 }
