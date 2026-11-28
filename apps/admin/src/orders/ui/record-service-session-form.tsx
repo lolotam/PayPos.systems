@@ -7,13 +7,14 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useForm, useWatch, type UseFormReset, type UseFormReturn } from 'react-hook-form';
 import { useRevokeOwnRecording } from '../api/use-own-recordings';
 import type { SessionServiceScope } from '../api/use-session-services';
+import type { SessionPerformerAnchor } from '../api/use-session-performers';
 import type { ExpiredRecoveryProof, SessionAttemptJournal } from '../model/session-attempt-journal';
 import { createSessionDraft, type SessionDraftForm } from '../model/session-drafts';
 import { sessionLocalTime } from '../model/session-local-time';
 import { confirmExpiredRecording, leaveUnknownVisit, sessionLeaveFeedback, sessionResultFrozen, type RecoveryConfirmOutcome, type SessionFeedback, type SessionRecordingResult } from '../model/session-recording-result';
 import { reportSessionSubmitError } from '../model/session-submit-error';
 import type { SessionRecordingController } from '../model/use-session-recording';
-import { useServerAnchoredValue } from '../model/use-server-anchored-now';
+import { useServerAnchoredValue, usePinnedServerInstant } from '../model/use-server-anchored-now';
 import { useLocale } from '@/shared/locale/locale-context';
 import { changeSessionCustomer } from './record-service-session-customer';
 import { RecordVisitColumns } from './record-visit-columns';
@@ -174,6 +175,9 @@ export function RecordServiceSessionForm({ scope, context, online, recording, on
   const form = useForm<SessionDraftForm>({ defaultValues: seed });
   const { hideCustomer, hiddenPackageDraft, denyCustomer } = useCustomerDenial({ scope, result, recording, form, lastKnownCustomerId });
   const { occurredAt, packageOccurredAt, visitDate } = usePackageVisitWindow(context, form, savedAt);
+  const scopeKey = JSON.stringify([scope.companyId, scope.businessId, scope.branchId, scope.userId]);
+  const serverNow = usePinnedServerInstant(context.generated_at, scopeKey);
+  const anchor: SessionPerformerAnchor = { instant: serverNow, timeZone: context.business_timezone };
   useDraftReset(form.reset, result.drafts, savedAt);
   const rootError = form.formState.errors.root?.message;
   const unknownLeave = leaveFailure?.source === result ? leaveFailure.feedback : null;
@@ -192,7 +196,8 @@ export function RecordServiceSessionForm({ scope, context, online, recording, on
       </div> : <SessionTimeField context={context} disabled={locked} />}
       <SessionRecordingHeader scope={scope} disabled={!online || frozen} readOnly={membershipFixed} onLimitChange={onLimitChange} />
       <SessionDraftLines scope={scope} customerId={hideCustomer ? null : result.customerId} {...(occurredAt !== undefined ? { occurredAt } : {})}
-        {...(packageOccurredAt !== undefined ? { packageOccurredAt } : {})} visitDate={visitDate} disabled={!online || frozen || timeUnknown} />
+        {...(packageOccurredAt !== undefined ? { packageOccurredAt } : {})}
+        anchor={anchor} visitDate={visitDate} disabled={!online || frozen || timeUnknown} />
       <SessionRejectedLines result={result} onEdit={focusDraftPrice} scope={scope} online={online} />
       {rootError ? <p role="alert">{rootError}</p> : null}
       <SessionWriteFeedback result={result} onRefreshScope={onRefreshScope} {...(online && !editBusy ? { onReplay: () => { void recording.retry(); } } : {})}

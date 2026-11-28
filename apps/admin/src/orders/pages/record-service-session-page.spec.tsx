@@ -334,6 +334,33 @@ it('uses the saved visit time for the display and a later append', async () => {
   expect(performerInstant()).toBe(visitAt);
 });
 
+it('anchors the performers on the editor context and reads the recording context only for the editor and the recorder', async () => {
+  let contextCalls = 0;
+  state.get.mockImplementation((path: string) => {
+    if (String(path).endsWith('/recording-context')) {
+      contextCalls += 1;
+      // كل قراءة بعد الأولى بترجع لحظة تانية، فلو المؤدون قروا سيقهم لحالهم كانت مرساهم هتختلف عن لحظة المحرر.
+      return Promise.resolve({ data: contextCalls === 1 ? context : { ...context, generated_at: '2026-10-13T09:00:00.000Z' } });
+    }
+    return Promise.resolve({ data: { items: String(path).endsWith('/performer-options') ? [performer] : [service], next_cursor: null } });
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } } });
+  renderPage(scope, client);
+  await choosePerformer();
+  await waitFor(() => expect((screen.getByLabelText(t('en', 'serviceSessions.recorderMembership')) as HTMLSelectElement).value).toBe(id(8)));
+  // المؤدّي ظاهر ومختار، ومرساته لحظة المحرر نفسها.
+  expect((screen.getByLabelText(t('en', 'serviceSessions.performerNumber').replace('{n}', '1')) as HTMLSelectElement).value).toBe(id(6));
+  expect(performerInstant()).toBe(instant);
+  // مفيش قراءة سياق للمؤدين: سيق واحد للمحرر وواحد للمسجّل بس.
+  expect(contextReads()).toBe(2);
+  expect(state.get.mock.calls.filter((call) => String(call[0]).endsWith('/recording-context'))
+    .map((call) => (call[1] as { params: { query?: { recorder_membership_id?: string } } }).params.query?.recorder_membership_id))
+    .toEqual([undefined, id(8)]);
+  // وطلب المؤدين بيطلع مع قراءة سياق المسجّل، مش بعدها.
+  const order = state.get.mock.calls.map((call) => String(call[0]).split('/').at(-1));
+  expect(order.indexOf('performer-options')).toBeLessThan(order.lastIndexOf('recording-context'));
+});
+
 it('shows only the active locale for save, title and offline', async () => {
   for (const key of copyKeys) {
     expect(t('ar', key).length).toBeGreaterThan(0);

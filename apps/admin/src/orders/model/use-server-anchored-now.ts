@@ -71,3 +71,20 @@ export function useServerAnchoredValue<T>(
   }, [generatedAt]);
   return active.value;
 }
+
+/**
+ * يثبّت أول لحظة وصلها الخادم لنطاق معيّن، عشان مراقب جديد أو تغيير مسجّل أو رجوع التركيز ما يزيحش مرساة القراءات.
+ * التثبيت بيتصفّر بتبديل النطاق بس؛ أي قراءة تانية من الخادم ما بتفكّشه.
+ *
+ * @param generatedAt اللحظة التي أنشأ عندها الخادم السياق
+ * @param scopeKey    مفتاح النطاق؛ تغيّره بيعيد التثبيت من أول استجابة
+ * @returns اللحظة المثبّتة
+ */
+export function usePinnedServerInstant(generatedAt: string, scopeKey: string): string {
+  const [pinned, setPinned] = useState(() => ({ scopeKey, instant: generatedAt }));
+  if (pinned.scopeKey !== scopeKey) {
+    setPinned({ scopeKey, instant: generatedAt });
+    return generatedAt;
+  }
+  return pinned.instant;
+}
