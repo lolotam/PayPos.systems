@@ -161,8 +161,9 @@ it('passes the notifications consumer parser for both bells', () => {
 it('names the performer approval for the owner bell with distinct proposals only', () => {
   const proposal = { id: A, service_id: C, name_en: 'Colour', name_ar: 'صبغة', effective_bps: 3000 };
   const event = {
-    schema_version: 1, business_id: B, branch_id: C, decided_by: A, decider_label_en: 'Heba', decider_label_ar: 'هبة',
-    decided_via: 'PIN', proposals: [proposal],
+    schema_version: 1, decision_id: D, business_id: B, branch_id: C, decided_by: A,
+    decider_label_en: 'Heba', decider_label_ar: 'هبة', decided_via: 'PIN',
+    decided_at: '2026-10-21T10:00:00.000Z', proposals: [proposal],
   };
   expect(discountApprovedByPerformer.safeParse(event).success).toBe(true);
   expect(discountApprovedByPerformer.safeParse({ ...event, proposals: [proposal, proposal] }).success).toBe(false);
@@ -176,14 +177,27 @@ it('reads the performer approval in the legacy shape and in the expanded one, an
     decided_via: 'PIN', proposals: [proposal],
   };
   const expanded = { ...legacy, decision_id: D, decided_at: '2026-10-21T10:00:00.000Z' };
+  // الشكل القديم هو الصف المسجّل قبل مرحلة الكاتب، فالقارئ المتسامح ما بضيّعش صفاً في الطابور.
   expect(discountApprovedByPerformerConsumer.safeParse(legacy).success).toBe(true);
   expect(discountApprovedByPerformerConsumer.safeParse(expanded).success).toBe(true);
   expect(discountApprovedByPerformerConsumer.safeParse({ ...legacy, decision_id: D }).success).toBe(false);
   expect(discountApprovedByPerformerConsumer.safeParse({ ...legacy, decided_at: '2026-10-21T10:00:00.000Z' }).success).toBe(false);
   expect(discountApprovedByPerformerConsumer.safeParse({ ...expanded, unknown_field: 'x' }).success).toBe(false);
   expect(discountApprovedByPerformerConsumer.safeParse({ ...expanded, proposals: [proposal, proposal] }).success).toBe(false);
-  // عقد الكتابة يبقى على الشكل القديم وحده في مرحلة القارئ.
-  expect(discountApprovedByPerformer.safeParse(expanded).success).toBe(false);
+});
+
+it('writes the performer approval only in the expanded shape, so a reader never sees half a decision', () => {
+  const proposal = { id: A, service_id: C, name_en: 'Colour', name_ar: 'صبغة', effective_bps: 3000 };
+  const legacy = {
+    schema_version: 1, business_id: B, branch_id: C, decided_by: A, decider_label_en: 'Heba', decider_label_ar: 'هبة',
+    decided_via: 'PIN', proposals: [proposal],
+  };
+  const expanded = { ...legacy, decision_id: D, decided_at: '2026-10-21T10:00:00.000Z' };
+  expect(discountApprovedByPerformer.safeParse(expanded).success).toBe(true);
+  expect(discountApprovedByPerformer.safeParse(legacy).success).toBe(false);
+  expect(discountApprovedByPerformer.safeParse({ ...expanded, decision_id: undefined }).success).toBe(false);
+  expect(discountApprovedByPerformer.safeParse({ ...expanded, decided_at: undefined }).success).toBe(false);
+  expect(discountApprovedByPerformer.safeParse({ ...expanded, unknown_field: 'x' }).success).toBe(false);
 });
 
 it('lets a saved-line edit carry an approval like recording does (DA-Q5)', () => {
