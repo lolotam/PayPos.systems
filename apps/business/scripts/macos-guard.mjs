@@ -73,9 +73,9 @@ function finishedJobMinutes(job, cycleStart) {
 /** عدّ دقائق الـ macOS مع التحقق من سلامة كل الأوقات وإسقاط المهام المنتهية الصلاحية (#540، #617). */
 function countMacosMinutes(
   jobs,
-  { slots, timeoutMinutes, leaseMinutes = DEFAULT_LEASE_MINUTES, billingDay = 1, now, owner, run },
+  { slots, timeoutMinutes, leaseMinutes = DEFAULT_LEASE_MINUTES, now, owner, run },
 ) {
-  const cycleStart = cycleStartMs(now, billingDay);
+  const cycleStart = cycleStartMs(now);
   const heldRuns = new Set();
   let total = 0;
   for (const slot of slots) {
@@ -112,7 +112,6 @@ async function admitWithState({ io, config, slots, jobs, now, owner }) {
       slots,
       timeoutMinutes: config.timeoutMinutes,
       leaseMinutes: config.leaseMinutes,
-      billingDay: config.billingDay,
       now,
       owner,
       run: config.run,
@@ -144,7 +143,7 @@ async function admitWithState({ io, config, slots, jobs, now, owner }) {
 async function readAdmissionInputs(io, config, now) {
   // بنقرا الخانات قبل سجل التشغيل عشان شغلانة خلصت وحرّرت خانتها ما تقعش بين القراءتين (#540).
   const slots = await readSlots(io, config);
-  const jobs = await io.listMacosJobs({ now, billingDay: config.billingDay });
+  const jobs = await io.listMacosJobs({ now });
   return { slots, jobs };
 }
 
@@ -163,6 +162,20 @@ async function admit({ io, config }) {
   return admitWithState({ io, config, ...inputs, now, owner: config.owner });
 }
 
+/** تسجّل الخانة المحجوزة مؤقتاً في المصفوفة المحلية لتجنّب إعادة تخصيص نفس الخانة داخل acceptAll (#616). */
+function recordSlotInWorking(workingSlots, { slot, owner, now, leaseMinutes }) {
+  const idx = workingSlots.findIndex((s) => s.slot === slot);
+  const taken = {
+    slot,
+    owner,
+    leaseEnd: new Date(now + leaseMinutes * MINUTE_MS).toISOString(),
+    sha: `admitted-${slot}`,
+  };
+  if (idx === -1) workingSlots.push(taken);
+  else workingSlots[idx] = taken;
+}
+
+/** حجز كل الـ flavours دفعة واحدة: أي رفض يتراجع عن الخانات السابقة لمنع حجز جزئي معطّل (#616). */
 async function admitAll({ io, config }) {
   const owners = config.owners ?? [config.owner];
   if (config.runnerOs !== 'Linux') {
@@ -204,19 +217,28 @@ async function admitAll({ io, config }) {
     admissions.push(result);
     if (!result.admitted) {
       for (const prior of admissions.slice(0, -1)) {
-        if (prior.slot !== null) await release({ io, config, owner: prior.owner });
+        if (prior.slot === null) continue;
+        try {
+          const rollback = await release({ io, config, owner: prior.owner });
+          if (rollback.failed) {
+            process.stderr.write(
+              `macos-guard rollback could not release slot ${prior.slot} for ${prior.owner}: ${rollback.reason}\n`,
+            );
+          }
+        } catch (error) {
+          process.stderr.write(
+            `macos-guard rollback threw while releasing slot ${prior.slot} for ${prior.owner}: ${error.message}\n`,
+          );
+        }
       }
       return { admitted: false, admissions };
     }
-    const idx = workingSlots.findIndex((s) => s.slot === result.slot);
-    const taken = {
+    recordSlotInWorking(workingSlots, {
       slot: result.slot,
       owner,
-      leaseEnd: new Date(now + config.leaseMinutes * MINUTE_MS).toISOString(),
-      sha: `admitted-${result.slot}`,
-    };
-    if (idx === -1) workingSlots.push(taken);
-    else workingSlots[idx] = taken;
+      now,
+      leaseMinutes: config.leaseMinutes,
+    });
   }
   return { admitted: true, admissions };
 }
@@ -301,6 +323,7 @@ async function claimFreeSlot(io, config, index, admission, count, owner) {
   }
 }
 
+/** التحقق عند تشغيل macOS من أن المهلة المتبقية في العقد تكفي مدة العمل المحددة (#616). */
 async function accept({ io, config }) {
   if (config.mode === 'public') {
     return { accepted: true, slot: null, owner: config.owner, reason: null };
@@ -343,6 +366,7 @@ async function accept({ io, config }) {
   return { accepted: true, slot: match.slot, owner: match.owner, reason: null };
 }
 
+/** تحرير الخانة المملوكة لهذا المالك عبر كتابة علامة تحرير ذرّية (CAS) على المرجع (#621). */
 async function release({ io, config, owner }) {
   if (config.mode === 'public') {
     return { released: false, slot: null, failed: false, reason: 'public mode holds no slot' };
@@ -374,18 +398,23 @@ function numberFromEnv(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/** استخلاص إعدادات الحارس من متغيرات البيئة مع إغلاق فوري لأي قائمة flavours فاسدة (#615). */
 export function configFromEnv(env) {
   const runId = env.GITHUB_RUN_ID ?? '';
   const runAttempt = env.GITHUB_RUN_ATTEMPT ?? '1';
   const jobKey = env.MACOS_GUARD_JOB_KEY ?? '';
   const rawFlavours = env.MACOS_GUARD_FLAVOURS ?? env.MACOS_GUARD_FLAVOUR ?? '';
-  const flavours = rawFlavours.split(',').map((item) => item.trim());
+  const flavours =
+    rawFlavours === ''
+      ? ['']
+      : rawFlavours.split(',').map((item) => {
+          const trimmed = item.trim();
+          if (trimmed === '') {
+            throw new Error('MACOS_GUARD_FLAVOURS contains an empty flavour entry');
+          }
+          return trimmed;
+        });
   const firstFlavour = flavours[0] ?? '';
-  const billingDayRaw = Number(env.MACOS_GUARD_BILLING_DAY);
-  const billingDay =
-    Number.isInteger(billingDayRaw) && billingDayRaw >= 1 && billingDayRaw <= 28
-      ? billingDayRaw
-      : 1;
   return {
     mode: env.MACOS_GUARD_MODE === 'public' ? 'public' : 'enforce',
     runnerOs: env.RUNNER_OS ?? '',
@@ -396,7 +425,6 @@ export function configFromEnv(env) {
     timeoutMinutes: numberFromEnv(env.MACOS_GUARD_JOB_TIMEOUT_MINUTES, DEFAULT_TIMEOUT_MINUTES),
     leaseMinutes: numberFromEnv(env.MACOS_GUARD_LEASE_MINUTES, DEFAULT_LEASE_MINUTES),
     allowanceMinutes: numberFromEnv(env.MACOS_GUARD_ALLOWANCE_MINUTES, DEFAULT_ALLOWANCE_MINUTES),
-    billingDay,
     maxRequests: numberFromEnv(env.MACOS_GUARD_MAX_REQUESTS, DEFAULT_MAX_REQUESTS),
     now: () => Date.now(),
   };

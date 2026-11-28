@@ -25,6 +25,24 @@ function indentOf(line) {
   return count;
 }
 
+function isUnclosedQuote(rhs) {
+  return (
+    (rhs.startsWith("'") && (rhs.length === 1 || !rhs.endsWith("'"))) ||
+    (rhs.startsWith('"') && (rhs.length === 1 || !rhs.endsWith('"')))
+  );
+}
+
+function opensMultilineRunsOn(rhs) {
+  return (
+    rhs === '' ||
+    rhs.startsWith('[') ||
+    rhs.startsWith('{') ||
+    rhs.startsWith('>') ||
+    rhs.startsWith('|') ||
+    isUnclosedQuote(rhs)
+  );
+}
+
 function updateJobContext(state, indent, trimmed) {
   if (indent === 0) {
     state.inJobs = /^jobs\s*:/.test(trimmed);
@@ -33,8 +51,13 @@ function updateJobContext(state, indent, trimmed) {
     return;
   }
   if (!state.inJobs) return;
-  if (state.stepsIndent !== null && indent <= state.stepsIndent) state.stepsIndent = null;
   const isListItem = /^-\s*/.test(trimmed);
+  if (
+    state.stepsIndent !== null &&
+    (indent < state.stepsIndent || (!isListItem && indent === state.stepsIndent))
+  ) {
+    state.stepsIndent = null;
+  }
   if (!isListItem && (state.jobIndent === null || indent <= state.jobIndent)) {
     state.jobIndent = indent;
     state.stepsIndent = null;
@@ -43,6 +66,10 @@ function updateJobContext(state, indent, trimmed) {
   if (state.stepsIndent === null && !isListItem && /^steps\s*:/.test(trimmed)) {
     state.stepsIndent = indent;
   }
+}
+
+function finding(filename, lineNumber, line, reason) {
+  return { filename, lineNumber, line, reason };
 }
 
 /**
@@ -66,55 +93,62 @@ export function findUnguardedMacosWorkflowLines(filename, content) {
     updateJobContext(state, indent, trimmed);
     if (state.runsOnIndent !== null && indent <= state.runsOnIndent) state.runsOnIndent = null;
 
-    const runsOnMatch = trimmed.match(/^(?:-\s*)?runs-on\s*:\s*(.*)$/i);
+    const runsOnMatch = trimmed.match(/^(?:-\s*)?["']?runs-on["']?\s*:\s*(.*)$/i);
     if (runsOnMatch !== null) {
       const rhs = runsOnMatch[1].trim();
       if (/macos/i.test(rhs) || rhs.includes('${{')) {
-        findings.push({
-          filename,
-          lineNumber: index + 1,
-          line: lines[index],
-          reason: `${filename}:${index + 1} uses a macOS or dynamic runs-on outside mobile.yml`,
-        });
-      } else if (rhs === '' || rhs.startsWith('[') || rhs.startsWith('>')) {
+        findings.push(
+          finding(
+            filename,
+            index + 1,
+            lines[index],
+            `${filename}:${index + 1} uses a macOS or dynamic runs-on outside mobile.yml`,
+          ),
+        );
+      } else if (opensMultilineRunsOn(rhs)) {
         state.runsOnIndent = indent;
       }
       continue;
     }
 
     if (state.runsOnIndent !== null && (/macos/i.test(trimmed) || trimmed.includes('${{'))) {
-      findings.push({
-        filename,
-        lineNumber: index + 1,
-        line: lines[index],
-        reason: `${filename}:${index + 1} uses a macOS or dynamic runs-on outside mobile.yml`,
-      });
+      findings.push(
+        finding(
+          filename,
+          index + 1,
+          lines[index],
+          `${filename}:${index + 1} uses a macOS or dynamic runs-on outside mobile.yml`,
+        ),
+      );
       continue;
     }
 
     if (/macos/i.test(trimmed)) {
-      findings.push({
-        filename,
-        lineNumber: index + 1,
-        line: lines[index],
-        reason: `${filename}:${index + 1} references macos outside mobile.yml`,
-      });
+      findings.push(
+        finding(
+          filename,
+          index + 1,
+          lines[index],
+          `${filename}:${index + 1} references macos outside mobile.yml`,
+        ),
+      );
       continue;
     }
 
-    const isJobUses =
-      state.inJobs &&
-      state.jobIndent !== null &&
-      state.stepsIndent === null &&
-      indent > state.jobIndent &&
-      /^uses\s*:/.test(trimmed);
-    if (isJobUses) {
-      findings.push({
-        filename,
-        lineNumber: index + 1,
-        line: lines[index],
-        reason: `${filename}:${index + 1} calls a reusable workflow outside mobile.yml`,
-      });
+    const inJobBody = state.inJobs && state.jobIndent !== null && state.stepsIndent === null;
+    const isBlockJobUses =
+      inJobBody && indent > state.jobIndent && /^["']?uses["']?\s*:/.test(trimmed);
+    const isFlowJobUses =
+      inJobBody && indent >= state.jobIndent && /(?:^|[{,])\s*["']?uses["']?\s*:/.test(trimmed);
+    if (isBlockJobUses || isFlowJobUses) {
+      findings.push(
+        finding(
+          filename,
+          index + 1,
+          lines[index],
+          `${filename}:${index + 1} calls a reusable workflow outside mobile.yml`,
+        ),
+      );
     }
   }
   return findings;

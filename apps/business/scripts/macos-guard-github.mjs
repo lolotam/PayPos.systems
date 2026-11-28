@@ -12,14 +12,11 @@ const DAY_MS = 24 * 60 * MINUTE_MS;
 const MAX_PAGES = 10;
 const RE_RUN_WINDOW_DAYS = 30;
 
-/** بداية دورة الفوترة الحالية بـ UTC (افتراضيًا أول يوم في الشهر). */
-export function cycleStartMs(nowMs, billingDay = 1) {
+/** بداية دورة الشهر الحالي بـ UTC (ADR-0055 قرار 6: أول يوم في الشهر الميلادي). */
+export function cycleStartMs(nowMs) {
   if (!Number.isFinite(nowMs)) throw new Error('the current clock timestamp is invalid');
-  const day = Number.isInteger(billingDay) && billingDay >= 1 && billingDay <= 28 ? billingDay : 1;
   const date = new Date(nowMs);
-  const year = date.getUTCFullYear();
-  const month = date.getUTCMonth();
-  return date.getUTCDate() >= day ? Date.UTC(year, month, day) : Date.UTC(year, month - 1, day);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
 }
 
 /** قراءة طابع زمني بصرامة: أي نص ناقص أو بايظ يرفض فورًا (fail closed, #617). */
@@ -42,8 +39,8 @@ async function bodyOf(response) {
  * التشغيلات الجديدة بتتنشأ من غير ما تتعدى 30 يوم من تاريخ إنشائها (قاعدة GitHub)، فبنقفل التصفح
  * عند (بداية الدورة − 30 يوم)، وبنرجّع بس التشغيلات اللي `updated_at` بتاعها جوه الدورة (#616).
  */
-async function listRecentRuns({ request, owner, repo }, { now = Date.now(), billingDay = 1 } = {}) {
-  const cycleStart = cycleStartMs(now, billingDay);
+async function listRecentRuns({ request, owner, repo }, { now = Date.now() } = {}) {
+  const cycleStart = cycleStartMs(now);
   const bound = cycleStart - RE_RUN_WINDOW_DAYS * DAY_MS;
   const runs = [];
   for (let page = 1; page <= MAX_PAGES; page += 1) {

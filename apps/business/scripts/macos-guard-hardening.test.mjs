@@ -1,11 +1,14 @@
 // اختبارات تقوية الحارس وبناء الموبايل (#540، #565، #615، #616، #617، #618، #621).
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createGithubIo, cycleStartMs } from './macos-guard-github.mjs';
 import { configFromEnv, createGuard, findUnguardedMacosWorkflowLines } from './macos-guard.mjs';
+import { validateBuiltFlavour } from './sync.mjs';
 
 const NOW = Date.parse('2026-10-24T10:00:00.000Z');
 
@@ -20,7 +23,6 @@ function config(overrides = {}) {
     timeoutMinutes: 45,
     leaseMinutes: 120,
     allowanceMinutes: 180,
-    billingDay: 1,
     maxRequests: 60,
     now: () => NOW,
     ...overrides,
@@ -57,6 +59,39 @@ describe('workflow macOS and reusable-workflow guard (#615)', () => {
     const findings = findUnguardedMacosWorkflowLines('ci.yml', readFileSync(ciPath, 'utf8'));
     assert.deepEqual(findings, []);
   });
+
+  it('flags multiline runs-on and flow-mapped reusable uses while keeping aligned step dashes safe', () => {
+    const multilineSample = [
+      'jobs:',
+      '  block-runs:',
+      '    runs-on: |-',
+      '      ${{ matrix.os }}',
+      '  quoted-runs:',
+      '    runs-on: "',
+      '      ${{ inputs.os }}"',
+      '  reusable: { uses: org/repo/.github/workflows/ios.yml@main }',
+    ].join('\n');
+    const multilineFindings = findUnguardedMacosWorkflowLines('other.yml', multilineSample);
+    assert.equal(multilineFindings.length, 3);
+    assert.deepEqual(
+      multilineFindings.map((f) => f.lineNumber),
+      [4, 7, 8],
+    );
+
+    const alignedStepsSample = [
+      'jobs:',
+      '  safe:',
+      '    runs-on: ubuntu-24.04',
+      '    steps:',
+      '    - uses: actions/checkout@v7',
+      '    - run: echo ok',
+      '  next:',
+      '    uses: org/repo/.github/workflows/ios.yml@main',
+    ].join('\n');
+    const alignedFindings = findUnguardedMacosWorkflowLines('other.yml', alignedStepsSample);
+    assert.equal(alignedFindings.length, 1);
+    assert.equal(alignedFindings[0].lineNumber, 8);
+  });
 });
 
 describe('timestamp validation fail-closed behavior (#617)', () => {
@@ -92,6 +127,70 @@ describe('timestamp validation fail-closed behavior (#617)', () => {
     });
     const io = createGithubIo({ token: 't', repository: 'o/r', fetch: badSlotFetch });
     await assert.rejects(() => io.readSlot(1), /valid timestamp/);
+
+    const recent = new Date().toISOString();
+    const badRunIo = createGithubIo({
+      token: 't',
+      repository: 'o/r',
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          workflow_runs: [{ id: 5, created_at: 'not-a-date', updated_at: recent }],
+        }),
+      }),
+    });
+    await assert.rejects(() => badRunIo.listMacosJobs(), /valid timestamp/);
+
+    const badJobIo = createGithubIo({
+      token: 't',
+      repository: 'o/r',
+      fetch: async (url) =>
+        url.includes('/runs?')
+          ? {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                workflow_runs: [{ id: 5, created_at: recent, updated_at: recent }],
+              }),
+            }
+          : {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                jobs: [
+                  {
+                    id: 1,
+                    labels: ['macos-latest'],
+                    conclusion: 'success',
+                    started_at: 'not-a-date',
+                    completed_at: recent,
+                  },
+                ],
+              }),
+            },
+    });
+    await assert.rejects(() => badJobIo.listMacosJobs(), /valid timestamp/);
+  });
+
+  it('refuses admit when listMacosJobs returns non-finite timestamps', async () => {
+    const io = {
+      readSlot: async () => null,
+      listMacosJobs: async () => [
+        {
+          runId: '9',
+          runAttempt: '1',
+          labels: ['macos-latest'],
+          conclusion: 'success',
+          createdAt: NOW,
+          startedAt: Number.NaN,
+          completedAt: NOW,
+        },
+      ],
+    };
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /non-finite timestamp/);
   });
 });
 
@@ -193,11 +292,21 @@ describe('released-slot retry and single-history budget (#621, #618, #540)', () 
     assert.equal(order[0], 'slot');
     assert.equal(order[order.length - 1], 'jobs');
     assert.equal(result.count, 0);
-    assert.equal(cycleStartMs(Date.parse('2026-10-10T00:00:00.000Z'), 15), Date.UTC(2026, 8, 15));
-    assert.equal(
-      configFromEnv({ MACOS_GUARD_FLAVOURS: 'staging,production', MACOS_GUARD_BILLING_DAY: '15' })
-        .billingDay,
-      15,
+    assert.equal(cycleStartMs(Date.parse('2026-10-10T00:00:00.000Z')), Date.UTC(2026, 9, 1));
+    const parsedEnv = configFromEnv({
+      MACOS_GUARD_FLAVOURS: 'staging,production',
+      MACOS_GUARD_BILLING_DAY: '15',
+    });
+    assert.equal('billingDay' in parsedEnv, false);
+    assert.equal(parsedEnv.owners.length, 2);
+  });
+
+  it('rejects malformed MACOS_GUARD_FLAVOURS with empty segments (#615)', () => {
+    assert.throws(() => configFromEnv({ MACOS_GUARD_FLAVOURS: 'staging,' }), /empty flavour/);
+    assert.throws(() => configFromEnv({ MACOS_GUARD_FLAVOURS: ',production' }), /empty flavour/);
+    assert.throws(
+      () => configFromEnv({ MACOS_GUARD_FLAVOURS: 'staging, ,production' }),
+      /empty flavour/,
     );
   });
 
@@ -215,7 +324,39 @@ describe('released-slot retry and single-history budget (#621, #618, #540)', () 
 });
 
 describe('synced native flavour checks (#565)', () => {
+  it('validates built dist-native assets per flavour via validateBuiltFlavour', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pospay-sync-check-'));
+    try {
+      const missing = validateBuiltFlavour('staging', join(root, 'missing'));
+      assert.equal(missing.ok, false);
+      assert.match(missing.message, /no dist-native build found/);
+
+      writeFileSync(join(root, 'index.js'), 'const api = "https://api.staging.pospay.systems";');
+      assert.deepEqual(validateBuiltFlavour('staging', root), { ok: true });
+      const wrongProd = validateBuiltFlavour('production', root);
+      assert.equal(wrongProd.ok, false);
+      assert.match(wrongProd.message, /holds the staging build/);
+
+      writeFileSync(join(root, 'index.js'), 'const api = "https://api.pospay.systems";');
+      assert.deepEqual(validateBuiltFlavour('production', root), { ok: true });
+      const wrongStage = validateBuiltFlavour('staging', root);
+      assert.equal(wrongStage.ok, false);
+      assert.match(wrongStage.message, /holds the production build/);
+
+      writeFileSync(join(root, 'index.js'), 'console.log("neutral");');
+      const noOrigin = validateBuiltFlavour('staging', root);
+      assert.equal(noOrigin.ok, false);
+      assert.match(noOrigin.message, /holds no staging API origin/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('guards both Android preBuild and iOS Xcode build phases against synced appId mismatches', () => {
+    const capConfig = readFileSync(
+      fileURLToPath(new URL('../capacitor.config.ts', import.meta.url)),
+      'utf8',
+    );
     const gradle = readFileSync(
       fileURLToPath(new URL('../android/app/build.gradle', import.meta.url)),
       'utf8',
@@ -224,9 +365,18 @@ describe('synced native flavour checks (#565)', () => {
       fileURLToPath(new URL('../ios/App/App.xcodeproj/project.pbxproj', import.meta.url)),
       'utf8',
     );
+    assert.match(
+      capConfig,
+      /appId:\s*flavour === 'production' \? 'systems\.pospay\.business' : 'systems\.pospay\.business\.staging'/,
+    );
+    assert.match(gradle, /staging\s*\{[\s\S]*applicationId\s+'systems\.pospay\.business\.staging'/);
+    assert.match(gradle, /production\s*\{[\s\S]*applicationId\s+'systems\.pospay\.business'/);
     assert.match(gradle, /SyncedFlavour/);
     assert.match(gradle, /capacitor\.config\.json/);
+    assert.match(gradle, /variant\.preBuildProvider\.configure\s*\{\s*dependsOn\(checkTask\)\s*\}/);
     assert.match(pbxproj, /Check Synced Flavour/);
-    assert.match(pbxproj, /PRODUCT_BUNDLE_IDENTIFIER/);
+    assert.match(pbxproj, /\/usr\/bin\/plutil -extract appId raw/);
+    assert.match(pbxproj, /SYNCED_APP_ID.*PRODUCT_BUNDLE_IDENTIFIER/);
+    assert.match(pbxproj, /PRODUCT_BUNDLE_IDENTIFIER = systems\.pospay\.business\.staging;/);
   });
 });
