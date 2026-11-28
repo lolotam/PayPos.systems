@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 function anchorInstant(generatedAt: string, startedAt: number): string {
   const baseMs = Date.parse(generatedAt);
@@ -29,7 +29,9 @@ export function useServerAnchoredValue<T>(
   project: (instant: string) => T,
   key?: unknown,
 ): T {
-  const projectRef = useRef(project);
+  // المسقِط والمصدر والمفتاح يُنشرون معاً بعد الالتزام مباشرة (قبل أي مؤقّت)، فنبضة تصل بين الالتزام
+  // والتأثير المتأخر لا تخزّن إسقاط المسودة السابقة تحت مفتاح المسودة الجديدة.
+  const committedRef = useRef({ project, source: generatedAt, key });
   const [clock, setClock] = useState<AnchoredClock<T>>(() => {
     const startedAt = performance.now();
     return {
@@ -50,14 +52,18 @@ export function useServerAnchoredValue<T>(
     };
     setClock(active);
   }
-  useEffect(() => {
-    projectRef.current = project;
+  useLayoutEffect(() => {
+    committedRef.current = { project, source: generatedAt, key };
   });
   useEffect(() => {
     const timer = setInterval(() => {
+      const committed = committedRef.current;
+      if (committed.source !== generatedAt) return;
       setClock((current) => {
-        if (current.source !== generatedAt) return current;
-        const value = projectRef.current(anchorInstant(generatedAt, current.startedAt));
+        if (current.source !== committed.source || !Object.is(current.key, committed.key)) {
+          return current;
+        }
+        const value = committed.project(anchorInstant(generatedAt, current.startedAt));
         return Object.is(current.value, value) ? current : { ...current, value };
       });
     }, 1000);
