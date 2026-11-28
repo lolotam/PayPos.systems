@@ -205,7 +205,7 @@ export function RecordServiceSessionForm({ scope, context, online, recording, on
         <p role="alert">{t(locale, 'serviceSessions.unknownVisitTime')}</p>
         <Button type="button" variant="outline" disabled={!journal || editBusy} onClick={() => { if (editBusy) return; leaveUnknownTimeVisit({ result, journal, replace: recording.replaceResult, report: (feedback) => setLeaveFailure({ source: result, feedback }), hideCustomer, startVisit }); }}>{t(locale, hideCustomer ? 'serviceSessions.newVisit' : 'serviceSessions.newVisitSameCustomer')}</Button>
         {unknownLeave ? <SessionWriteFeedback result={{ ...result, feedback: unknownLeave, attempt: null }} /> : null}
-      </div> : <SessionTimeField context={context} disabled={locked} />}
+      </div> : <SessionTimeField context={context} disabled={locked} onUseNow={startVisit} />}
       <SessionRecordingHeader scope={scope} disabled={!online || frozen} readOnly={membershipFixed} onLimitChange={onLimitChange} />
       <SessionDraftLines scope={scope} customerId={hideCustomer ? null : result.customerId} {...(occurredAt !== undefined ? { occurredAt } : {})}
         {...(packageOccurredAt !== undefined ? { packageOccurredAt } : {})}

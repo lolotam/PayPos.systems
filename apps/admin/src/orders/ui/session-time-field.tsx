@@ -9,7 +9,9 @@ import type { SessionDraftForm } from '../model/session-drafts';
 import { sessionLocalTime, sessionOldestLocal, sessionUtc } from '../model/session-local-time';
 import { useServerAnchoredValue } from '../model/use-server-anchored-now';
 
-export function SessionTimeField({ context, disabled = false }: { context: RecordingContext; disabled?: boolean }) {
+export function SessionTimeField({ context, disabled = false, onUseNow }: {
+  context: RecordingContext; disabled?: boolean; onUseNow?: () => void;
+}) {
   const locale = useLocale(), id = useId(), timezone = context.business_timezone;
   const [invalidLocal, setInvalidLocal] = useState('');
   const now = useServerAnchoredValue(context.generated_at, (instant) => instant);
@@ -30,7 +32,10 @@ export function SessionTimeField({ context, disabled = false }: { context: Recor
         const local = event.target.value, converted = sessionUtc(local, timezone);
         setInvalidLocal(local); field.onChange(converted.error ? '' : converted.instant);
       }} />
-    <Button type="button" variant="outline" onClick={() => field.onChange(undefined)}>{t(locale, 'serviceSessions.useNow')}</Button>
+    <Button type="button" variant="outline" onClick={() => {
+      if (field.value !== undefined) onUseNow?.();
+      field.onChange(undefined);
+    }}>{t(locale, 'serviceSessions.useNow')}</Button>
     <p id={`${id}-zone`} className="text-sm text-muted-foreground">{t(locale, 'serviceSessions.timezone')} <bdi>{timezone}</bdi></p>
     <p id={`${id}-help`} className="text-sm text-muted-foreground">{t(locale, 'serviceSessions.windowHelp')
       .replace('{oldest}', oldestText)}</p>

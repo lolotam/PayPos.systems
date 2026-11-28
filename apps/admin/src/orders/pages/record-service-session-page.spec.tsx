@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import {
   choosePerformer, chooseService, context, contextReads, fillVisit, gate, performer, performerInstant, queryOf,
   renderPage, savedCustomer, service, setOnline, state, visitAt,
-} from './record-service-session-page-support';
+} from './record-service-session-page.fixture';
 import { SESSION_ATTEMPT_RETRY_WINDOW_MS } from '../model/session-attempt';
 import { createSessionAttemptJournal } from '../model/session-attempt-journal';
 import { sessionLocalTime } from '../model/session-local-time';

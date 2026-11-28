@@ -94,7 +94,7 @@ interface PinnedInstant {
 export function usePinnedServerInstant(generatedAt: string, scopeKey: string, reseedKey: unknown): string {
   const [pinned, setPinned] = useState<PinnedInstant>(() => {
     const sourceAt = performance.now();
-    return { scopeKey, reseedKey, source: generatedAt, sourceAt, instant: anchorInstant(generatedAt, sourceAt) };
+    return { scopeKey, reseedKey, source: generatedAt, sourceAt, instant: generatedAt };
   });
   let active = pinned;
   const scopeChanged = pinned.scopeKey !== scopeKey;
@@ -103,8 +103,9 @@ export function usePinnedServerInstant(generatedAt: string, scopeKey: string, re
   if (sourceChanged || reseed) {
     // اللحظة الجديدة من الخادم بتفتح نافذة ساعة جديدة؛ التثبيت نفسه ما بيتغيّرش إلا بطلب صريح.
     const sourceAt = sourceChanged ? performance.now() : pinned.sourceAt;
+    const instant = sourceChanged ? generatedAt : anchorInstant(generatedAt, sourceAt);
     active = { scopeKey, reseedKey, source: generatedAt, sourceAt,
-      instant: reseed ? anchorInstant(generatedAt, sourceAt) : pinned.instant };
+      instant: reseed ? instant : pinned.instant };
     setPinned(active);
   }
   return active.instant;
