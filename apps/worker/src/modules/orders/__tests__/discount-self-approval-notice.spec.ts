@@ -74,17 +74,26 @@ it('both owners receive one bell when an owner approves her own work, with only 
   expect(serialized).not.toMatch(/\+9\d/);
 });
 
-it.each(['legacy', 'expanded'] as const)(
-  'a queued %s event is consumed and rings the owner bell',
-  async (eventShape) => {
-    const scope = await f.otherScope();
-    const prepared = await f.selfApproval({ scope, eventShape });
-    expect(await f.deliver(prepared.event)).toEqual({ delivered: true });
-    expect(await f.consumed(prepared.event.id)).toHaveLength(1);
-    expect(await f.notices(prepared.event.id)).toMatchObject([{ recipient_count: 1 }]);
-    expect(await f.bells(prepared.event.id)).toHaveLength(1);
-  },
-);
+it('publishes queued legacy and expanded events and rings the owner bell for each', async () => {
+  const queued = await discountSelfApprovalFixture();
+  try {
+    const scope = await queued.otherScope();
+    const legacy = await queued.selfApproval({ scope, eventShape: 'legacy' });
+    const expanded = await queued.selfApproval({ scope, eventShape: 'expanded' });
+
+    expect(await queued.dispatcher.dispatchBatch(2, queued.deliver)).toBe(2);
+    for (const { event } of [legacy, expanded]) {
+      const [source] = await queued.owner`SELECT published_at, attempts FROM outbox
+        WHERE company_id=${event.companyId} AND id=${event.id}`;
+      expect(source).toMatchObject({ published_at: expect.any(Date), attempts: 1 });
+      expect(await queued.consumed(event.id)).toHaveLength(1);
+      expect(await queued.notices(event.id)).toMatchObject([{ recipient_count: 1 }]);
+      expect(await queued.bells(event.id)).toHaveLength(1);
+    }
+  } finally {
+    await queued.close();
+  }
+});
 
 it('the approving owner receives her own bell in a single-owner salon', async () => {
   const scope = await f.otherCompany();

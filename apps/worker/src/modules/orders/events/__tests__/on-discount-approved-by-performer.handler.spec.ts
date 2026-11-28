@@ -106,7 +106,7 @@ it.each([
     name: 'expanded',
     payload: { ...legacyPayload, decision_id: DECISION_ID, decided_at: DECIDED_AT },
   },
-])('delivers a queued $name event to the bell', async ({ payload }) => {
+])('maps the $name event to the same bell input', async ({ payload }) => {
   const { seen, useCase } = harness();
   await onDiscountApprovedByPerformer(useCase, eventOf(payload));
   expect(seen).toEqual([bellEvent]);
