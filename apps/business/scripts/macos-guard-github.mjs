@@ -5,15 +5,29 @@
 
 export const SLOT_REF_PREFIX = 'refs/mobile-guard/slot-';
 export const SLOT_PATH_PREFIX = 'mobile-guard/slot-';
+export const DEFAULT_MAX_REQUESTS = 60;
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
 const MAX_PAGES = 10;
 const RE_RUN_WINDOW_DAYS = 30;
 
-function monthStartMs() {
-  const now = new Date();
-  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+/** بداية دورة الفوترة الحالية بـ UTC (افتراضيًا أول يوم في الشهر). */
+export function cycleStartMs(nowMs, billingDay = 1) {
+  if (!Number.isFinite(nowMs)) throw new Error('the current clock timestamp is invalid');
+  const day = Number.isInteger(billingDay) && billingDay >= 1 && billingDay <= 28 ? billingDay : 1;
+  const date = new Date(nowMs);
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  return date.getUTCDate() >= day ? Date.UTC(year, month, day) : Date.UTC(year, month - 1, day);
+}
+
+/** قراءة طابع زمني بصرامة: أي نص ناقص أو بايظ يرفض فورًا (fail closed, #617). */
+export function parseTimestamp(raw, label) {
+  if (typeof raw !== 'string' || raw.trim() === '') throw new Error(`${label} is missing`);
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) throw new Error(`${label} is not a valid timestamp`);
+  return parsed;
 }
 
 async function bodyOf(response) {
@@ -25,12 +39,12 @@ async function bodyOf(response) {
 }
 
 /**
- * التشغيلات الجديدة بتتنشأ من غير ما تتعدى 30 يوم من تاريخ إنشائها (قاعدة GitHub)، فكل
- * تشغيل لدقايق macOS الشهر ده اتعمل بعد (أول الشهر − 30 يوم). عشان كده بنقفل عند حدّ
- * الإنشاء، مش عند آخر تعديل — تشغيل قديم اتعاد تشغيله الشهر ده بينحسب ✓.
+ * التشغيلات الجديدة بتتنشأ من غير ما تتعدى 30 يوم من تاريخ إنشائها (قاعدة GitHub)، فبنقفل التصفح
+ * عند (بداية الدورة − 30 يوم)، وبنرجّع بس التشغيلات اللي `updated_at` بتاعها جوه الدورة (#616).
  */
-async function listRecentRuns({ request, owner, repo }) {
-  const bound = monthStartMs() - RE_RUN_WINDOW_DAYS * DAY_MS;
+async function listRecentRuns({ request, owner, repo }, { now = Date.now(), billingDay = 1 } = {}) {
+  const cycleStart = cycleStartMs(now, billingDay);
+  const bound = cycleStart - RE_RUN_WINDOW_DAYS * DAY_MS;
   const runs = [];
   for (let page = 1; page <= MAX_PAGES; page += 1) {
     const response = await request(
@@ -38,10 +52,15 @@ async function listRecentRuns({ request, owner, repo }) {
     );
     if (!response.ok) throw new Error(`the run history answered ${response.status}`);
     const data = await response.json();
-    runs.push(...data.workflow_runs);
+    for (const run of data.workflow_runs) {
+      const createdAt = parseTimestamp(run.created_at, 'run.created_at');
+      const updatedAt =
+        run.updated_at === undefined ? createdAt : parseTimestamp(run.updated_at, 'run.updated_at');
+      if (updatedAt >= cycleStart) runs.push({ ...run, createdAt });
+    }
     if (data.workflow_runs.length < 100) return runs;
     const last = data.workflow_runs[data.workflow_runs.length - 1];
-    if (Date.parse(last.created_at) < bound) return runs;
+    if (parseTimestamp(last.created_at, 'run.created_at') < bound) return runs;
   }
   throw new Error('the run history is too long to read');
 }
@@ -56,13 +75,29 @@ async function listRunJobs({ request, owner, repo }, run) {
     if (!response.ok) throw new Error(`the job history answered ${response.status}`);
     const data = await response.json();
     for (const job of data.jobs) {
+      const createdAt =
+        job.created_at === null || job.created_at === undefined
+          ? (run.createdAt ?? null)
+          : parseTimestamp(job.created_at, 'job.created_at');
+      const startedAt =
+        job.started_at === null || job.started_at === undefined
+          ? null
+          : parseTimestamp(job.started_at, 'job.started_at');
+      const completedAt =
+        job.completed_at === null || job.completed_at === undefined
+          ? null
+          : parseTimestamp(job.completed_at, 'job.completed_at');
+      if (startedAt !== null && completedAt !== null && completedAt < startedAt) {
+        throw new Error('job completedAt precedes startedAt');
+      }
       jobs.push({
         runId: String(run.id),
         runAttempt: String(run.run_attempt ?? 1),
         labels: job.labels ?? [],
         conclusion: job.conclusion ?? null,
-        startedAt: job.started_at === null ? null : Date.parse(job.started_at),
-        completedAt: job.completed_at === null ? null : Date.parse(job.completed_at),
+        createdAt,
+        startedAt,
+        completedAt,
       });
     }
     if (data.jobs.length < 100) break;
@@ -71,8 +106,8 @@ async function listRunJobs({ request, owner, repo }, run) {
   return jobs;
 }
 
-async function listMacosJobs(context) {
-  const runs = await listRecentRuns(context);
+async function listMacosJobs(context, options) {
+  const runs = await listRecentRuns(context, options);
   const jobs = [];
   for (const run of runs) jobs.push(...(await listRunJobs(context, run)));
   return jobs;
@@ -88,12 +123,14 @@ async function readSlotState({ request, owner, repo }, index) {
   const commit = await request(`/repos/${owner}/${repo}/git/commits/${sha}`);
   if (!commit.ok) throw new Error(`the admission answered ${commit.status}`);
   const payload = JSON.parse((await commit.json()).message);
-  return {
-    sha,
-    owner: payload.owner,
-    leaseEnd: payload.leaseEnd,
-    released: payload.released === true,
-  };
+  const released = payload.released === true;
+  if (!released) {
+    if (typeof payload.owner !== 'string' || payload.owner === '') {
+      throw new Error(`the slot ${index} owner is invalid`);
+    }
+    parseTimestamp(payload.leaseEnd, `the slot ${index} leaseEnd`);
+  }
+  return { sha, owner: payload.owner, leaseEnd: payload.leaseEnd, released };
 }
 
 async function readSlot(context, index) {
@@ -114,11 +151,7 @@ async function createCommit({ request, owner, repo, headSha }, payload, parentSh
   if (!treeSha) throw new Error('the parent commit has no tree');
   const commit = await request(`/repos/${owner}/${repo}/git/commits`, {
     method: 'POST',
-    body: {
-      message: JSON.stringify(payload),
-      tree: treeSha,
-      parents: [parent],
-    },
+    body: { message: JSON.stringify(payload), tree: treeSha, parents: [parent] },
   });
   if (!commit.ok) throw new Error(`the admission commit answered ${commit.status}`);
   return (await commit.json()).sha;
@@ -165,21 +198,29 @@ async function moveSlot({ request, owner, repo }, index, sha) {
 }
 
 /**
- * io الحقيقي: كل نداء لـ GitHub بيعدي من هنا، فالسكربت نفسه بيفضل قابل للاختبار من غير شبكة.
+ * io الحقيقي: كل نداء لـ GitHub بيعدي من هنا، بسقف واضح لعدد الطلبات في المحاولة الواحدة (#618).
  *
- * @param {{ token?: string, repository?: string, headSha?: string, fetch?: typeof fetch }} parts
- * @returns {{ listMacosJobs: () => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void> }}
+ * @param {{ token?: string, repository?: string, headSha?: string, maxRequests?: number, fetch?: typeof fetch }} parts
+ * @returns {{ listMacosJobs: (options?: { now?: number, billingDay?: number }) => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void>, getRequestCount: () => number }}
  */
 export function createGithubIo({
   token,
   repository,
   headSha,
+  maxRequests = DEFAULT_MAX_REQUESTS,
   fetch: fetchImpl = globalThis.fetch,
 }) {
   const [owner, repo] = String(repository ?? '').split('/');
+  let requestCount = 0;
 
   const request = async (path, { method = 'GET', body } = {}) => {
     if (!owner || !repo) throw new Error('GITHUB_REPOSITORY is missing');
+    if (requestCount >= maxRequests) {
+      throw new Error(
+        `the request budget for this admission is exhausted (${requestCount}/${maxRequests})`,
+      );
+    }
+    requestCount += 1;
     return fetchImpl(`https://api.github.com${path}`, {
       method,
       headers: {
@@ -195,10 +236,11 @@ export function createGithubIo({
   const context = { request, owner, repo, headSha };
 
   return {
-    listMacosJobs: () => listMacosJobs(context),
+    listMacosJobs: (options) => listMacosJobs(context, options),
     readSlot: (index) => readSlot(context, index),
     createCommit: (payload, parentSha) => createCommit(context, payload, parentSha),
     createSlot: (index, sha) => createSlot(context, index, sha),
     moveSlot: (index, sha) => moveSlot(context, index, sha),
+    getRequestCount: () => requestCount,
   };
 }

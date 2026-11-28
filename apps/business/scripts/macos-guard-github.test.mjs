@@ -53,12 +53,12 @@ function macosJobs(count) {
   }));
 }
 
-function runs(count, createdAt, firstId = 0) {
+function runs(count, createdAt, firstId = 0, updatedAt = createdAt) {
   return Array.from({ length: count }, (_, index) => ({
     id: firstId + index,
     run_attempt: 1,
     created_at: createdAt,
-    updated_at: createdAt,
+    updated_at: updatedAt,
   }));
 }
 
@@ -269,17 +269,21 @@ describe('reading the macOS jobs', () => {
     assert.equal(runCalls.length, 1);
   });
 
-  it('counts an old run that was re-run this month', async () => {
+  it('counts an old run whose updated_at is in this month and skips stale old runs', async () => {
     const bound = creationBound();
+    const thisMonth = new Date().toISOString();
     const { impl, calls } = fakeFetch((call) => {
       if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
         const page = call.url.includes('page=2') ? 2 : 1;
         const created = page === 1 ? bound + DAY_MS : bound - DAY_MS;
-        const firstId = page === 1 ? 0 : 100;
-        return {
-          status: 200,
-          body: { workflow_runs: runs(100, new Date(created).toISOString(), firstId) },
-        };
+        const list =
+          page === 1
+            ? runs(100, new Date(created).toISOString(), 0, new Date(created).toISOString())
+            : [
+                ...runs(99, new Date(created).toISOString(), 100, new Date(created).toISOString()),
+                ...runs(1, new Date(created).toISOString(), 199, thisMonth),
+              ];
+        return { status: 200, body: { workflow_runs: list } };
       }
       return { status: 200, body: { jobs: macosJobs(1) } };
     });
@@ -288,8 +292,10 @@ describe('reading the macOS jobs', () => {
     const runCalls = calls.filter((call) =>
       call.url.includes('/actions/workflows/mobile.yml/runs'),
     );
+    const jobCalls = calls.filter((call) => call.url.includes('/jobs'));
     assert.equal(runCalls.length, 2);
-    assert.ok(jobs.some((job) => job.runId === '100'));
+    assert.equal(jobCalls.length, 1);
+    assert.ok(jobs.some((job) => job.runId === '199'));
   });
 
   it('refuses when ten pages are read and the bound is never reached', async () => {

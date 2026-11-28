@@ -37,6 +37,28 @@ android {
     }
 }
 
+// التأكد قبل البناء إن النسخة المتزامنة من أصول الويب بتطابق الـ applicationId للـ variant الحالي (#565).
+android.applicationVariants.configureEach { variant ->
+    def taskName = "check${variant.name.capitalize()}SyncedFlavour"
+    def configFile = layout.projectDirectory.file('src/main/assets/capacitor.config.json').asFile
+    def expectedAppId = variant.applicationId
+    def checkTask = tasks.register(taskName) {
+        doLast {
+            if (!configFile.exists()) {
+                throw new GradleException("Missing ${configFile}; run sync:staging or sync:production first.")
+            }
+            def parsed = new groovy.json.JsonSlurper().parse(configFile)
+            def syncedAppId = parsed?.appId?.toString()
+            if (syncedAppId != expectedAppId) {
+                throw new GradleException(
+                    "Synced capacitor.config.json appId '${syncedAppId}' does not match variant applicationId '${expectedAppId}'."
+                )
+            }
+        }
+    }
+    variant.preBuildProvider.configure { dependsOn(checkTask) }
+}
+
 repositories {
     flatDir{
         dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
