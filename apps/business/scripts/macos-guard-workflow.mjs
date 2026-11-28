@@ -1,7 +1,16 @@
 // فاحص ملفات الـ workflows (#615): بيقفل أي runner على macOS أو تعبير ديناميكي أو reusable workflow
 // في أي ملف تاني بره mobile.yml عشان دقايق macOS ما تتعدّاش من غير حراسة.
+// اللي بيتفحص هو إعداد الشغلانة بس: مفتاح `runs-on` (بأي شكل) ونداء reusable workflow من مستوى
+// الشغلانة. أي ذكر تاني لكلمة macOS (اسم خطوة، أمر، اسم artifact) مش اختيار runner، فمش
+// بيقفلش الـ workflow.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+// `runs-on` ممكن يكون سطر لوحده (شكل block) أو جوه خريطة flow (`{ runs-on: ... }`)،
+// والاتنين بيتبقروا. المفتاح بيتقرا بحرفه (GitHub بيقبل `runs-on` بس)، واللي بيتفحص هو
+// المفتاح لا أي نص فيه الكلمة.
+const BLOCK_RUNS_ON = /^(?:-\s*)?["']?runs-on["']?\s*:\s*(.*)$/;
+const FLOW_RUNS_ON = /[{,]\s*["']?runs-on["']?\s*:\s*("[^"]*"|'[^']*'|[^,}]*)/g;
 
 /** بيشيل تعليقات YAML بره علامات التنصيص عشان ما تطلعش إنذار غلط. */
 function stripYamlComment(line) {
@@ -43,6 +52,17 @@ function opensMultilineRunsOn(rhs) {
   );
 }
 
+/** قيمة اختيار الـ runner: بتختار macOS أو بتعبير ديناميكي، وكلاهما لازم يتقفل. */
+function selectsMacosOrDynamic(value) {
+  return /macos/i.test(value) || value.includes('${{');
+}
+
+function unquote(value) {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && /^["'].*["']$/.test(trimmed)) return trimmed.slice(1, -1);
+  return trimmed;
+}
+
 function updateJobContext(state, indent, trimmed) {
   if (indent === 0) {
     state.inJobs = /^jobs\s*:/.test(trimmed);
@@ -72,6 +92,18 @@ function finding(filename, lineNumber, line, reason) {
   return { filename, lineNumber, line, reason };
 }
 
+/** قيم `runs-on` اللي جوه خريطة flow على نفس السطر. */
+function flowRunsOnValues(trimmed) {
+  const values = [];
+  FLOW_RUNS_ON.lastIndex = 0;
+  let match = FLOW_RUNS_ON.exec(trimmed);
+  while (match !== null) {
+    values.push(unquote(match[1]));
+    match = FLOW_RUNS_ON.exec(trimmed);
+  }
+  return values;
+}
+
 /**
  * بيفحص محتوى ملف workflow واحد ويرجع السطور اللي تقدر تشغل macOS بره الحارس.
  *
@@ -93,45 +125,28 @@ export function findUnguardedMacosWorkflowLines(filename, content) {
     updateJobContext(state, indent, trimmed);
     if (state.runsOnIndent !== null && indent <= state.runsOnIndent) state.runsOnIndent = null;
 
-    const runsOnMatch = trimmed.match(/^(?:-\s*)?["']?runs-on["']?\s*:\s*(.*)$/i);
-    if (runsOnMatch !== null) {
-      const rhs = runsOnMatch[1].trim();
-      if (/macos/i.test(rhs) || rhs.includes('${{')) {
-        findings.push(
-          finding(
-            filename,
-            index + 1,
-            lines[index],
-            `${filename}:${index + 1} uses a macOS or dynamic runs-on outside mobile.yml`,
-          ),
-        );
+    const runnerReason = `${filename}:${index + 1} uses a macOS or dynamic runs-on outside mobile.yml`;
+
+    const blockMatch = BLOCK_RUNS_ON.exec(trimmed);
+    if (blockMatch !== null) {
+      const rhs = blockMatch[1].trim();
+      if (selectsMacosOrDynamic(rhs)) {
+        findings.push(finding(filename, index + 1, lines[index], runnerReason));
       } else if (opensMultilineRunsOn(rhs)) {
         state.runsOnIndent = indent;
       }
       continue;
     }
 
-    if (state.runsOnIndent !== null && (/macos/i.test(trimmed) || trimmed.includes('${{'))) {
-      findings.push(
-        finding(
-          filename,
-          index + 1,
-          lines[index],
-          `${filename}:${index + 1} uses a macOS or dynamic runs-on outside mobile.yml`,
-        ),
-      );
+    const flowValues = flowRunsOnValues(trimmed);
+    if (flowValues.some((value) => selectsMacosOrDynamic(value))) {
+      findings.push(finding(filename, index + 1, lines[index], runnerReason));
       continue;
     }
 
-    if (/macos/i.test(trimmed)) {
-      findings.push(
-        finding(
-          filename,
-          index + 1,
-          lines[index],
-          `${filename}:${index + 1} references macos outside mobile.yml`,
-        ),
-      );
+    // سطر تكملة قيمة `runs-on` المفتوحة على سطرين.
+    if (state.runsOnIndent !== null && selectsMacosOrDynamic(trimmed)) {
+      findings.push(finding(filename, index + 1, lines[index], runnerReason));
       continue;
     }
 

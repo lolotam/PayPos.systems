@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createGithubIo } from './macos-guard-github.mjs';
+import { createGithubIo, parseTimestamp } from './macos-guard-github.mjs';
 
 const API = 'https://api.github.com';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -233,7 +233,11 @@ describe('reading the macOS jobs', () => {
       if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
         return {
           status: 200,
-          body: { workflow_runs: [{ id: 5, created_at: new Date().toISOString() }] },
+          body: {
+            workflow_runs: [
+              { id: 5, created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+            ],
+          },
         };
       }
       if (call.url.includes('page=2')) return { status: 200, body: { jobs: macosJobs(1) } };
@@ -312,5 +316,113 @@ describe('reading the macOS jobs', () => {
     const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
     await assert.rejects(() => io.listMacosJobs(), /too long to read/);
     assert.equal(calls.length, 10);
+  });
+
+  it('refuses a run without updated_at instead of guessing how old it is', async () => {
+    const { impl } = fakeFetch((call) => {
+      if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
+        return {
+          status: 200,
+          body: { workflow_runs: [{ id: 5, created_at: new Date().toISOString() }] },
+        };
+      }
+      return { status: 200, body: { jobs: [] } };
+    });
+    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+    await assert.rejects(() => io.listMacosJobs(), /run.updated_at is missing/);
+  });
+
+  it('leaves a queued job without its own timestamp without an age', async () => {
+    const { impl } = fakeFetch((call) => {
+      if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
+        return {
+          status: 200,
+          body: {
+            workflow_runs: [
+              {
+                id: 5,
+                created_at: new Date(Date.now() - 200 * 60 * 1000).toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          jobs: [
+            {
+              id: 1,
+              labels: ['macos-latest'],
+              conclusion: null,
+              created_at: null,
+              started_at: null,
+              completed_at: null,
+            },
+          ],
+        },
+      };
+    });
+    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+    const jobs = await io.listMacosJobs();
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].createdAt, null);
+  });
+});
+
+describe('the monthly history and the request budget (#618)', () => {
+  function pagedRuns(call, count, createdAt) {
+    const page = call.url.includes('page=2') ? 2 : call.url.includes('page=3') ? 3 : 1;
+    const size =
+      page === 1 ? Math.min(100, count) : page === 2 ? Math.min(100, count - 100) : count - 200;
+    return { status: 200, body: { workflow_runs: runs(size, createdAt, (page - 1) * 100) } };
+  }
+
+  it('reads the complete monthly history of many runs without exhausting the budget', async () => {
+    const createdAt = new Date().toISOString();
+    const { impl, calls } = fakeFetch((call) => {
+      if (call.url.includes('/actions/workflows/mobile.yml/runs'))
+        return pagedRuns(call, 120, createdAt);
+      return { status: 200, body: { jobs: [] } };
+    });
+    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+    assert.deepEqual(await io.listMacosJobs(), []);
+    const jobCalls = calls.filter((call) => call.url.includes('/jobs'));
+    assert.equal(jobCalls.length, 120);
+    assert.ok(io.getRequestCount() > 60);
+  });
+
+  it('refuses a monthly history too large to read instead of truncating it', async () => {
+    const createdAt = new Date().toISOString();
+    const { impl } = fakeFetch((call) => {
+      if (call.url.includes('/actions/workflows/mobile.yml/runs'))
+        return pagedRuns(call, 201, createdAt);
+      return { status: 200, body: { jobs: [] } };
+    });
+    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+    await assert.rejects(() => io.listMacosJobs(), /too large to read/);
+  });
+});
+
+describe('the strict timestamps (#617)', () => {
+  it('accepts the UTC timestamps GitHub sends', () => {
+    assert.equal(parseTimestamp('2026-10-24T12:00:00Z', 'the lease'), Date.UTC(2026, 9, 24, 12));
+    assert.equal(
+      parseTimestamp('2026-10-24T12:00:00.123Z', 'the lease'),
+      Date.UTC(2026, 9, 24, 12, 0, 0, 123),
+    );
+  });
+
+  it('refuses a date-only value, a rolled-over date and a non-UTC offset', () => {
+    assert.throws(() => parseTimestamp('2026-10-24', 'the lease'), /not a valid timestamp/);
+    assert.throws(
+      () => parseTimestamp('2026-02-30T00:00:00Z', 'the lease'),
+      /not a valid timestamp/,
+    );
+    assert.throws(
+      () => parseTimestamp('2026-10-24T12:00:00+02:00', 'the lease'),
+      /not a valid timestamp/,
+    );
   });
 });

@@ -41,18 +41,26 @@ android {
 android.applicationVariants.configureEach { variant ->
     def taskName = "check${variant.name.capitalize()}SyncedFlavour"
     def configFile = layout.projectDirectory.file('src/main/assets/capacitor.config.json').asFile
+    def flavourScript = layout.projectDirectory.file('../../scripts/native-flavour.mjs').asFile
     def expectedAppId = variant.applicationId
     def checkTask = tasks.register(taskName) {
         doLast {
             if (!configFile.exists()) {
                 throw new GradleException("Missing ${configFile}; run sync:staging or sync:production first.")
             }
-            def parsed = new groovy.json.JsonSlurper().parse(configFile)
-            def syncedAppId = parsed?.appId?.toString()
-            if (syncedAppId != expectedAppId) {
-                throw new GradleException(
-                    "Synced capacitor.config.json appId '${syncedAppId}' does not match variant applicationId '${expectedAppId}'."
-                )
+            // نفس فحص الـ iOS بالظبط: السكربت ده بيرفض البناء لما الـ appId المتزامن يخالف
+            // الـ id الأصلي، فالمصدر واحد والقرار واحد.
+            def command = ['node', flavourScript.absolutePath, '--config', configFile.absolutePath, '--expected', expectedAppId]
+            def process
+            try {
+                process = new ProcessBuilder(command).redirectErrorStream(true).start()
+            } catch (IOException error) {
+                throw new GradleException("The synced flavour check could not run: ${error.message}. Node is required to build the native app.")
+            }
+            def output = process.inputStream.getText('UTF-8')
+            process.waitFor()
+            if (process.exitValue() != 0) {
+                throw new GradleException(output.trim())
             }
         }
     }

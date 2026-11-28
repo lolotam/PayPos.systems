@@ -6,11 +6,17 @@
 export const SLOT_REF_PREFIX = 'refs/mobile-guard/slot-';
 export const SLOT_PATH_PREFIX = 'mobile-guard/slot-';
 export const DEFAULT_MAX_REQUESTS = 60;
+export const HISTORY_REQUESTS_PER_RUN = 2;
+export const MAX_HISTORY_REQUESTS = 400;
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
 const MAX_PAGES = 10;
 const RE_RUN_WINDOW_DAYS = 30;
+// الطوابع الزمنية اللي GitHub بتبعتها بتاعة UTC بصيغة `YYYY-MM-DDTHH:MM:SS[.sss]Z` بس.
+// `Date.parse` بيقبل كمان تاريخ من غير وقت، وبيحرّف تاريخ مش موجود (مثل 30 فبراير)
+// للشهر اللي بعده، فالنص ده بيتقرأ بإيد إصرار: نفس الشكل، ونفس مكونات التقويم بعد التحويل.
+const UTC_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
 
 /** بداية دورة الشهر الحالي بـ UTC (ADR-0055 قرار 6: أول يوم في الشهر الميلادي). */
 export function cycleStartMs(nowMs) {
@@ -19,11 +25,37 @@ export function cycleStartMs(nowMs) {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
 }
 
-/** قراءة طابع زمني بصرامة: أي نص ناقص أو بايظ يرفض فورًا (fail closed, #617). */
+/**
+ * قراءة طابع زمني بصرامة: أي نص ناقص أو بايظ أو مش UTC يرفض فورًا (fail closed, #617).
+ *
+ * @param {string} raw النص كما وصل من GitHub أو من كاتب العقد
+ * @param {string} label اسم الحقل في رسالة الرفض
+ * @returns {number} الطابع بالمللي ثانية
+ */
 export function parseTimestamp(raw, label) {
   if (typeof raw !== 'string' || raw.trim() === '') throw new Error(`${label} is missing`);
-  const parsed = Date.parse(raw);
-  if (!Number.isFinite(parsed)) throw new Error(`${label} is not a valid timestamp`);
+  const match = UTC_TIMESTAMP.exec(raw.trim());
+  if (match === null) throw new Error(`${label} is not a valid timestamp`);
+  const parts = match.slice(1, 7).map(Number);
+  const milliseconds = match[7] === undefined ? 0 : Number(match[7].padEnd(3, '0'));
+  const parsed = Date.UTC(
+    parts[0],
+    parts[1] - 1,
+    parts[2],
+    parts[3],
+    parts[4],
+    parts[5],
+    milliseconds,
+  );
+  const roundTrip = new Date(parsed);
+  const sameCalendar =
+    roundTrip.getUTCFullYear() === parts[0] &&
+    roundTrip.getUTCMonth() === parts[1] - 1 &&
+    roundTrip.getUTCDate() === parts[2] &&
+    roundTrip.getUTCHours() === parts[3] &&
+    roundTrip.getUTCMinutes() === parts[4] &&
+    roundTrip.getUTCSeconds() === parts[5];
+  if (!sameCalendar) throw new Error(`${label} is not a valid timestamp`);
   return parsed;
 }
 
@@ -38,6 +70,8 @@ async function bodyOf(response) {
 /**
  * التشغيلات الجديدة بتتنشأ من غير ما تتعدى 30 يوم من تاريخ إنشائها (قاعدة GitHub)، فبنقفل التصفح
  * عند (بداية الدورة − 30 يوم)، وبنرجّع بس التشغيلات اللي `updated_at` بتاعها جوه الدورة (#616).
+ * تشغيل من غير `updated_at` مش بيتعرف تاريخ آخر تحديث ليه، فبنرفضه بدل ما نخمّن تاريخ الإنشاء
+ * ونضيّع شغلاناته جوه الدورة (fail closed).
  */
 async function listRecentRuns({ request, owner, repo }, { now = Date.now() } = {}) {
   const cycleStart = cycleStartMs(now);
@@ -51,9 +85,8 @@ async function listRecentRuns({ request, owner, repo }, { now = Date.now() } = {
     const data = await response.json();
     for (const run of data.workflow_runs) {
       const createdAt = parseTimestamp(run.created_at, 'run.created_at');
-      const updatedAt =
-        run.updated_at === undefined ? createdAt : parseTimestamp(run.updated_at, 'run.updated_at');
-      if (updatedAt >= cycleStart) runs.push({ ...run, createdAt });
+      const updatedAt = parseTimestamp(run.updated_at, 'run.updated_at');
+      if (updatedAt >= cycleStart) runs.push({ ...run, createdAt, updatedAt });
     }
     if (data.workflow_runs.length < 100) return runs;
     const last = data.workflow_runs[data.workflow_runs.length - 1];
@@ -72,9 +105,11 @@ async function listRunJobs({ request, owner, repo }, run) {
     if (!response.ok) throw new Error(`the job history answered ${response.status}`);
     const data = await response.json();
     for (const job of data.jobs) {
+      // الطابع الزمني بتاع الشغلانة نفسه بس: شغلانة معادة جدولة من غير `created_at` بتاخد
+      // تاريخ التشغيل الأصلي، فبتبان قديمة وبتتشال من العدّ وهي لسه مستنية (fail closed).
       const createdAt =
         job.created_at === null || job.created_at === undefined
-          ? (run.createdAt ?? null)
+          ? null
           : parseTimestamp(job.created_at, 'job.created_at');
       const startedAt =
         job.started_at === null || job.started_at === undefined
@@ -103,8 +138,21 @@ async function listRunJobs({ request, owner, repo }, run) {
   return jobs;
 }
 
+/**
+ * تاريخ الشهر: صفحة تشغيلات لكل صفحة، وصفحة واحدة من شغلانات لكل تشغيل.
+ * عدد الطلبات بيكبر مع عدد التشغيلات جوه الشهر، فالسقف الثابت كان بيقفل الحجز قبل أي حجز
+ * مع إن التاريخ مفيش فيه macOS خالص (P2 على #1395). فالسقف بيتحسب من حجم التاريخ اللي لازم
+ * يتقرأ كامل، وبسقف مطلق فوقه: تاريخ أكبر من كده بيرفض (fail closed) بدل ما يتقرّص أو يتخطّى.
+ */
 async function listMacosJobs(context, options) {
   const runs = await listRecentRuns(context, options);
+  const needed = runs.length * HISTORY_REQUESTS_PER_RUN;
+  if (needed > MAX_HISTORY_REQUESTS) {
+    throw new Error(
+      `the monthly history is too large to read (${needed} > ${MAX_HISTORY_REQUESTS})`,
+    );
+  }
+  context.grantHistoryRequests(needed);
   const jobs = [];
   for (const run of runs) jobs.push(...(await listRunJobs(context, run)));
   return jobs;
@@ -198,7 +246,7 @@ async function moveSlot({ request, owner, repo }, index, sha) {
  * io الحقيقي: كل نداء لـ GitHub بيعدي من هنا، بسقف واضح لعدد الطلبات في المحاولة الواحدة (#618).
  *
  * @param {{ token?: string, repository?: string, headSha?: string, maxRequests?: number, fetch?: typeof fetch }} parts
- * @returns {{ listMacosJobs: (options?: { now?: number, billingDay?: number }) => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void>, getRequestCount: () => number }}
+ * @returns {{ listMacosJobs: (options?: { now?: number }) => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void>, getRequestCount: () => number }}
  */
 export function createGithubIo({
   token,
@@ -209,12 +257,14 @@ export function createGithubIo({
 }) {
   const [owner, repo] = String(repository ?? '').split('/');
   let requestCount = 0;
+  let historyAllowance = 0;
 
   const request = async (path, { method = 'GET', body } = {}) => {
     if (!owner || !repo) throw new Error('GITHUB_REPOSITORY is missing');
-    if (requestCount >= maxRequests) {
+    const ceiling = maxRequests + historyAllowance;
+    if (requestCount >= ceiling) {
       throw new Error(
-        `the request budget for this admission is exhausted (${requestCount}/${maxRequests})`,
+        `the request budget for this admission is exhausted (${requestCount}/${ceiling})`,
       );
     }
     requestCount += 1;
@@ -230,7 +280,18 @@ export function createGithubIo({
     });
   };
 
-  const context = { request, owner, repo, headSha };
+  const context = {
+    request,
+    owner,
+    repo,
+    headSha,
+    // السقف الأساسي (60) بيغطي طلبات الحجز نفسها: قراءة الخانات والـ commit والـ ref.
+    // والقراءة بتاعة تاريخ الشهر ليها allowance بيتحسب من حجم التاريخ، عشان تشغيلات Linux
+    // اللي مالهاش macOS ما تاخدش من ميزانية الحجز.
+    grantHistoryRequests: (count) => {
+      historyAllowance += count;
+    },
+  };
 
   return {
     listMacosJobs: (options) => listMacosJobs(context, options),

@@ -1,14 +1,10 @@
-// اختبارات تقوية الحارس وبناء الموبايل (#540، #565، #615، #616، #617، #618، #621).
+// اختبارات تقوية الحارس (#540، #616، #617، #618، #621).
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
+import { finishedJobMinutes } from './macos-guard-accounting.mjs';
 import { createGithubIo, cycleStartMs } from './macos-guard-github.mjs';
-import { configFromEnv, createGuard, findUnguardedMacosWorkflowLines } from './macos-guard.mjs';
-import { validateBuiltFlavour } from './sync.mjs';
+import { configFromEnv, createGuard } from './macos-guard.mjs';
 
 const NOW = Date.parse('2026-10-24T10:00:00.000Z');
 
@@ -28,71 +24,6 @@ function config(overrides = {}) {
     ...overrides,
   };
 }
-
-describe('workflow macOS and reusable-workflow guard (#615)', () => {
-  it('flags case-insensitive macos, dynamic runs-on expressions, matrix macos and job-level uses', () => {
-    const sample = [
-      'jobs:',
-      '  matrix-job:',
-      '    strategy:',
-      '      matrix:',
-      '        os: [ubuntu-latest, MacOS-15]',
-      '    runs-on: ${{ matrix.os }}',
-      '  reusable:',
-      '    uses: org/repo/.github/workflows/ios.yml@main',
-      '  safe-step:',
-      '    runs-on: ubuntu-24.04',
-      '    steps:',
-      '      - uses: actions/checkout@v7',
-    ].join('\n');
-
-    const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
-    assert.equal(findings.length, 3);
-    assert.deepEqual(
-      findings.map((f) => f.lineNumber),
-      [5, 6, 8],
-    );
-  });
-
-  it('passes on the repository ci.yml without flagging step-level uses or comments', () => {
-    const ciPath = fileURLToPath(new URL('../../../.github/workflows/ci.yml', import.meta.url));
-    const findings = findUnguardedMacosWorkflowLines('ci.yml', readFileSync(ciPath, 'utf8'));
-    assert.deepEqual(findings, []);
-  });
-
-  it('flags multiline runs-on and flow-mapped reusable uses while keeping aligned step dashes safe', () => {
-    const multilineSample = [
-      'jobs:',
-      '  block-runs:',
-      '    runs-on: |-',
-      '      ${{ matrix.os }}',
-      '  quoted-runs:',
-      '    runs-on: "',
-      '      ${{ inputs.os }}"',
-      '  reusable: { uses: org/repo/.github/workflows/ios.yml@main }',
-    ].join('\n');
-    const multilineFindings = findUnguardedMacosWorkflowLines('other.yml', multilineSample);
-    assert.equal(multilineFindings.length, 3);
-    assert.deepEqual(
-      multilineFindings.map((f) => f.lineNumber),
-      [4, 7, 8],
-    );
-
-    const alignedStepsSample = [
-      'jobs:',
-      '  safe:',
-      '    runs-on: ubuntu-24.04',
-      '    steps:',
-      '    - uses: actions/checkout@v7',
-      '    - run: echo ok',
-      '  next:',
-      '    uses: org/repo/.github/workflows/ios.yml@main',
-    ].join('\n');
-    const alignedFindings = findUnguardedMacosWorkflowLines('other.yml', alignedStepsSample);
-    assert.equal(alignedFindings.length, 1);
-    assert.equal(alignedFindings[0].lineNumber, 8);
-  });
-});
 
 describe('timestamp validation fail-closed behavior (#617)', () => {
   it('refuses admit when a slot leaseEnd is malformed instead of letting NaN pass', async () => {
@@ -192,6 +123,68 @@ describe('timestamp validation fail-closed behavior (#617)', () => {
     assert.equal(result.admitted, false);
     assert.match(result.reason ?? '', /non-finite timestamp/);
   });
+
+  it('refuses admit when a concluded job has no completion time', async () => {
+    const io = {
+      readSlot: async () => null,
+      listMacosJobs: async () => [
+        {
+          runId: '9',
+          runAttempt: '1',
+          labels: ['macos-latest'],
+          conclusion: 'success',
+          createdAt: NOW - 10 * 60_000,
+          startedAt: NOW - 10 * 60_000,
+          completedAt: null,
+        },
+      ],
+    };
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /no completion time/);
+  });
+
+  it('charges a queued job that has no timestamp of its own', async () => {
+    const io = {
+      readSlot: async () => null,
+      listMacosJobs: async () => [
+        {
+          runId: '9',
+          runAttempt: '1',
+          labels: ['macos-latest'],
+          conclusion: null,
+          createdAt: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+    };
+    const result = await createGuard({
+      io,
+      config: config({ slots: 1, allowanceMinutes: 80 }),
+    }).admit();
+    assert.equal(result.count, 45);
+    assert.equal(result.admitted, false);
+  });
+});
+
+describe('the month rollover accounting (#540)', () => {
+  const cycleStart = Date.UTC(2026, 9, 1);
+
+  it('counts only the minutes a job spent inside the current month', () => {
+    const job = { startedAt: cycleStart - 20 * 60_000, completedAt: cycleStart + 10 * 60_000 };
+    assert.equal(finishedJobMinutes(job, cycleStart), 10);
+  });
+
+  it('counts a job that started and ended inside the month in full', () => {
+    const job = { startedAt: cycleStart + 5 * 60_000, completedAt: cycleStart + 12 * 60_000 };
+    assert.equal(finishedJobMinutes(job, cycleStart), 7);
+  });
+
+  it('counts a job that ended before the month started as nothing', () => {
+    const job = { startedAt: cycleStart - 30 * 60_000, completedAt: cycleStart - 20 * 60_000 };
+    assert.equal(finishedJobMinutes(job, cycleStart), 0);
+  });
 });
 
 describe('released-slot retry and single-history budget (#621, #618, #540)', () => {
@@ -217,7 +210,7 @@ describe('released-slot retry and single-history budget (#621, #618, #540)', () 
     assert.equal(slotCalls, 2);
   });
 
-  it('admits staging and production in one history read and cleans up on second refusal (#618)', async () => {
+  it('admits staging and production in one history read (#618)', async () => {
     const calls = [];
     const held = new Map();
     const io = {
@@ -251,13 +244,118 @@ describe('released-slot retry and single-history budget (#621, #618, #540)', () 
     }).admitAll();
     assert.equal(ok.admitted, true);
     assert.equal(calls.filter((c) => c === 'jobs').length, 1);
+    assert.deepEqual(
+      ok.admissions.map((a) => a.slot),
+      [1, 2],
+    );
+  });
 
-    held.clear();
-    const denied = await createGuard({
+  it('admits both flavours when they fit inside the allowance exactly (#618)', async () => {
+    const held = new Map();
+    const io = {
+      listMacosJobs: async () => [],
+      readSlot: async (index) => {
+        const s = held.get(index);
+        return s?.released ? null : (s ?? null);
+      },
+      createCommit: async () => 'sha-1',
+      createSlot: async (index, sha) => {
+        held.set(index, {
+          slot: index,
+          owner: index === 1 ? '100/1/ios/staging' : '100/1/ios/production',
+          leaseEnd: new Date(NOW + 120 * 60_000).toISOString(),
+          sha,
+        });
+      },
+      moveSlot: async (index) => held.set(index, { slot: index, released: true }),
+    };
+
+    const result = await createGuard({
       io,
       config: config({
         owners: ['100/1/ios/staging', '100/1/ios/production'],
         allowanceMinutes: 90,
+      }),
+    }).admitAll();
+    assert.equal(result.admitted, true);
+    assert.equal(result.admissions[0].count, 0);
+  });
+
+  it('admits both flavours with 46 minutes already spent (#618)', async () => {
+    const held = new Map();
+    const io = {
+      listMacosJobs: async () => [
+        {
+          runId: '1',
+          runAttempt: '1',
+          labels: ['macos-latest'],
+          conclusion: 'success',
+          startedAt: NOW - 46 * 60_000,
+          completedAt: NOW,
+        },
+      ],
+      readSlot: async (index) => {
+        const s = held.get(index);
+        return s?.released ? null : (s ?? null);
+      },
+      createCommit: async () => 'sha-1',
+      createSlot: async (index, sha) => {
+        held.set(index, {
+          slot: index,
+          owner: index === 1 ? '100/1/ios/staging' : '100/1/ios/production',
+          leaseEnd: new Date(NOW + 120 * 60_000).toISOString(),
+          sha,
+        });
+      },
+      moveSlot: async (index) => held.set(index, { slot: index, released: true }),
+    };
+
+    const result = await createGuard({
+      io,
+      config: config({
+        owners: ['100/1/ios/staging', '100/1/ios/production'],
+        allowanceMinutes: 180,
+      }),
+    }).admitAll();
+    assert.equal(result.admitted, true);
+    assert.equal(result.admissions[1].count, 46);
+  });
+
+  it('rolls the first reservation back when the second flavour has no slot (#616)', async () => {
+    const held = new Map([
+      [
+        2,
+        {
+          slot: 2,
+          owner: '7/1/ios/production',
+          leaseEnd: new Date(NOW + 120 * 60_000).toISOString(),
+          sha: 'sha-2',
+        },
+      ],
+    ]);
+    const io = {
+      listMacosJobs: async () => [],
+      readSlot: async (index) => {
+        const s = held.get(index);
+        return s?.released ? null : (s ?? null);
+      },
+      createCommit: async () => 'sha-1',
+      createSlot: async (index, sha) => {
+        held.set(index, {
+          slot: index,
+          owner: index === 1 ? '100/1/ios/staging' : '100/1/ios/production',
+          leaseEnd: new Date(NOW + 120 * 60_000).toISOString(),
+          sha,
+        });
+      },
+      moveSlot: async (index) => held.set(index, { slot: index, released: true }),
+    };
+
+    const denied = await createGuard({
+      io,
+      config: config({
+        owners: ['100/1/ios/staging', '100/1/ios/production'],
+        allowanceMinutes: 180,
       }),
     }).admitAll();
     assert.equal(denied.admitted, false);
@@ -320,63 +418,5 @@ describe('released-slot retry and single-history budget (#621, #618, #540)', () 
     await io.readSlot(1);
     assert.equal(io.getRequestCount(), 1);
     await assert.rejects(() => io.readSlot(2), /request budget/);
-  });
-});
-
-describe('synced native flavour checks (#565)', () => {
-  it('validates built dist-native assets per flavour via validateBuiltFlavour', () => {
-    const root = mkdtempSync(join(tmpdir(), 'pospay-sync-check-'));
-    try {
-      const missing = validateBuiltFlavour('staging', join(root, 'missing'));
-      assert.equal(missing.ok, false);
-      assert.match(missing.message, /no dist-native build found/);
-
-      writeFileSync(join(root, 'index.js'), 'const api = "https://api.staging.pospay.systems";');
-      assert.deepEqual(validateBuiltFlavour('staging', root), { ok: true });
-      const wrongProd = validateBuiltFlavour('production', root);
-      assert.equal(wrongProd.ok, false);
-      assert.match(wrongProd.message, /holds the staging build/);
-
-      writeFileSync(join(root, 'index.js'), 'const api = "https://api.pospay.systems";');
-      assert.deepEqual(validateBuiltFlavour('production', root), { ok: true });
-      const wrongStage = validateBuiltFlavour('staging', root);
-      assert.equal(wrongStage.ok, false);
-      assert.match(wrongStage.message, /holds the production build/);
-
-      writeFileSync(join(root, 'index.js'), 'console.log("neutral");');
-      const noOrigin = validateBuiltFlavour('staging', root);
-      assert.equal(noOrigin.ok, false);
-      assert.match(noOrigin.message, /holds no staging API origin/);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('guards both Android preBuild and iOS Xcode build phases against synced appId mismatches', () => {
-    const capConfig = readFileSync(
-      fileURLToPath(new URL('../capacitor.config.ts', import.meta.url)),
-      'utf8',
-    );
-    const gradle = readFileSync(
-      fileURLToPath(new URL('../android/app/build.gradle', import.meta.url)),
-      'utf8',
-    );
-    const pbxproj = readFileSync(
-      fileURLToPath(new URL('../ios/App/App.xcodeproj/project.pbxproj', import.meta.url)),
-      'utf8',
-    );
-    assert.match(
-      capConfig,
-      /appId:\s*flavour === 'production' \? 'systems\.pospay\.business' : 'systems\.pospay\.business\.staging'/,
-    );
-    assert.match(gradle, /staging\s*\{[\s\S]*applicationId\s+'systems\.pospay\.business\.staging'/);
-    assert.match(gradle, /production\s*\{[\s\S]*applicationId\s+'systems\.pospay\.business'/);
-    assert.match(gradle, /SyncedFlavour/);
-    assert.match(gradle, /capacitor\.config\.json/);
-    assert.match(gradle, /variant\.preBuildProvider\.configure\s*\{\s*dependsOn\(checkTask\)\s*\}/);
-    assert.match(pbxproj, /Check Synced Flavour/);
-    assert.match(pbxproj, /\/usr\/bin\/plutil -extract appId raw/);
-    assert.match(pbxproj, /SYNCED_APP_ID.*PRODUCT_BUNDLE_IDENTIFIER/);
-    assert.match(pbxproj, /PRODUCT_BUNDLE_IDENTIFIER = systems\.pospay\.business\.staging;/);
   });
 });

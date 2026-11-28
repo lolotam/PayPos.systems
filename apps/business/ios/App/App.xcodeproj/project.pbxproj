@@ -172,7 +172,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\nCONFIG_PATH=\"$SRCROOT/App/capacitor.config.json\"\nif [ ! -f \"$CONFIG_PATH\" ]; then\n  echo \"error: Missing $CONFIG_PATH; run sync:staging or sync:production first.\" >&2\n  exit 1\nfi\nSYNCED_APP_ID=\"$(/usr/bin/plutil -extract appId raw -o - \"$CONFIG_PATH\" 2>/dev/null || true)\"\nif [ \"$SYNCED_APP_ID\" != \"$PRODUCT_BUNDLE_IDENTIFIER\" ]; then\n  echo \"error: Synced capacitor.config.json appId '$SYNCED_APP_ID' does not match PRODUCT_BUNDLE_IDENTIFIER '$PRODUCT_BUNDLE_IDENTIFIER'.\" >&2\n  exit 1\nfi\n";
+			shellScript = "set -e\nif ! command -v node > /dev/null 2>&1; then\n  echo \"error: node is required to check the synced flavour; run the build from a shell that has the repo's node.\" >&2\n  exit 1\nfi\nnode \"$SRCROOT/../scripts/native-flavour.mjs\" --config \"$SRCROOT/App/capacitor.config.json\" --expected \"$PRODUCT_BUNDLE_IDENTIFIER\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
