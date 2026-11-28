@@ -14,7 +14,7 @@ const freshInstant = '2026-10-13T09:00:00.000Z';
 const nightPerformer = { id: id(6), name_ar: null, name_en: 'Night performer', employee_number: 7, not_clocked_in_warning: true, approved_leave_warning: false };
 const dayPerformer = { id: id(16), name_ar: null, name_en: 'Day performer', employee_number: 8, not_clocked_in_warning: false, approved_leave_warning: false };
 
-it('refreshes performer options when switching from an explicit time back to now after midnight', async () => {
+it.each(['explicit', 'now'])('refreshes performer options after midnight with %s selected', async (mode) => {
   let elapsed = 0;
   vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
   state.get.mockImplementation((path: string, init: unknown) => {
@@ -26,10 +26,12 @@ it('refreshes performer options when switching from an explicit time back to now
   });
   renderPage();
   expect(await screen.findByRole('option', { name: 'Night performer (7)' })).toBeTruthy();
-  fireEvent.change(screen.getByLabelText(t('en', 'serviceSessions.occurredAt')), {
-    target: { value: '2026-10-12T23:55:00' },
-  });
-  await waitFor(() => expect(performerInstant()).toBe('2026-10-12T20:55:00.000Z'));
+  if (mode === 'explicit') {
+    fireEvent.change(screen.getByLabelText(t('en', 'serviceSessions.occurredAt')), {
+      target: { value: '2026-10-12T23:55:00' },
+    });
+    await waitFor(() => expect(performerInstant()).toBe('2026-10-12T20:55:00.000Z'));
+  }
   elapsed = 30_000;
   fireEvent.click(screen.getByRole('button', { name: t('en', 'serviceSessions.useNow') }));
   expect(await screen.findByRole('option', { name: 'Day performer (8)' })).toBeTruthy();

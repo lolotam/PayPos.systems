@@ -33,7 +33,7 @@ export function SessionTimeField({ context, disabled = false, onUseNow }: {
         setInvalidLocal(local); field.onChange(converted.error ? '' : converted.instant);
       }} />
     <Button type="button" variant="outline" onClick={() => {
-      if (field.value !== undefined) onUseNow?.();
+      onUseNow?.();
       field.onChange(undefined);
     }}>{t(locale, 'serviceSessions.useNow')}</Button>
     <p id={`${id}-zone`} className="text-sm text-muted-foreground">{t(locale, 'serviceSessions.timezone')} <bdi>{timezone}</bdi></p>
