@@ -8545,6 +8545,8 @@ export interface components {
             provenance: "SOLD" | "IMPORTED";
             name_en: string;
             name_ar: string | null;
+            /** Format: date-time */
+            sold_at?: string | null;
             /** Format: date */
             expires_on: string;
             expired: boolean;
@@ -8822,6 +8824,7 @@ export interface components {
             /** Format: date-time */
             generated_at: string;
             business_timezone: string;
+            branch_timezone?: string;
             recorder_membership_ids: string[];
             /** Format: uuid */
             recorder_membership_id: string;
@@ -8830,6 +8833,7 @@ export interface components {
             /** Format: date-time */
             generated_at: string;
             business_timezone: string;
+            branch_timezone?: string;
             recorder_membership_ids: string[];
             /** @enum {string|null} */
             recorder_membership_id: null;
@@ -23980,7 +23984,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Own choices, business timezone and server instant; limit only after verified selection. */
+            /** @description Own choices, business and branch timezones, and server instant; limit only after verified selection. */
             200: {
                 headers: {
                     [name: string]: unknown;
