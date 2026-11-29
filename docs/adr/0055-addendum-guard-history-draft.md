@@ -1,10 +1,10 @@
-# DRAFT addendum to ADR-0055 — the macOS guard's history read at the measured volume
+# Addendum to ADR-0055 — the macOS guard's history read at the measured volume
 
-> **DRAFT — NOT ACCEPTED, NOT PART OF ADR-0055.** This file records what the live repository
-> shows, what the guard does with that data, the alternatives, and the question for the owner.
-> It changes nothing on its own: ADR-0055, the allowance, the slot count, the workflow
-> permissions, the credentials and the spend limits stay exactly as they are until the owner
-> decides. The wording below keeps the decision open on purpose.
+> **Accepted on 2026-11-29.** Waleed chose alternative E, accepting safe refusal at the
+> measured volume. Alternative A, the cumulative ledger, must be implemented and verified
+> before the repository becomes private. Waleed explicitly approved this deferral under PP-285.
+> The PR admission leg stays read-only, and the slot release job with `contents: write`
+> is restricted to `push` and `workflow_dispatch`.
 
 **Related:** [ADR-0055 §6 decision 6](./0055-store-apps-capacitor-shell.md) (the six guard
 rules), [spec 065](../specs/065-mob-app-shell/spec.md), PR #1395 (M-1b).
@@ -19,8 +19,7 @@ Two reviews of the M-1b guard found the answer unreliable on the live data, and 
 measurements below show why. One finding is a defect in the guard's own code and is fixed in
 this branch. The other is a property of the repository's volume: at the measured volume, the
 read that ADR-0055 prescribes cannot be completed inside the admission job's own budget with
-the permissions ADR-0055 prescribes. That half needs an owner decision, which is what this
-draft is for.
+the permissions ADR-0055 prescribes. The owner decision in section 7 sets the interim behavior.
 
 ## 2. What was measured
 
@@ -222,15 +221,12 @@ The `pull_request` admission job (`macos-preflight-pr`) holds `actions: read` an
 small Ubuntu jobs that reserve and free a slot", and the PR leg is not one of them. On a
 private repository the PR leg therefore cannot reserve a slot at all, so the stage-B iOS check
 on a pull request (ADR-0055: "a PR only when it changes `apps/business/**`, `mobile.yml` or a
-`@capacitor/*` dependency") cannot run there. This branch adds the missing release leg on
-`pull_request` (the same release job, no new write-token holder), so that a reservation made
-on a PR is freed; but the reservation itself still needs a write token the PR leg does not
-have. **Whether the PR leg may hold the write token, or the PR path stays reservation-free, is
-the owner's call** and is not decided here.
+`@capacitor/*` dependency") cannot run there. The approved PR leg remains read-only and the
+release job excludes `pull_request`.
 
-## 7. The question for the owner
+## 7. Owner decision
 
-1. Which alternative (A–E) should replace today's complete read at the measured volume?
-2. If A: may the `pull_request` admission leg hold the write token, or does the PR path stay
-   reservation-free (which keeps the ledger on the push/dispatch leg only)?
-3. If A: who runs the per-cycle backfill, and does the cycle's iOS build wait for it?
+Waleed, 2026-11-29, about 11:58 Kuwait: «نكتفي بالإصلاحات، ونبني السجل قبل ما الريبو يبقى private (المقترح)».
+
+The ledger implementation must establish backfill ownership and prove completeness before the
+visibility change. Existing admission timeouts, allowances and permissions apply in the interim.
