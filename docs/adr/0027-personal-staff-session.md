@@ -4,6 +4,47 @@
 - Date: 2026-10-04
 - Sources: Owner decision 2026-10-04; ADR-0013 §§6–9; ADR-0019 Q4
 
+## Addendum — reception QR and PIN on a personal phone (PP-285.2(b))
+
+**Status:** Owner confirmed reception approval in PP-285.2(b)-1. Independent security review
+closed without blockers. Abu Salem's decision is pending. The attendance card and
+existing personal OTP flow keep their current contracts.
+
+**Decision.** Use the [reception proof ceremony](0019-staff-otp-login.md#addendum--reception-qr-and-pin-for-personal-sign-in-pp-2852b)
+to sign in to «شغلي» with the employee's own permanent PIN. This amends the 2026-10-21
+addendum's “needs no PIN step” only for this new sign-in method. Personal OTP still has no
+PIN step, and neither method opens a reception private-view window. The authenticated principal is
+the employee's verified global user. The source device, tenant, business, branch and immutable
+authentication method are set by the server from the ceremony. Verify the approved user,
+active employee and covering membership in the candidate tenant at issuance and on own-scope
+requests. The originating branch must still grant current authority. The four own reads cover
+services performed, commissions, attendance history and ratings, subject to their existing
+permission, feature and history rules. The branch proving authority does not remove otherwise
+eligible historical records in the same business. No other employee's records, other-workspace
+access or operational write is granted by this method.
+
+Issue the existing isolated `STAFF_PERSONAL` cookie with a server-only QR/PIN authentication
+method and an absolute eight-hour deadline starting at successful durable session issuance.
+Neither the approval time nor a standalone PIN comparison starts the session. No sliding
+renewal, extension by scanning, or inheritance of the reception operator's deadline. Replace
+earlier personal sessions only after the new session is durable, using existing per-user
+serialization. Logout, stop-access, phone change and eligibility revocation apply as today.
+QR/PIN credentials do not authorize ordinary admin, kiosk, device or platform routes. They
+confer no enrollment or attendance authority.
+
+**Enrollment.** Deny first enrollment, registration options and finish, replacement and rebinding
+under this method, including when there is no existing binding. Registration options and verify
+currently require a live personal session issued by personal OTP. When WhatsApp OTP delivery is
+closed, this design adds no enrollment bootstrap for a new employee. She can read «شغلي» and use
+her attendance card at reception. Phone attendance still requires the existing attendance flow
+and a valid binding and assertion under [ADR-0039](0039-passkey-installation-lock.md). A QR/PIN
+session alone cannot call attendance challenge or assertion routes, even for an employee with
+a binding. A QR/PIN session must carry its method marker. Enrollment must positively require
+the OTP method after rollout. Before opening QR/PIN issuance, let the pre-marker eight-hour
+sessions expire under existing rules while newly issued OTP sessions carry their marker.
+Any later permission to enroll directly from
+this flow needs a separate owner-approved authorization decision.
+
 ## Context
 
 ADR-0019 STAFF_POS proves an operator at a paired kiosk. Enrolling its authenticator
