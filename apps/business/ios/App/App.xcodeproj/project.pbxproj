@@ -172,7 +172,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\nif ! command -v node > /dev/null 2>&1; then\n  echo \"error: node is required to check the synced flavour; run the build from a shell that has the repo's node.\" >&2\n  exit 1\nfi\nnode \"$SRCROOT/../scripts/native-flavour.mjs\" --config \"$SRCROOT/App/capacitor.config.json\" --expected \"$PRODUCT_BUNDLE_IDENTIFIER\"\n";
+			shellScript = "set -e\nif ! command -v node > /dev/null 2>&1; then\n  echo \"error: node is required to check the synced flavour; run the build from a shell that has the repo's node.\" >&2\n  exit 1\nfi\nnode \"$SRCROOT/../../scripts/native-flavour.mjs\" --config \"$SRCROOT/App/capacitor.config.json\" --expected \"$PRODUCT_BUNDLE_IDENTIFIER\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

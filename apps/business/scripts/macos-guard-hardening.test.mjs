@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { finishedJobMinutes } from './macos-guard-accounting.mjs';
-import { createGithubIo, cycleStartMs } from './macos-guard-github.mjs';
+import { createGithubIo } from './macos-guard-github.mjs';
+import { cycleStartMs } from './macos-guard-time.mjs';
 import { configFromEnv, createGuard } from './macos-guard.mjs';
 
 const NOW = Date.parse('2026-10-24T10:00:00.000Z');
@@ -148,6 +149,94 @@ describe('timestamp validation fail-closed behavior (#617)', () => {
     }).admit();
     assert.equal(result.count, 45);
     assert.equal(result.admitted, false);
+  });
+
+  it('charges the timeout when a concluded job has no start time (#1395)', async () => {
+    // بداية مجهولة معناها «ما نعرفش إن الشغلانة ما اشتغلتش» — فالمهلة هي الحد الأعلى
+    // المضمون، مش صفر. الشغلانة المتخطّاة (skipped) هي الاستثناء الوحيد.
+    const io = {
+      readSlot: async () => null,
+      listMacosJobs: async () => [
+        {
+          runId: '9',
+          runAttempt: '1',
+          jobId: 'job-1',
+          labels: ['macos-latest'],
+          conclusion: 'success',
+          createdAt: NOW - 10 * 60_000,
+          startedAt: null,
+          completedAt: NOW,
+        },
+      ],
+    };
+    const result = await createGuard({
+      io,
+      config: config({ slots: 1, allowanceMinutes: 80 }),
+    }).admit();
+    assert.equal(result.count, 45);
+    assert.equal(result.admitted, false);
+  });
+
+  it('counts a finished job once when its slot is still reserved (#1395)', async () => {
+    // شغلانة خلصت من 10 دقايق، بس خانتها لسه محجوزة (شغلانة التانية في نفس التشغيل لسه
+    // شغالة). الشغلانة بتتقصّ مرة واحدة: بدقايقها الفعلية، مش مهلة الخانة كمان.
+    const io = {
+      readSlot: async (index) =>
+        index === 1
+          ? {
+              slot: 1,
+              owner: '7/1/ios/staging',
+              leaseEnd: new Date(NOW + 120 * 60_000).toISOString(),
+              sha: 'sha-1',
+            }
+          : null,
+      listMacosJobs: async () => [
+        {
+          runId: '7',
+          runAttempt: '1',
+          jobId: 'job-1',
+          name: 'ios staging',
+          labels: ['macos-latest'],
+          conclusion: 'success',
+          createdAt: NOW - 30 * 60_000,
+          startedAt: NOW - 30 * 60_000,
+          completedAt: NOW - 20 * 60_000,
+        },
+      ],
+    };
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.count, 10);
+  });
+
+  it('keeps the conservative timeout when the reserved job cannot be matched (#1395)', async () => {
+    // المطابقة مش مؤكدة (الاسم مش هو `ios staging`)، فالمهلة بتفضل مع الدقائق الفعلية:
+    // العدّ بيتحفّظ وما بيقلّش أبداً.
+    const io = {
+      readSlot: async (index) =>
+        index === 1
+          ? {
+              slot: 1,
+              owner: '7/1/ios/staging',
+              leaseEnd: new Date(NOW + 120 * 60_000).toISOString(),
+              sha: 'sha-1',
+            }
+          : null,
+      listMacosJobs: async () => [
+        {
+          runId: '7',
+          runAttempt: '1',
+          jobId: 'job-1',
+          name: 'ios production',
+          labels: ['macos-latest'],
+          conclusion: 'success',
+          createdAt: NOW - 30 * 60_000,
+          startedAt: NOW - 30 * 60_000,
+          completedAt: NOW - 20 * 60_000,
+        },
+      ],
+    };
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.count, 45 + 10);
   });
 
   it('charges a queued job that has no timestamp of its own', async () => {

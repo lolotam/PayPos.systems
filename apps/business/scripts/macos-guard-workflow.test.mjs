@@ -79,9 +79,10 @@ describe('workflow macOS and reusable-workflow guard (#615)', () => {
     ].join('\n');
     const multilineFindings = findUnguardedMacosWorkflowLines('other.yml', multilineSample);
     assert.equal(multilineFindings.length, 3);
+    // الملاحظة بتقف عند سطر `runs-on` نفسه: هو السطر اللي فيه اختيار الـ runner.
     assert.deepEqual(
       multilineFindings.map((f) => f.lineNumber),
-      [4, 7, 8],
+      [3, 6, 8],
     );
 
     const alignedStepsSample = [
@@ -97,5 +98,94 @@ describe('workflow macOS and reusable-workflow guard (#615)', () => {
     const alignedFindings = findUnguardedMacosWorkflowLines('other.yml', alignedStepsSample);
     assert.equal(alignedFindings.length, 1);
     assert.equal(alignedFindings[0].lineNumber, 8);
+  });
+
+  it('flags a macOS label after a comma in a flow runner list (#1395)', () => {
+    const sample = [
+      'jobs:',
+      '  build:',
+      '    runs-on: [self-hosted, macos]',
+      '  safe:',
+      '    runs-on: [self-hosted, ubuntu-24.04]',
+    ].join('\n');
+
+    const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
+    assert.deepEqual(
+      findings.map((f) => f.lineNumber),
+      [3],
+    );
+  });
+
+  it('flags a macOS label in a runner list without indentation (#1395)', () => {
+    const sample = [
+      'jobs:',
+      '  build:',
+      '    runs-on:',
+      '    - ubuntu-24.04',
+      '    - macos-latest',
+    ].join('\n');
+
+    const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
+    assert.deepEqual(
+      findings.map((f) => f.lineNumber),
+      [3],
+    );
+  });
+
+  it('flags a macOS label in a runner list that spans several lines (#1395)', () => {
+    const sample = [
+      'jobs:',
+      '  build:',
+      '    runs-on: [',
+      '      self-hosted,',
+      '      macos-latest',
+      '    ]',
+    ].join('\n');
+
+    const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
+    assert.deepEqual(
+      findings.map((f) => f.lineNumber),
+      [3],
+    );
+  });
+
+  it('refuses a runner selector written as a mapping (#1395)', () => {
+    const sample = ['jobs:', '  build:', '    runs-on:', '      os: macos-latest'].join('\n');
+
+    const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
+    assert.equal(findings.length, 1);
+    assert.match(findings[0].reason, /cannot read/);
+  });
+
+  it('refuses a runner selector with a nested list (#1395)', () => {
+    const sample = ['jobs:', '  build:', '    runs-on: [[self-hosted], macos]'].join('\n');
+
+    const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
+    assert.equal(findings.length, 1);
+    assert.match(findings[0].reason, /cannot read/);
+  });
+
+  it('flags a quoted runner key the same as a plain one', () => {
+    const sample = ['jobs:', '  build:', '    "runs-on": macos-latest'].join('\n');
+
+    const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
+    assert.deepEqual(
+      findings.map((f) => f.lineNumber),
+      [3],
+    );
+  });
+
+  it('does not read a runner selector written inside a shell block (#1395)', () => {
+    const sample = [
+      'jobs:',
+      '  build:',
+      '    runs-on: ubuntu-24.04',
+      '    steps:',
+      '      - run: |',
+      '          echo "runs-on: macos-latest"',
+      '          echo "runs-on: [self-hosted, macos]"',
+    ].join('\n');
+
+    assert.deepEqual(findUnguardedMacosWorkflowLines('other.yml', sample), []);
   });
 });

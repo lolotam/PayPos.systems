@@ -4,7 +4,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createGithubIo, MAX_RUN_PAGES, parseTimestamp } from './macos-guard-github.mjs';
+import { createGithubIo } from './macos-guard-github.mjs';
+import { MAX_RUN_PAGES } from './macos-guard-history.mjs';
+import { parseTimestamp } from './macos-guard-time.mjs';
 
 const API = 'https://api.github.com';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -368,6 +370,90 @@ describe('reading the macOS jobs', () => {
     const jobs = await io.listMacosJobs();
     assert.equal(jobs.length, 1);
     assert.equal(jobs[0].createdAt, null);
+  });
+
+  it('refuses a job without an id instead of guessing its identity (#1395)', async () => {
+    // المعرّف البديل (ترتيب الشغلانة في الصفحة) كان بيرجع لنفس القيمة في صفحتين
+    // مختلفتين، فشغلانتين مختلفتين كانوا بياخدوا نفس المفتاح والتانية بتضيع من العدّ.
+    const { impl } = fakeFetch((call) => {
+      if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
+        return {
+          status: 200,
+          body: {
+            workflow_runs: [
+              { id: 5, created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+            ],
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          jobs: [{ labels: ['macos-latest'], conclusion: 'success', started_at: null }],
+        },
+      };
+    });
+    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+    await assert.rejects(() => io.listMacosJobs(), /has no id/);
+  });
+});
+
+describe('the wall-clock bound of the history read (#1395)', () => {
+  const NOW = Date.parse('2026-11-29T07:00:00.000Z');
+
+  function runList() {
+    const body = {
+      workflow_runs: [
+        { id: 5, created_at: new Date(NOW).toISOString(), updated_at: new Date(NOW).toISOString() },
+      ],
+    };
+    return { ok: true, status: 200, json: async () => body };
+  }
+
+  it('refuses when the body of the last answer arrives after the budget', async () => {
+    let clock = NOW;
+    const io = createGithubIo({
+      token: 't',
+      repository: 'o/r',
+      fetch: async (url) => {
+        clock += 100;
+        if (url.includes('/actions/workflows/mobile.yml/runs')) return runList();
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            clock += 100;
+            return { jobs: [] };
+          },
+        };
+      },
+      historyDeadlineMs: 150,
+      now: () => clock,
+    });
+    await assert.rejects(() => io.listMacosJobs({ now: NOW }), /did not fit in the time budget/);
+  });
+
+  it('refuses when the body of an answer cannot be read after the budget', async () => {
+    let clock = NOW;
+    const io = createGithubIo({
+      token: 't',
+      repository: 'o/r',
+      fetch: async (url) => {
+        clock += 100;
+        if (url.includes('/actions/workflows/mobile.yml/runs')) return runList();
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            clock += 100;
+            throw new Error('the body stream was aborted');
+          },
+        };
+      },
+      historyDeadlineMs: 150,
+      now: () => clock,
+    });
+    await assert.rejects(() => io.listMacosJobs({ now: NOW }), /did not fit in the time budget/);
   });
 });
 

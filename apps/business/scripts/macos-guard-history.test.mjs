@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { countMacosMinutes, finishedJobMinutes } from './macos-guard-accounting.mjs';
-import { createGithubIo, MAX_HISTORY_REQUESTS } from './macos-guard-github.mjs';
+import { createGithubIo } from './macos-guard-github.mjs';
+import { MAX_HISTORY_REQUESTS } from './macos-guard-history.mjs';
 
 const NOW = Date.parse('2026-11-29T07:00:00.000Z');
 const CYCLE_START = Date.UTC(2026, 10, 1);
@@ -169,7 +170,8 @@ describe('the monthly history at the measured volume (2026-11-29)', () => {
       now: () => clock,
     });
     await assert.rejects(() => io.listMacosJobs({ now: NOW }), /did not fit in the time budget/);
-    assert.ok(clock - NOW > 1000);
+    // القراءة وقفت مع خلاص الوقت، مش بعد ما تخلص.
+    assert.ok(clock - NOW >= 1000);
   });
 });
 

@@ -10,10 +10,10 @@ import {
   createGithubIo,
   DEFAULT_HISTORY_DEADLINE_MS,
   DEFAULT_MAX_REQUESTS,
-  parseTimestamp,
   SLOT_REF_PREFIX,
 } from './macos-guard-github.mjs';
 import { claimSlot, readSlots, releaseSlot } from './macos-guard-slots.mjs';
+import { parseTimestamp } from './macos-guard-time.mjs';
 import { findUnguardedMacosWorkflowLines, scanWorkflowDirectory } from './macos-guard-workflow.mjs';
 
 export { findUnguardedMacosWorkflowLines, scanWorkflowDirectory, SLOT_REF_PREFIX };

@@ -1,7 +1,7 @@
 // دورة حياة خانة الحجز (ADR-0055 قرار 6، قاعدة 2): الخانة مرجع GitHub ثابت، إنشاء المرجع
 // ذرّي (بيفشل لو الخانة موجودة)، والخانة المنتهية بترجع بالـ compare-and-swap نفسه.
 
-import { parseTimestamp } from './macos-guard-github.mjs';
+import { parseTimestamp } from './macos-guard-time.mjs';
 
 function refusal(config, reason, count = null, owner = config.owner) {
   return { admitted: false, slot: null, owner, count, reason };

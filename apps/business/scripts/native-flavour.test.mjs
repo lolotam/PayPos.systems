@@ -68,6 +68,20 @@ describe('the synced flavour decision (#565)', () => {
 describe('the iOS build phase on a synthetic tree (#565)', () => {
   const isWindows = process.platform === 'win32';
 
+  /**
+   * الشجرة الوهمية بترسم عمق المشروع الحقيقي: `SRCROOT` عند Xcode هو المجلد اللي فيه
+   * `App.xcodeproj` يعني `apps/business/ios/App`، فالسكربت المشترك على مستويين فوقه
+   * (`apps/business/scripts`) وملف الإعدادات جوه `App` جواه (`ios/App/App`).
+   */
+  function syntheticTree(root, appId) {
+    const srcRoot = join(root, 'ios', 'App');
+    mkdirSync(join(srcRoot, 'App'), { recursive: true });
+    mkdirSync(join(root, 'scripts'), { recursive: true });
+    copyFileSync(scriptPath('./native-flavour.mjs'), join(root, 'scripts', 'native-flavour.mjs'));
+    writeFileSync(join(srcRoot, 'App', 'capacitor.config.json'), JSON.stringify({ appId }));
+    return srcRoot;
+  }
+
   it(
     'accepts a build whose synced app id matches the bundle id',
     {
@@ -76,21 +90,11 @@ describe('the iOS build phase on a synthetic tree (#565)', () => {
     () => {
       const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
       try {
-        const iosDir = join(root, 'ios');
-        mkdirSync(join(iosDir, 'App'), { recursive: true });
-        mkdirSync(join(root, 'scripts'), { recursive: true });
-        copyFileSync(
-          scriptPath('./native-flavour.mjs'),
-          join(root, 'scripts', 'native-flavour.mjs'),
-        );
-        writeFileSync(
-          join(iosDir, 'App', 'capacitor.config.json'),
-          JSON.stringify({ appId: STAGING_ID }),
-        );
+        const srcRoot = syntheticTree(root, STAGING_ID);
 
         const result = spawnSync('sh', ['-c', iosFlavourPhaseScript()], {
           encoding: 'utf8',
-          env: { ...process.env, SRCROOT: iosDir, PRODUCT_BUNDLE_IDENTIFIER: STAGING_ID },
+          env: { ...process.env, SRCROOT: srcRoot, PRODUCT_BUNDLE_IDENTIFIER: STAGING_ID },
         });
         assert.equal(result.status, 0, result.stderr);
       } finally {
@@ -107,21 +111,11 @@ describe('the iOS build phase on a synthetic tree (#565)', () => {
     () => {
       const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
       try {
-        const iosDir = join(root, 'ios');
-        mkdirSync(join(iosDir, 'App'), { recursive: true });
-        mkdirSync(join(root, 'scripts'), { recursive: true });
-        copyFileSync(
-          scriptPath('./native-flavour.mjs'),
-          join(root, 'scripts', 'native-flavour.mjs'),
-        );
-        writeFileSync(
-          join(iosDir, 'App', 'capacitor.config.json'),
-          JSON.stringify({ appId: STAGING_ID }),
-        );
+        const srcRoot = syntheticTree(root, STAGING_ID);
 
         const result = spawnSync('sh', ['-c', iosFlavourPhaseScript()], {
           encoding: 'utf8',
-          env: { ...process.env, SRCROOT: iosDir, PRODUCT_BUNDLE_IDENTIFIER: PRODUCTION_ID },
+          env: { ...process.env, SRCROOT: srcRoot, PRODUCT_BUNDLE_IDENTIFIER: PRODUCTION_ID },
         });
         assert.equal(result.status, 1);
         assert.match(result.stderr, /does not match the native app id/);
@@ -141,6 +135,9 @@ describe('the native build wiring (#565)', () => {
 
     const phase = iosFlavourPhaseScript();
     assert.match(phase, /native-flavour\.mjs/);
+    // `SRCROOT` عند Xcode هو `apps/business/ios/App` (المجلد اللي فيه `App.xcodeproj`)،
+    // فالسكربت المشترك على `apps/business/scripts` محتاج مستويين فوقه.
+    assert.match(phase, /\$SRCROOT\/\.\.\/\.\.\/scripts\/native-flavour\.mjs/);
     assert.match(phase, /--expected "\$PRODUCT_BUNDLE_IDENTIFIER"/);
   });
 });
