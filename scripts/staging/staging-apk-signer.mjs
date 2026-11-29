@@ -26,6 +26,7 @@ const DIGEST_LINE = new RegExp(
 );
 // شهادة الـsource stamp هي شهادة Google مش توقيع التطبيق، فسطرها ما بيتحسبش في المقارنة.
 const SOURCE_STAMP_LABEL = /^Source Stamp Signer:/i;
+const SCHEME_LABEL = /^(?:V[12]|V3(?:\.[01])?|V3\.2 Hybrid (?:Classical|PQC)) Signer:$/i;
 const HEX_64 = /^[0-9A-F]{64}$/;
 const MAX_DIAGNOSTIC_LINES = 200;
 const MAX_LINE_LENGTH = 200;
@@ -44,21 +45,29 @@ export function canonicalDigest(value) {
  * يستخرج بصمات SHA-256 لشهادات التوقيع من مخرجات apksigner.
  *
  * @param {string} output مخرجات `apksigner verify --print-certs` (stdout و stderr)
- * @returns {{ digests: string[], malformed: number }} البصمات الصالحة وعدد سطور البصمة التالفة
+ * @returns {{ digests: string[], malformed: number, requiresCount: boolean }} البصمات وعدد السطور التالفة وحاجة العدّاد
  */
 export function parseSignerDigests(output) {
   const digests = [];
   let malformed = 0;
+  let requiresCount = false;
   for (const line of output.split(/\r?\n/)) {
     const match = DIGEST_LINE.exec(line);
     if (match === null) continue;
     if (SOURCE_STAMP_LABEL.test(match[1])) continue;
+    if (match[1].endsWith(':')) {
+      requiresCount = true;
+      if (!SCHEME_LABEL.test(match[1])) {
+        malformed += 1;
+        continue;
+      }
+    }
     const value = match[2];
     const digest = canonicalDigest(value);
     if (!/\s/.test(value) && HEX_64.test(digest)) digests.push(digest);
     else malformed += 1;
   }
-  return { digests, malformed };
+  return { digests, malformed, requiresCount };
 }
 
 /**
@@ -70,7 +79,7 @@ export function parseSignerDigests(output) {
 export function neutralizeControlChars(text) {
   return text.replace(
     // eslint-disable-next-line no-control-regex -- matching the control characters is the whole point here
-    /[\u0000-\u001f\u007f\u2028\u2029]/g,
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
     (char) => `\\x${char.codePointAt(0).toString(16).padStart(2, '0')}`,
   );
 }
@@ -86,9 +95,11 @@ export function neutralizeControlChars(text) {
 export function diagnosticLines(output) {
   const split = output.split(/\r?\n/);
   const lines = split.length > 0 && split[split.length - 1] === '' ? split.slice(0, -1) : split;
-  const shown = lines
-    .slice(0, MAX_DIAGNOSTIC_LINES)
-    .map((line) => neutralizeControlChars(line).slice(0, MAX_LINE_LENGTH));
+  const shown = lines.slice(0, MAX_DIAGNOSTIC_LINES).map((line) =>
+    neutralizeControlChars(line)
+      .replace(/::|##\[/g, (marker) => `\\x${marker.charCodeAt(0).toString(16)}${marker.slice(1)}`)
+      .slice(0, MAX_LINE_LENGTH),
+  );
   if (lines.length > MAX_DIAGNOSTIC_LINES) {
     shown.push(
       `... ${lines.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
@@ -104,13 +115,14 @@ export function diagnosticLines(output) {
  * @param {string} output مخرجات apksigner
  * @returns {boolean} هل التوقيع واحد
  */
-function reportsSingleSigner(output) {
+function reportsSingleSigner(output, requiresCount) {
   const declaredCounts = [...output.matchAll(/^\s*Number of signers:\s*([^\r\n]*)/gim)];
+  if (requiresCount && declaredCounts.length !== 1) return false;
   if (declaredCounts.some((match) => match[1].trim() !== '1')) return false;
   const signerNumbers = new Set(
     [...output.matchAll(/^\s*Signer #(\d+)\b/gim)].map((match) => match[1]),
   );
-  return signerNumbers.size <= 1;
+  return [...signerNumbers].every((number) => number === '1');
 }
 
 /**
@@ -129,9 +141,9 @@ export function checkApkSigner(output, expected) {
       diagnostic: [],
     };
   }
-  const { digests, malformed } = parseSignerDigests(output);
+  const { digests, malformed, requiresCount } = parseSignerDigests(output);
   const diagnostic = diagnosticLines(output);
-  if (!reportsSingleSigner(output)) {
+  if (!reportsSingleSigner(output, requiresCount)) {
     return { code: 1, message: 'apksigner did not report a single signer', diagnostic };
   }
   if (digests.length === 0) {
@@ -146,7 +158,7 @@ export function checkApkSigner(output, expected) {
   if (distinct.length !== 1 || malformed > 0) {
     return {
       code: 1,
-      message: `expected exactly one signer certificate, found ${distinct.length} distinct (${malformed} unparsable): ${distinct.join(', ')}`,
+      message: `expected exactly one signer certificate, found ${distinct.length} distinct (${malformed} unparsable)`,
       diagnostic,
     };
   }

@@ -3,9 +3,11 @@
 //
 // ملاحظة على الشكل (#1398، O-6): `apksigner` غيّر شكل سطر الشهادة بين إصدارات أدوات
 // البناء. `build-tools 35.0.1` بيطبع `Signer #1 certificate SHA-256 digest: …`، و
-// `build-tools 37.0.0` (الليRunner بينصّبه) بيطبع `V2 Signer: certificate SHA-256 digest: …`.
+// `build-tools 37.0.0` بيطبع `V2 Signer: certificate SHA-256 digest: …`.
 // أول تسعة أسطر تحت ثابتة verbatim من لوج شغلانة `main` (46279946011 / job 141399607421)،
-// وباقي السطور بالشكل الحقيقي لأداة 37.0.0 على نسخة موقّعة بمخطط v2 بس.
+// سطر SHA-256 أدناه من `apksigner verify -v --print-certs --max-sdk-version 27 F-Droid.apk`.
+// SHA-256 للـ APK العام: DAC55A0D17B1EDF7E7286B48CFBD70C7C52FBB32A00AF062C68830A437C47959
+// SHA-256 لـ apksigner.jar: 2DEFAD215D7FF52968A409CDE528CDAEF7918B115E276B8E3378CA7A178E4180
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -44,6 +46,12 @@ Verified using v4 scheme (APK Signature Scheme v4): false
 Verified for SourceStamp: false
 Number of signers: 1
 `;
+
+test('Build Tools 37 reads the captured public APK certificate digest', () => {
+  const digest = '43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab';
+  const output = `${V2_ONLY_SUMMARY}V2 Signer: certificate SHA-256 digest: ${digest}\n`;
+  assert.equal(checkApkSigner(output, digest).apkDigest, digest.toUpperCase());
+});
 
 // سطور الشهادة بالشكل الحقيقي لأداة 37.0.0: اسم المخطط قبل كل سطر. اسم الـDN والبصمات
 // التانية هنا وهمية (الشكل هو المطلوب في الفحص، مش القيمة).
@@ -92,6 +100,15 @@ test('the source stamp certificate is not the APK signer', () => {
   const result = checkApkSigner(out, KEY);
   assert.equal(result.code, 0);
   assert.equal(result.apkDigest, KEY);
+});
+
+test('scheme-prefixed digests require a known label and one declared signer', () => {
+  const digestLine = `V2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  for (const output of [digestLine, `Number of signers: 2\n${digestLine}`]) {
+    assert.match(checkApkSigner(output, KEY).message, /did not report a single signer/);
+  }
+  const unknown = `Undocumented Signer: certificate SHA-256 digest: ${KEY}\n`;
+  assert.equal(checkApkSigner(V2_ONLY_SUMMARY + digestLine + unknown, KEY).code, 1);
 });
 
 test('a missing digest is reported as missing, not as a mismatch', () => {
@@ -163,10 +180,12 @@ test('digest normalisation and parsing helpers', () => {
   assert.deepEqual(parseSignerDigests(`x\nSigner #1 certificate SHA-256 digest: ${KEY}\n`), {
     digests: [KEY],
     malformed: 0,
+    requiresCount: false,
   });
   assert.deepEqual(parseSignerDigests(`V2 Signer: certificate SHA-256 digest: ${KEY}\n`), {
     digests: [KEY],
     malformed: 0,
+    requiresCount: true,
   });
 });
 
@@ -192,6 +211,13 @@ test('the diagnostic is bounded in the number of lines and says so', () => {
   const lines = diagnosticLines(`${'line\n'.repeat(300)}`);
   assert.equal(lines.length, 201);
   assert.match(lines[200], /100 more line\(s\) were not shown/);
+});
+
+test('diagnostics escape workflow command markers and C1 control characters', () => {
+  assert.deepEqual(diagnosticLines('WARNING: ::error::message\u009b\n##[warning]message'), [
+    'WARNING: \\x3a:error\\x3a:message\\x9b',
+    '\\x23#[warning]message',
+  ]);
 });
 
 test('the diagnostic handles an empty output and the exact line limit', () => {
