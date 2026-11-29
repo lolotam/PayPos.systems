@@ -6,6 +6,7 @@ export default defineConfig({
     include: [
       'src/modules/*/domain/__tests__/*.spec.ts',
       'src/modules/*/use-cases/**/*.unit.spec.ts',
+      'src/modules/*/__tests__/*.unit.spec.ts',
       'scripts/**/*.spec.ts',
     ],
   },

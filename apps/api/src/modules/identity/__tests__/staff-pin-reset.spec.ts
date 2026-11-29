@@ -5,12 +5,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   addEmployee,
-  capturedLogs,
   grant,
   nextPhone,
   staffAccessFixture,
   type Fixture,
 } from '../../../../test/staff-access.fixture.ts';
+import { requestIdOf, scanRequest } from '../../../../test/staff-access-log-assertions.ts';
 import { origin, paired } from '../../../../test/staff-otp-harness.ts';
 import { createOtpCrypto } from '../../../../../../packages/auth/src/staff-otp/crypto.ts';
 import { createStaffOtpDatabase } from '../../../../../../packages/db/src/staff-otp-database.ts';
@@ -108,7 +108,7 @@ async function staffWithEmail(email: string) {
   expect(granted.status).toBe(200);
   const [record] = await f.h.owner`SELECT user_id FROM employee_staff_access
     WHERE employee_id=${employee}`;
-  return { employee, phone, userId: record?.['user_id'] as string };
+  return { employee, phone, userId: record?.['user_id'] as string, granted };
 }
 
 const post = (path: string, payload: object) =>
@@ -123,6 +123,33 @@ const requestCode = (identifier: string, channel: 'EMAIL' | 'WHATSAPP' = 'EMAIL'
   post('otp/request', { channel, identifier, locale: 'en' });
 const resetWith = (challengeId: string, code: string, pin = NEW_PIN) =>
   post('otp/reset', { challenge_id: challengeId, code, pin });
+
+async function assertClean(
+  mark: number,
+  response: Parameters<typeof requestIdOf>[0],
+  secrets: readonly string[],
+) {
+  const scan = await scanRequest({
+    source: f.logs,
+    mark,
+    requestId: requestIdOf(response),
+    identityIds: f.identityIds,
+    secrets,
+  });
+  expect(scan.problems).toEqual([]);
+  expect(scan.leakedLines).toEqual([]);
+}
+
+async function assertCleanAuthResponse(
+  request: () => ReturnType<typeof post>,
+  statusCode: number,
+  secrets: readonly string[],
+) {
+  const mark = f.logs.mark();
+  const response = await request();
+  expect(response.statusCode).toBe(statusCode);
+  await assertClean(mark, response, secrets);
+}
 
 async function codeOf(challengeId: string): Promise<string> {
   const challenge = await authDb.find(challengeId);
@@ -164,27 +191,42 @@ describe('recovering the PIN with an email code', () => {
     const body = requested.json() as Record<string, unknown>;
     expect(body).toMatchObject({ status: 'ACCEPTED', expires_in: 600, retry_after: 60 });
     expect(jobs.at(-1)?.challengeId).toBe(body['challenge_id']);
-    const code = await codeOf(body['challenge_id'] as string);
-    expect((await resetWith(body['challenge_id'] as string, '000000')).statusCode).toBe(401);
-    const done = await resetWith(body['challenge_id'] as string, code);
-    expect(done.statusCode).toBe(204);
+    const challengeId = body['challenge_id'] as string;
+    const code = await codeOf(challengeId);
+    const wrongCode = code === '111111' ? '222222' : '111111';
+    await assertCleanAuthResponse(() => resetWith(challengeId, wrongCode), 401, [
+      NEW_PIN,
+      wrongCode,
+    ]);
+    await assertCleanAuthResponse(() => resetWith(challengeId, code), 204, [NEW_PIN, code]);
     const [after] = await f.h
       .owner`SELECT id,temporary,expires_at,set_by FROM cashier_pins WHERE user_id=${staff.userId}`;
     expect(after).toMatchObject({ temporary: false, expires_at: null, set_by: null });
     expect(after?.['id']).not.toBe(before?.['id']);
-    const replay = await resetWith(body['challenge_id'] as string, code);
-    expect(replay.statusCode).toBe(401);
-    const signedIn = await post('sign-in', { phone: staff.phone, pin: NEW_PIN });
-    expect(signedIn.statusCode).toBe(200);
+    await assertCleanAuthResponse(() => resetWith(challengeId, code), 401, [NEW_PIN, code]);
+    await assertCleanAuthResponse(
+      () => post('sign-in', { phone: staff.phone, pin: NEW_PIN }),
+      200,
+      [NEW_PIN, staff.phone],
+    );
   });
 });
 
 describe('what the recovery leaves behind', () => {
   it('tells the owner without carrying the PIN, the code or the address anywhere', async () => {
-    const staff = await staffWithEmail('quiet@example.test');
-    const requested = (await requestCode('quiet@example.test')).json() as { challenge_id: string };
+    const email = 'quiet@example.test';
+    const grantMark = f.logs.mark();
+    const staff = await staffWithEmail(email);
+    await assertClean(grantMark, staff.granted, [email]);
+    const requestMark = f.logs.mark();
+    const request = await requestCode(email);
+    const requested = request.json() as { challenge_id: string };
     const code = await codeOf(requested.challenge_id);
-    expect((await resetWith(requested.challenge_id, code)).statusCode).toBe(204);
+    await assertClean(requestMark, request, [email, code]);
+    const resetMark = f.logs.mark();
+    const response = await resetWith(requested.challenge_id, code);
+    expect(response.statusCode).toBe(204);
+    await assertClean(resetMark, response, [NEW_PIN, code, email]);
     const events = await f.h.owner`SELECT event_type, payload FROM outbox
       WHERE aggregate_id=${staff.employee} AND event_type='StaffPinRecovered'`;
     expect(events.length).toBeGreaterThan(0);
@@ -194,9 +236,8 @@ describe('what the recovery leaves behind', () => {
     const [platform] = await f.h.owner`SELECT action FROM platform_audit_log
       WHERE target_user_id=${staff.userId} AND action='staffpin.reset_completed'`;
     expect(platform?.['action']).toBe('staffpin.reset_completed');
-    const everything = JSON.stringify([events, audit, capturedLogs()]);
-    for (const secret of [NEW_PIN, code, 'quiet@example.test'])
-      expect(everything).not.toContain(secret);
+    const everything = JSON.stringify([events, audit]);
+    for (const secret of [NEW_PIN, code, email]) expect(everything).not.toContain(secret);
   });
 
   it('exhausts the challenge after five wrong codes, even for the right code afterwards', async () => {

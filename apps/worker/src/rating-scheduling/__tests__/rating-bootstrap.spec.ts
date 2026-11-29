@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { ORDER_IDS } from '../../../../../packages/db/test/orders-fixture.ts';
 import { daySessionsReader } from '../../modules/orders/index.ts';
 import {
   everyDay,
   ratingSchedulingFixture,
+  SEEDED_SESSION_AT,
+  SEEDED_SESSION_DAY,
   type RatingSchedulingFixture,
 } from './rating-scheduling.fixture.ts';
 
@@ -33,6 +36,19 @@ function rangeOf(line: string): { cutoff: Date; maxSessionId: string; recordedAt
     recordedAtOrBefore: new Date(/recordedAtOrBefore=([^ ]+)/.exec(line)?.[1] ?? ''),
   };
 }
+
+it('FR-B02b the seeded session carries the pinned time and stays before every window', async () => {
+  const [row] = await f.owner`SELECT occurred_at, recorded_at, business_date::text AS day
+    FROM service_sessions WHERE company_id=${f.tenant.company} AND id=${ORDER_IDS.session}`;
+  if (row === undefined) throw new Error('SEEDED_SESSION_MISSING');
+  // التثبيت هو اللي بيمنع قنبلة ساعة النظام (main اتقفل من 2026-11-29): من غيره الوقت الحقيقي بيدخل أول نافذة والعدّ بيطلع زائد.
+  expect(new Date(row['occurred_at'] as Date).toISOString()).toBe(SEEDED_SESSION_AT);
+  expect(new Date(row['recorded_at'] as Date).toISOString()).toBe(SEEDED_SESSION_AT);
+  expect(row['day']).toBe(SEEDED_SESSION_DAY);
+  expect(new Date(row['occurred_at'] as Date).getTime()).toBeLessThan(
+    startOf('2026-12-01').getTime() - 48 * HOUR,
+  );
+});
 
 it('FR-B02b ten recent sessions of ten customers are scheduled in pages of three', async () => {
   const start = startOf('2026-12-01');
