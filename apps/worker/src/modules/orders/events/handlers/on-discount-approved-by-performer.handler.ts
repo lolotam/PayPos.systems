@@ -1,4 +1,4 @@
-import { discountApprovedByPerformer } from '@pospay/contracts';
+import { discountApprovedByPerformerConsumer } from '@pospay/contracts';
 import type { ClaimedEvent } from '@pospay/db';
 import type { RequestDiscountSelfApprovalNotice } from '../../use-cases/request-discount-self-approval-notice/request-discount-self-approval-notice.ts';
 
@@ -7,7 +7,7 @@ export async function onDiscountApprovedByPerformer(
   event: ClaimedEvent,
 ): Promise<void> {
   if (event.eventType !== 'DiscountApprovedByPerformer') return;
-  const parsed = discountApprovedByPerformer.safeParse(event.payload);
+  const parsed = discountApprovedByPerformerConsumer.safeParse(event.payload);
   if (!parsed.success) throw new Error('DISCOUNT_SELF_APPROVAL_EVENT_INVALID');
   const payload = parsed.data;
   await useCase.execute({

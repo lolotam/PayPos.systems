@@ -5,6 +5,7 @@ import { Button, Card, Input, Label } from '@pospay/ui';
 import { Controller, useFormContext, useWatch } from 'react-hook-form';
 import { useLocale } from '@/shared/locale/locale-context';
 import type { SessionServiceScope } from '../api/use-session-services';
+import type { SessionPerformerAnchor } from '../api/use-session-performers';
 import { selectSessionService, type SessionDraftForm } from '../model/session-drafts';
 import type { PackageList } from '../model/session-package-options';
 import { SessionDiscountField } from './session-discount-field';
@@ -12,13 +13,14 @@ import { SessionPackageToggle } from './session-package-toggle';
 import { SessionPerformersField } from './session-performers-field';
 import { SessionServiceField } from './session-service-field';
 
-export function SessionDraftLineRow({ scope, customerId, index, localId, occurredAt, packageOccurredAt, visitDate, packages, disabled, canRemove, onRemove }: {
+export function SessionDraftLineRow({ scope, customerId, index, localId, occurredAt, packageOccurredAt, anchor, visitDate, packages, disabled, canRemove, onRemove }: {
   scope: SessionServiceScope;
   customerId: string | null;
   index: number;
   localId: string;
   occurredAt: string | undefined;
   packageOccurredAt?: string | undefined;
+  anchor?: SessionPerformerAnchor | undefined;
   visitDate: string;
   packages: PackageList;
   disabled: boolean;
@@ -60,7 +62,7 @@ export function SessionDraftLineRow({ scope, customerId, index, localId, occurre
           </>} />
         <SessionDiscountField index={index} disabled={disabled} />
       </> : null}
-      <SessionPerformersField scope={scope} index={index} occurredAt={occurredAt} disabled={disabled} />
+      <SessionPerformersField scope={scope} index={index} occurredAt={occurredAt} anchor={anchor} disabled={disabled} />
       <Button type="button" variant="outline" disabled={!canRemove}
         onClick={onRemove}>{t(locale, 'serviceSessions.removeLine')}</Button>
     </fieldset>
