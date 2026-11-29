@@ -18,9 +18,9 @@ import { pathToFileURL } from 'node:url';
 // `V3.1 Signer:`، `V3.2 Hybrid Classical Signer:`… وده السبب اللي كان بيخلي التحقق يفشل
 // من غير سبب واضح: الفحص القديم كان بيدوّر على `Signer` في أول السطر بس.
 const LEGACY_LABEL = /^Signer (?:#\d+|\(minSdkVersion=\d+(?:, maxSdkVersion=\d+)?\))$/i;
-const DIGEST_LINE = /^\s*([^:]+:?)\s+certificate SHA-256 digest:\s*(.*?)\s*$/i;
+const DIGEST_FIELD = ' certificate sha-256 digest:';
 // شهادة الـsource stamp هي شهادة Google مش توقيع التطبيق، فسطرها ما بيتحسبش في المقارنة.
-const SOURCE_STAMP_LABEL = /^Source Stamp Signer:/i;
+const SOURCE_STAMP_LABEL = /^Source Stamp Signer:?$/i;
 const SCHEME_LABEL = /^(?:V[12]|V3(?:\.[01])?|V3\.2 Hybrid (?:Classical|PQC)) Signer:$/i;
 const HEX_64 = /^[0-9A-F]{64}$/;
 const MAX_DIAGNOSTIC_LINES = 200;
@@ -47,10 +47,11 @@ export function parseSignerDigests(output) {
   let malformed = 0;
   let requiresCount = false;
   for (const line of output.split(/\r?\n/)) {
-    const match = DIGEST_LINE.exec(line);
-    if (match === null) continue;
-    if (SOURCE_STAMP_LABEL.test(match[1])) continue;
-    const label = match[1].trim();
+    const fieldStart = line.toLowerCase().indexOf(DIGEST_FIELD);
+    if (fieldStart < 0) continue;
+    const label = line.slice(0, fieldStart).trim();
+    // النقطتين جوه الاسم بتدل على حقل تاني زي DN أو WARNING.
+    if (label.slice(0, -1).includes(':') || SOURCE_STAMP_LABEL.test(label)) continue;
     if (!LEGACY_LABEL.test(label)) {
       requiresCount = true;
       if (!SCHEME_LABEL.test(label)) {
@@ -58,7 +59,7 @@ export function parseSignerDigests(output) {
         continue;
       }
     }
-    const value = match[2];
+    const value = line.slice(fieldStart + DIGEST_FIELD.length).trim();
     const digest = canonicalDigest(value);
     if (!/\s/.test(value) && HEX_64.test(digest)) digests.push(digest);
     else malformed += 1;

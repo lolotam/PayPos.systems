@@ -100,6 +100,10 @@ test('the source stamp certificate is not the APK signer', () => {
   const result = checkApkSigner(out, KEY);
   assert.equal(result.code, 0);
   assert.equal(result.apkDigest, KEY);
+  assert.equal(
+    checkApkSigner(out.replace('Source Stamp Signer:', 'Source Stamp Signer'), KEY).code,
+    0,
+  );
 });
 
 test('scheme-prefixed digests require a known label and one declared signer', () => {
