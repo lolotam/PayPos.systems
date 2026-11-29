@@ -1,4 +1,4 @@
-// node --test "scripts/module-map/*.test.mjs" — #765 (T-6): compare the imports of the 14 ADR-0054 §4.1 files
+// node --test "scripts/module-map/*.test.mjs" — #765 (T-6): compare the imports of the documented ADR-0054 §4.1 files
 // against the exhaustive allowlist without modifying general lint rules.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -142,71 +142,9 @@ function allow(pkg, names, typeOnly) {
 
 // دَين قائم على main، مش ترخيص معماري. القائمة مؤقتة ومقفولة على الملف والحزمة والرمز ونوع الاستيراد.
 // احذف المدخل لما الملف أو الاستخدام يختفي. توفيق القائمة مع ADR-0054 §4.1 متسجّل في #1423.
-const PRE_EXISTING_FILE_ALLOWANCES = new Map([
-  ['ports/alert-rules.port.ts', [allow('@pospay/db', ['Tx'], true)]],
-  ['ports/commission-statement-pay-access.port.ts', [allow('@pospay/db', ['Tx'], true)]],
-  [
-    'ports/commission-statement-pay-transactions.port.ts',
-    [allow('@pospay/db', ['StatementStatus'], true)],
-  ],
-  ['ports/commission-statement-providers.port.ts', [allow('@pospay/db', ['Tx'], true)]],
-  ['ports/commission-statement-review.port.ts', [allow('@pospay/db', ['Tx'], true)]],
-  ['ports/employee-employment.port.ts', [allow('@pospay/db', ['Tx'], true)]],
-  ['ports/pending-commission-events.port.ts', [allow('@pospay/db', ['Tx'], true)]],
-  [
-    'ports/staff-columns.port.ts',
-    [allow('@pospay/contracts', ['StaffColumnCode'], true), allow('@pospay/db', ['Tx'], true)],
-  ],
-  ['ports/statement-export.port.ts', [allow('@pospay/contracts', ['DocumentRenderState'], true)]],
-  [
-    'use-cases/mark-statement-paid/mark-statement-paid.usecase.ts',
-    [
-      allow('@pospay/i18n', ['localDate'], false),
-      allow('@pospay/contracts', ['markCommissionStatementPaidResponse'], false),
-    ],
-  ],
-  [
-    'use-cases/request-statement-export/request-statement-export.usecase.ts',
-    [
-      allow(
-        '@pospay/contracts',
-        ['COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND', 'documentKindNeedsRenderer'],
-        false,
-      ),
-    ],
-  ],
-  [
-    'use-cases/collect-statement-export/collect-statement-export.usecase.ts',
-    [allow('@pospay/contracts', ['DOCUMENT_XLSX_MIME_TYPE'], false)],
-  ],
-  [
-    'persistence/commission-service-override-list-readers.ts',
-    [allow('@pospay/contracts', ['CommissionOverrideServicePage'], true)],
-  ],
-  [
-    'persistence/drizzle-commission-statement-approve-transactions.ts',
-    [allow('@pospay/contracts', ['commissionClosedStatementView'], false)],
-  ],
-  [
-    'persistence/own-commission-estimate.reader.ts',
-    [allow('@pospay/contracts', ['OwnCommissionEstimate'], true)],
-  ],
-  [
-    'http/commission-override-services.controller.ts',
-    [allow('@pospay/db', ['TenantWrappers'], true)],
-  ],
-  ['http/own-commission-estimate.controller.ts', [allow('@pospay/db', ['TenantWrappers'], true)]],
-  [
-    'http/commission-input-errors.ts',
-    [
-      allow(
-        '@pospay/db',
-        ['IdempotencyKeyBusyError', 'IdempotencyKeyReusedError', 'StatementPeriodClosedError'],
-        false,
-      ),
-    ],
-  ],
-]);
+// PP-288 (2026-11-30) وثّق مدخلات القائمة دي كلها في جدول ADR-0054 §4.1، فالقائمة فاضية دلوقتي؛
+// الخط الأساس بيفضل موجود عشان أي إذن مؤقت جديد يتقارن بأساس الـ Git وما يكبرش.
+const PRE_EXISTING_FILE_ALLOWANCES = new Map([]);
 
 /**
  * parses the §4.1 table: every row names a file, a package and the symbols it may take from it. The
@@ -415,6 +353,18 @@ function checkAllowedRef(file, ref, allowance) {
 }
 
 /**
+ * the scoped rows of one file: a file that names two packages has one row per package, and a caller
+ * that has one row may pass it alone.
+ *
+ * @param {object | Array<object> | undefined} rule the row, the rows or nothing
+ * @returns {Array<object>} the rows
+ */
+function scopedRowsOf(rule) {
+  if (rule === undefined) return [];
+  return Array.isArray(rule) ? rule : [rule];
+}
+
+/**
  * checks the package references of a file against a baseline and, when the file has one, against its
  * file-scoped exception of ADR-0054 §4.1 or against its narrow pre-existing allowance.
  *
@@ -424,17 +374,19 @@ function checkAllowedRef(file, ref, allowance) {
  * @param {string} file the file path
  * @param {string} sourceText the file content
  * @param {Map<string, {typeOnly: boolean}>} baseline the packages the layer may name
- * @param {{pkg: string, names: Set<string>, typeOnly: Map<string, boolean>} | undefined} scoped the row
+ * @param {object | Array<object> | undefined} scoped the rows the file may name, one per package
  * @param {Array<{pkg: string, names: Set<string>, typeOnly: boolean}>} allowances the file allowances
  * @returns {string[]} the errors
  */
 function checkImports(file, sourceText, baseline, scoped, allowances) {
   const errors = [];
-  const seen = new Set();
+  const scopedRows = scopedRowsOf(scoped);
+  const seen = new Map(scopedRows.map((row) => [row, new Set()]));
   const seenAllowances = new Map(allowances.map((entry) => [entry, new Set()]));
   for (const ref of collectPackageImports(file, sourceText)) {
-    if (scoped !== undefined && ref.specifier === scoped.pkg) {
-      const scopedErrors = checkScopedRef(file, ref, scoped, seen);
+    const scopedRow = scopedRows.find((row) => row.pkg === ref.specifier);
+    if (scopedRow !== undefined) {
+      const scopedErrors = checkScopedRef(file, ref, scopedRow, seen.get(scopedRow));
       if (scopedErrors !== null) errors.push(...scopedErrors);
       continue;
     }
@@ -460,10 +412,10 @@ function checkImports(file, sourceText, baseline, scoped, allowances) {
       );
     }
   }
-  if (scoped !== undefined) {
-    for (const name of scoped.names) {
-      if (!seen.has(name)) {
-        errors.push(`${file}: missing documented ADR-0054 §4.1 import ${name} from ${scoped.pkg}`);
+  for (const row of scopedRows) {
+    for (const name of row.names) {
+      if (!seen.get(row).has(name)) {
+        errors.push(`${file}: missing documented ADR-0054 §4.1 import ${name} from ${row.pkg}`);
       }
     }
   }
@@ -482,7 +434,7 @@ function checkImports(file, sourceText, baseline, scoped, allowances) {
  *
  * @param {string} file the file path
  * @param {string} sourceText the file content
- * @param {{pkg: string, names: Set<string>, typeOnly: Map<string, boolean>}} rule the row
+ * @param {object | Array<object>} rule the rows the file may name, one per package
  * @returns {string[]} the errors
  */
 export function validateAdrScopedImports(file, sourceText, rule) {
@@ -495,7 +447,7 @@ export function validateAdrScopedImports(file, sourceText, rule) {
  *
  * @param {string} file the file path
  * @param {string} sourceText the file content
- * @param {{pkg: string, names: Set<string>, typeOnly: Map<string, boolean>} | undefined} rule the row
+ * @param {object | Array<object> | undefined} rule the rows the file may name, one per package
  * @returns {string[]} the errors
  */
 export function validateLayerImports(file, sourceText, rule) {
@@ -537,15 +489,92 @@ export function layerFiles(layer) {
   return files;
 }
 
-describe('ADR-0054 §4.1 exact scoped-import inventory (#765)', () => {
-  const rows = parseAdrScopedTable(readFileSync(ADR_PATH, 'utf8'));
+/**
+ * groups the §4.1 rows by file: a file that names two packages has one row per package, and every row
+ * is checked on its own against the file.
+ *
+ * @param {Array<{file: string}>} rows the parsed rows
+ * @returns {Map<string, Array<object>>} the rows of each file
+ */
+function groupRowsByFile(rows) {
+  const byFile = new Map();
+  for (const row of rows) {
+    const fileRows = byFile.get(row.file) ?? [];
+    fileRows.push(row);
+    byFile.set(row.file, fileRows);
+  }
+  return byFile;
+}
 
-  it('lists all 14 documented ADR-0054 §4.1 files and matches their exact imports', () => {
-    assert.equal(rows.length, 14);
-    for (const row of rows) {
-      const sourceText = readFileSync(join(ROOT, MODULE_PREFIX, row.file), 'utf8');
-      assert.deepEqual(validateAdrScopedImports(row.file, sourceText, row), []);
+describe('ADR-0054 §4.1 exact scoped-import inventory (#765, PP-288)', () => {
+  const rows = parseAdrScopedTable(readFileSync(ADR_PATH, 'utf8'));
+  const byFile = groupRowsByFile(rows);
+
+  it('lists every documented ADR-0054 §4.1 file and matches its exact imports', () => {
+    assert.equal(rows.length, 34);
+    assert.equal(byFile.size, 32);
+    for (const [file, fileRows] of byFile) {
+      const sourceText = readFileSync(join(ROOT, MODULE_PREFIX, file), 'utf8');
+      assert.deepEqual(validateAdrScopedImports(file, sourceText, fileRows), []);
     }
+  });
+
+  it('keeps the runtime values of @pospay/contracts out of the three use cases PP-288 moved', () => {
+    const useCases = [
+      'use-cases/mark-statement-paid/mark-statement-paid.usecase.ts',
+      'use-cases/request-statement-export/request-statement-export.usecase.ts',
+      'use-cases/collect-statement-export/collect-statement-export.usecase.ts',
+    ];
+    for (const file of useCases) {
+      const sourceText = readFileSync(join(ROOT, MODULE_PREFIX, file), 'utf8');
+      for (const ref of collectPackageImports(file, sourceText)) {
+        if (ref.specifier !== '@pospay/contracts') continue;
+        assert.ok(
+          ref.isTypeOnly,
+          `${file} must not take a runtime value from @pospay/contracts (${ref.name})`,
+        );
+      }
+    }
+  });
+
+  it('keeps the packages of one documented file apart: each row allows its own symbols only', () => {
+    const staffColumns = byFile.get('ports/staff-columns.port.ts');
+    assert.equal(staffColumns.length, 2);
+    const granted =
+      "import type { StaffColumnCode } from '@pospay/contracts';\nimport type { Tx } from '@pospay/db';\n";
+    assert.deepEqual(
+      validateAdrScopedImports('ports/staff-columns.port.ts', granted, staffColumns),
+      [],
+    );
+    assert.match(
+      validateAdrScopedImports(
+        'ports/staff-columns.port.ts',
+        `${granted}import type { OtherContract } from '@pospay/contracts';\n`,
+        staffColumns,
+      ).join('\n'),
+      /unlisted import OtherContract from @pospay\/contracts/,
+    );
+    assert.match(
+      validateAdrScopedImports(
+        'ports/staff-columns.port.ts',
+        `${granted}import type { OtherDatabase } from '@pospay/db';\n`,
+        staffColumns,
+      ).join('\n'),
+      /unlisted import OtherDatabase from @pospay\/db/,
+    );
+  });
+
+  it('refuses the grouped rows of a documented file on an unlisted sibling of the same layer', () => {
+    const errors = validateLayerImports(
+      'ports/unlisted-sibling.ts',
+      "import type { StaffColumnCode } from '@pospay/contracts';\nimport type { Tx } from '@pospay/db';\n",
+      undefined,
+    ).join('\n');
+    assert.match(
+      errors,
+      /unlisted import StaffColumnCode from @pospay\/contracts outside the ports baseline/,
+    );
+    assert.match(errors, /unlisted import Tx from @pospay\/db outside the ports baseline/);
   });
 
   it('rejects value imports when ADR-0054 §4.1 requires type-only', () => {
@@ -846,7 +875,7 @@ describe('ADR-0054 §4.1 across the applicable commissions layers', () => {
   const rows = parseAdrScopedTable(readFileSync(ADR_PATH, 'utf8'));
 
   it('matches every production file of the applicable layers, the listed ones and the unlisted ones', () => {
-    const byFile = new Map(rows.map((row) => [row.file, row]));
+    const byFile = groupRowsByFile(rows);
     const files = new Set(APPLICABLE_LAYERS.flatMap(layerFiles));
     assert.deepEqual(
       staleBaselineFiles(files, PRE_EXISTING_FILE_ALLOWANCES.keys()),
@@ -861,7 +890,7 @@ describe('ADR-0054 §4.1 across the applicable commissions layers', () => {
         `${file} is outside the ${layerOf(file)} baseline`,
       );
     }
-    assert.ok(files.size > rows.length, 'the scan must reach the files §4.1 does not name');
+    assert.ok(files.size > byFile.size, 'the scan must reach the files §4.1 does not name');
   });
 
   it('refuses the ADR-0054 §4.1 scoped permissions on an unlisted sibling of the same layer', () => {

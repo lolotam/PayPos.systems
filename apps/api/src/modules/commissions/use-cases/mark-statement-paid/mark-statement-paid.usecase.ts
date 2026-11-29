@@ -1,7 +1,4 @@
-import {
-  markCommissionStatementPaidResponse,
-  type MarkCommissionStatementPaidResponse,
-} from '@pospay/contracts';
+import type { MarkCommissionStatementPaidResponse } from '@pospay/contracts';
 import {
   computeStatementPayable,
   roundCashPayable,
@@ -18,6 +15,7 @@ import {
 import type {
   CommissionStatementPayTransactions,
   MarkStatementPaidCommand,
+  MarkStatementPaidOutcome,
   MarkStatementPaidScope,
 } from '../../ports/commission-statement-pay-transactions.port.ts';
 
@@ -40,7 +38,7 @@ async function markStatementPaid(
   scope: MarkStatementPaidScope,
   command: MarkStatementPaidCommand,
   clock: Clock,
-): Promise<MarkCommissionStatementPaidResponse> {
+): Promise<MarkStatementPaidOutcome> {
   const locked = await scope.lockStatement();
   // الصلاحية بتتعاد بعد القفل وقبل أي كلام عن حالة الكشف، عشان اللي اتسحبت منه الصلاحية ما يعرفش حالة الشهر.
   const accessFailure = await scope.recheckAccess();
@@ -78,22 +76,22 @@ async function markStatementPaid(
   };
   const paid = await scope.markPaid(record);
   await scope.audit({ ...record, paidAt: paid.paidAt, paidTotal: payments.paidTotal });
-  // شكل الرد بيتحقق جوّه المعاملة نفسها قبل الـ commit: الفشل هنا بيلغي الصرف كله بدل ما يسيب كشف
-  // مدفوع بـ 500، والرد المخزّن للإعادة بيكون اتحقق منه قبل ما يتخزّن.
-  return markCommissionStatementPaidResponse.parse({
-    business_id: command.businessId,
+  // النتيجة بترجع جوه الوحدة، والتحقق من شكلها بيتعمل في persistence جوّه المعاملة نفسها قبل الـ commit:
+  // الفشل هناك بيلغي الصرف كله بدل ما يسيب كشف مدفوع بـ 500، والرد المخزن للإعادة هو رد الشاشة نفسه.
+  return {
+    businessId: command.businessId,
     period: command.period,
     status: 'PAID',
-    paid_by: command.userId,
-    paid_at: paid.paidAt,
-    paid_on: command.input.paid_on,
-    paid_method: command.input.paid_method,
-    paid_note: command.input.paid_note ?? null,
-    paid_total: payments.paidTotal,
+    paidBy: command.userId,
+    paidAt: paid.paidAt,
+    paidOn: command.input.paid_on,
+    paidMethod: command.input.paid_method,
+    paidNote: command.input.paid_note ?? null,
+    paidTotal: payments.paidTotal,
     payments: payments.rows.map((row) => ({
-      employee_id: row.employeeId,
-      exact_payable: row.exactPayable,
-      paid_amount: row.paidAmount,
+      employeeId: row.employeeId,
+      exactPayable: row.exactPayable,
+      paidAmount: row.paidAmount,
     })),
-  });
+  };
 }

@@ -1,3 +1,7 @@
+import {
+  COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND,
+  documentKindNeedsRenderer,
+} from '@pospay/contracts';
 import type { IdGenerator, TenantWrappers, Tx } from '@pospay/db';
 import { sql } from 'drizzle-orm';
 
@@ -11,6 +15,7 @@ import type {
   StatementExportRow,
   StatementExportScopeIds,
   StatementExportTransactions,
+  StatementExportTransport,
 } from '../ports/statement-export.port.ts';
 
 /**
@@ -74,6 +79,26 @@ export function createStatementExportTransactions(
       database.withTenant(scope.companyId, (tx) => work(collectContext(tx, scope, readers, ids)), {
         userId: scope.userId,
       }),
+  };
+}
+
+/**
+ * يربط النقل العام بنوع تصدير كشف العمولات: النوع من عقد الشاشة، وسياسته في الرندرر من نفس العقد
+ * (نوع الـ bytes مش بيحتاج Chromium). القيم دي قيم تشغيل من `@pospay/contracts`، وPP-288 بيقول إن قيم
+ * التشغيل تعيش في `http/` أو `persistence/`، فالمزوّد بيسمّي الربط بس من غير ما يستورد قيم.
+ *
+ * @param base النقل العام المربوط في جذر التطبيق
+ * @returns النقل مربوطاً بنوع المستند وسياسته
+ */
+export function bindStatementExportTransport(
+  base: Omit<StatementExportTransport, 'kind' | 'needsRenderer'>,
+): StatementExportTransport {
+  return {
+    kind: COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND,
+    needsRenderer: documentKindNeedsRenderer(COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND),
+    rendererAlive: () => base.rendererAlive(),
+    queue: (job) => base.queue(job),
+    markFailed: (companyId, renderId) => base.markFailed(companyId, renderId),
   };
 }
 

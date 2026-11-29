@@ -100,6 +100,8 @@ it('a business-wide reader gets BUSINESS with no arrays, and the PDF renderer is
     branch_ids: null,
     employee_ids: null,
   });
+  // نوع الـ bytes مش بيحتاج رندرر، فالنبض بيتخطّى من غير ما يُفحص.
+  expect(s.memory.state.rendererChecks).toBe(0);
 });
 
 it('a month that is not approved, or has no statement, is refused and writes nothing; a PAID month is accepted', async () => {
