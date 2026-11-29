@@ -18,11 +18,23 @@ import { pathToFileURL } from 'node:url';
 // `V3.1 Signer:`، `V3.2 Hybrid Classical Signer:`… وده السبب اللي كان بيخلي التحقق يفشل
 // من غير سبب واضح: الفحص القديم كان بيدوّر على `Signer` في أول السطر بس.
 const LEGACY_LABEL = /^Signer (?:#\d+|\(minSdkVersion=\d+(?:, maxSdkVersion=\d+)?\))$/i;
-const DIGEST_FIELD = ' certificate sha-256 digest:';
 // شهادة الـsource stamp هي شهادة Google مش توقيع التطبيق، فسطرها ما بيتحسبش في المقارنة.
 const SOURCE_STAMP_LABEL = /^Source Stamp Signer:?$/i;
 const SCHEME_LABEL = /^(?:V[12]|V3(?:\.[01])?|V3\.2 Hybrid (?:Classical|PQC)) Signer:$/i;
 const HEX_64 = /^[0-9A-F]{64}$/;
+// سطر الشهادة: `certificate` وبعدها اسم الخوارزمية وبعدها `digest:`. الفاصل بين الحقول
+// مسافة أو تاب، لأن `apksigner` بيطبع نفس السطر بالشكلين: `V2 Signer: certificate
+// SHA-256 digest: …` و`V2 Signer:\tcertificate SHA-256 digest:\t…`. الفحص القديم كان
+// بيسيب الشكل التاب مش مقروء خالص، فبصمة مغلقة كانت بتعدي من غير ما تتحسب أصلاً.
+const CERT_DIGEST_FIELD = /(^|[ \t])(certificate[ \t]+([^\s:]+)[ \t]+digest:)/i;
+// خوارزميات تانية بتطلع مع نفس الشهادة (SHA-1 وMD5): السطر سليم، بس مش بصمة توقيع
+// التطبيق، فبيتقفل من غير ما يتحسب تالف. أي خوارزمية غير معروفة بتتقفل الفحص كله.
+const OTHER_CERTIFICATE_DIGESTS = new Set(['sha1', 'md5']);
+// حدود السطر واحدة في الفحص كله (CRLF أو LF أو CR)، فمفيش regex بيمتد على أكتر من سطر
+// — كان تربيعي على نص فاضي — ولا سطر بيتحسب مرتين بحدود مختلفة.
+const LINE_BOUNDARY = /\r\n|\n|\r/;
+const DECLARED_SIGNER_COUNT = /^[ \t]*Number of signers:[ \t]*(.*)$/i;
+const NUMBERED_SIGNER = /^[ \t]*Signer #([0-9]+)\b/i;
 const MAX_DIAGNOSTIC_LINES = 200;
 const MAX_LINE_LENGTH = 200;
 
@@ -37,21 +49,64 @@ export function canonicalDigest(value) {
 }
 
 /**
+ * يقسّم مخرجات apksigner لسطر بحدود واحدة، عشان كل جزء من الفحص يقرأ نفس السطور
+ * بنفس الحدود (وخلاص الـregex يبقى سطر سطر بدل ما يمتد على النص كله).
+ *
+ * @param {string} output مخرجات apksigner
+ * @returns {string[]} سطور المخرجات
+ */
+function splitLines(output) {
+  return output.split(LINE_BOUNDARY);
+}
+
+/**
+ * يقرا اسم الموقّع اللي في أول سطر الشهادة، ويرجّع `null` لما السطر بيقول عن حقل تاني
+ * (DN أو WARNING) أو عن شهادة الـsource stamp.
+ *
+ * @param {string} line سطر مخرجات apksigner
+ * @param {RegExpExecArray} field نتيجة مطابقة `CERT_DIGEST_FIELD` في السطر ده
+ * @returns {string | null} اسم الموقّع، أو `null` لو السطر مش عن توقيع التطبيق
+ */
+function readSignerLabel(line, field) {
+  const label = line.slice(0, field.index + field[1].length).trim();
+  // النقطتين جوه الاسم بتدل على حقل تاني زي DN أو WARNING.
+  if (label.includes(':') && !/^[^:]*:$/.test(label)) return null;
+  if (SOURCE_STAMP_LABEL.test(label)) return null;
+  return label;
+}
+
+/**
  * يستخرج بصمات SHA-256 لشهادات التوقيع من مخرجات apksigner.
  *
  * @param {string} output مخرجات `apksigner verify --print-certs` (stdout و stderr)
  * @returns {{ digests: string[], malformed: number, requiresCount: boolean }} البصمات وعدد السطور التالفة وحاجة العدّاد
  */
 export function parseSignerDigests(output) {
+  return parseSignerDigestLines(splitLines(output));
+}
+
+/**
+ * نفس `parseSignerDigests` بس على سطور جاهزة، عشان حدود السطر تفضل واحدة في الفحص كله.
+ *
+ * @param {string[]} lines سطور مخرجات apksigner
+ * @returns {{ digests: string[], malformed: number, requiresCount: boolean }} البصمات وعدد السطور التالفة وحاجة العدّاد
+ */
+function parseSignerDigestLines(lines) {
   const digests = [];
   let malformed = 0;
   let requiresCount = false;
-  for (const line of output.split(/\r?\n/)) {
-    const fieldStart = line.toLowerCase().indexOf(DIGEST_FIELD);
-    if (fieldStart < 0) continue;
-    const label = line.slice(0, fieldStart).trim();
-    // النقطتين جوه الاسم بتدل على حقل تاني زي DN أو WARNING.
-    if (label.slice(0, -1).includes(':') || SOURCE_STAMP_LABEL.test(label)) continue;
+  for (const line of lines) {
+    const field = CERT_DIGEST_FIELD.exec(line);
+    if (!field) continue;
+    const label = readSignerLabel(line, field);
+    if (label === null) continue;
+    const algorithm = field[3].toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (algorithm !== 'sha256') {
+      // خوارزمية معروفة تانية (SHA-1/MD5): سطر سليم بس مش بصمة توقيع التطبيق، وأي
+      // خوارزمية مش معروفة بتتقفل الفحص.
+      if (!OTHER_CERTIFICATE_DIGESTS.has(algorithm)) malformed += 1;
+      continue;
+    }
     if (!LEGACY_LABEL.test(label)) {
       requiresCount = true;
       if (!SCHEME_LABEL.test(label)) {
@@ -59,7 +114,7 @@ export function parseSignerDigests(output) {
         continue;
       }
     }
-    const value = line.slice(fieldStart + DIGEST_FIELD.length).trim();
+    const value = line.slice(field.index + field[1].length + field[2].length).trim();
     const digest = canonicalDigest(value);
     if (!/\s/.test(value) && HEX_64.test(digest)) digests.push(digest);
     else malformed += 1;
@@ -90,16 +145,25 @@ export function neutralizeControlChars(text) {
  * @returns {string[]} سطور التشخيص
  */
 export function diagnosticLines(output) {
-  const split = output.split(/\r?\n/);
-  const lines = split.length > 0 && split[split.length - 1] === '' ? split.slice(0, -1) : split;
-  const shown = lines.slice(0, MAX_DIAGNOSTIC_LINES).map((line) =>
+  return diagnosticLinesFrom(splitLines(output));
+}
+
+/**
+ * نفس `diagnosticLines` بس على سطور جاهزة.
+ *
+ * @param {string[]} lines سطور مخرجات apksigner
+ * @returns {string[]} سطور التشخيص
+ */
+function diagnosticLinesFrom(lines) {
+  const kept = lines.length > 0 && lines[lines.length - 1] === '' ? lines.slice(0, -1) : lines;
+  const shown = kept.slice(0, MAX_DIAGNOSTIC_LINES).map((line) =>
     neutralizeControlChars(line)
       .replace(/::|##\[/g, (marker) => `\\x${marker.charCodeAt(0).toString(16)}${marker.slice(1)}`)
       .slice(0, MAX_LINE_LENGTH),
   );
-  if (lines.length > MAX_DIAGNOSTIC_LINES) {
+  if (kept.length > MAX_DIAGNOSTIC_LINES) {
     shown.push(
-      `... ${lines.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
+      `... ${kept.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
     );
   }
   return shown;
@@ -108,18 +172,23 @@ export function diagnosticLines(output) {
 /**
  * أسماء المخططات الجديدة بتحتاج عدّاد واحد صريح `Number of signers: 1`.
  * الصيغة القديمة ممكن تغفل العدّاد، لكن أي عدّاد أو رقم موقّع غير واحد يترفض.
+ * القراءة سطر سطر: الـregex الممدود على النص كله كان تربيعي على مخرجات فاضية.
  *
- * @param {string} output مخرجات apksigner
+ * @param {string[]} lines سطور مخرجات apksigner
  * @param {boolean} requiresCount هل صيغة البصمة بتحتاج عدّاد صريح
  * @returns {boolean} هل التوقيع واحد
  */
-function reportsSingleSigner(output, requiresCount) {
-  const declaredCounts = [...output.matchAll(/^\s*Number of signers:\s*([^\r\n]*)/gim)];
+function reportsSingleSigner(lines, requiresCount) {
+  const declaredCounts = [];
+  const signerNumbers = new Set();
+  for (const line of lines) {
+    const declared = DECLARED_SIGNER_COUNT.exec(line);
+    if (declared) declaredCounts.push(declared[1].trim());
+    const numbered = NUMBERED_SIGNER.exec(line);
+    if (numbered) signerNumbers.add(numbered[1]);
+  }
   if (requiresCount && declaredCounts.length !== 1) return false;
-  if (declaredCounts.some((match) => match[1].trim() !== '1')) return false;
-  const signerNumbers = new Set(
-    [...output.matchAll(/^\s*Signer #(\d+)\b/gim)].map((match) => match[1]),
-  );
+  if (declaredCounts.some((count) => count !== '1')) return false;
   return [...signerNumbers].every((number) => number === '1');
 }
 
@@ -139,9 +208,10 @@ export function checkApkSigner(output, expected) {
       diagnostic: [],
     };
   }
-  const { digests, malformed, requiresCount } = parseSignerDigests(output);
-  const diagnostic = diagnosticLines(output);
-  if (!reportsSingleSigner(output, requiresCount)) {
+  const lines = splitLines(output);
+  const { digests, malformed, requiresCount } = parseSignerDigestLines(lines);
+  const diagnostic = diagnosticLinesFrom(lines);
+  if (!reportsSingleSigner(lines, requiresCount)) {
     return { code: 1, message: 'apksigner did not report a single signer', diagnostic };
   }
   if (digests.length === 0) {

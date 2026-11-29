@@ -95,6 +95,32 @@ test('the scheme-prefixed signer labels of build-tools 37 are understood', () =>
   }
 });
 
+// `apksigner` بيفصل حقول سطر الشهادة بتبويب في بعض الإصدارات، والفحص القديم كان
+// بيسيب السطر التاب مش مقروء خالص: بصمة مغلقة كانت بتعدي من غير ما تتحسب.
+test('a tab-delimited signer certificate row is read as the signer digest', () => {
+  const out = `${V2_ONLY_SUMMARY}V2 Signer:\tcertificate SHA-256 digest:\t${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 0);
+  assert.equal(result.apkDigest, KEY);
+});
+
+test('a tab-delimited conflicting digest is refused next to the approved one', () => {
+  const out = `${V2_ONLY_SUMMARY}V2 Signer:\tcertificate SHA-256 digest:\t${OTHER}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /expected exactly one signer certificate, found 2 distinct/);
+});
+
+test('a large blank apksigner output is refused quickly', () => {
+  const output = '\n'.repeat(80000);
+  const startedAt = process.hrtime.bigint();
+  const result = checkApkSigner(output, KEY);
+  const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+  assert.equal(result.code, 1);
+  assert.match(result.message, /missing signer certificate/);
+  assert.ok(elapsedMs < 5000, `checking 80000 blank lines took ${elapsedMs.toFixed(0)}ms`);
+});
+
 test('the source stamp certificate is not the APK signer', () => {
   const out = `${V2_ONLY_SUMMARY}Source Stamp Signer: certificate SHA-256 digest: ${OTHER}\n${v2SignerLines(KEY)}`;
   const result = checkApkSigner(out, KEY);
