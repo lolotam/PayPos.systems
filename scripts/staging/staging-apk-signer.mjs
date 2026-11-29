@@ -13,10 +13,12 @@
 // وشهادة source stamp بيانات مرافقة بتتقفل من غير ما تتحسب توقيع التطبيق.
 //
 // اسم الحقل الموثّق بيقبل أي مسافة أفقية بين كلماته (مسافة أو تاب)، واسم الخوارزمية
-// بيفضل بالشكل الموثّق بالظبط. قيمة الـDN نص حر: بتتقفل بس لو حملت حقل بصمة مدسوس
-// (شكل حقل موثّق)، مش لمجرد إنها ذكرت كلمتَي `certificate` و`digest` — عشان اسم عادي
-// زي `CN=Certificate Digest Service` ما يرفضش APK سليم. وسطر عدّاد الموقّعين اللي
-// مسافته البادئة مش موثّقة سطر تالف: بيتشخّص وبيرفض، ما بيختفيش من الفحص.
+// بيفضل بالشكل الموثّق بالظبط. قيمة الـDN نص حر: بتتقفل بس لو حملت حقل بصمة مدسوس —
+// الفاصل هو النقطتان بعد `digest` وبيوزّيه اسم خوارزمية قبلها، أي اسم خوارزمية وأي
+// فاصل بين الكلمات — مش لمجرد إنها ذكرت كلمتَي `certificate` و`digest`، عشان اسم عادي
+// زي `CN=Certificate Digest Service` ما يرفضش APK سليم. اسم سطر العدّاد بيقبل كمان أي
+// مسافة أفقية بين كلماته، وأي فاصل تاني (زي العمود الرأسي) سطر تالف: بيتشخّص وبيرفض، ما
+// بيختفيش من الفحص.
 //
 //   check <KEYSTORE_SHA-256>  ← بيقرا مخرجات apksigner من stdin، ويطبع بصمة الـAPK (hex كبير
 //                               من غير نقطتين) على stdout لو طابقت، وإلا يفشل بتشخيص على stderr.
@@ -53,13 +55,17 @@ const ANY_WHITESPACE = '[^\\S\\n]';
 
 // كشف `public key` في السطر: أي مسافة بين الكلمتين مقبولة في الكشف، لأن السطر اللي
 // فاصله مش موثّق (زي العمود الرأسي) لازم يتشخّص كسطر بصمة ويرفض، ما يتجاهَلش ويفوت
-// الفحص جنب سطر صحيح.
-const PUBLIC_KEY_TEXT = new RegExp(`public${ANY_WHITESPACE}+key`, 'i');
+// الفحص جنب سطر صحيح. نفس القاعدة بتتستخدم في كشف الحقل المدسوس جوّه قيمة الـDN.
+const PUBLIC_KEY_SOURCE = `public${ANY_WHITESPACE}+key`;
+const PUBLIC_KEY_TEXT = new RegExp(PUBLIC_KEY_SOURCE, 'i');
 
 // أسماء الموقّعين الموثّقين بالظبط:
 //   - الشكل القديم: `Signer #1` و `Signer (minSdkVersion=…, maxSdkVersion=…)`.
-//   - شكل أدوات البناء 37: `V2 Signer:`، `V3.0 Signer:`، `V3.1 Signer:`،
-//     `V3.2 Hybrid Classical Signer:`، `V3.2 Hybrid PQC Signer:`.
+//   - شكل أدوات البناء 37: `V2 Signer:` — ده الشكل الوحيد اللي اتشال من مخرجات
+//     حقيقية (Build Tools 37 على APK عام، fixture تحت في الاختبار).
+//   - أشكال `V3.0 Signer:` و`V3.1 Signer:` و`V3.2 Hybrid Classical Signer:` و
+//     `V3.2 Hybrid PQC Signer:` منقولة من قائمة السماح الأولى: `apksigner` بيكتبها
+//     بنفس الشكل، بس مفيش مخرجات متصادَّدة عليها في الفيكسير، فبتفضل مسموحة.
 //   - شهادة source stamp: `Source Stamp Signer:` (وبالنقطتين وبدونها) — دي شهادة
 //     Google مش توقيع التطبيق، فحقلاتها بتتقفل من غير ما تتحسب بصمة توقيع.
 const LEGACY_SIGNER_LABEL_SOURCES = [
@@ -135,23 +141,29 @@ const DOCUMENTED_ROWS = [
   ),
 }));
 
-// حقل بصمة مدسوس جوّه قيمة الـDN: لازم يتشخّص بشكل الحقل نفسه (موضوع + خوارزمية +
-// `digest`)، مش بمجرد وجود كلمتَي `certificate` و`digest` جنب بعض. غير كده اسم عادي
-// زي `CN=Certificate Digest Service` بيتحسب تالف، والفحص يرفض APK سليم.
-const INJECTED_DIGEST_FIELD = new RegExp(
-  `(?:${CERTIFICATE_SUBJECT}|${PUBLIC_KEY_SUBJECT})${TOKEN_SEPARATOR}[^\\s:]+${TOKEN_SEPARATOR}digest`,
-  'i',
-);
+// حقل بصمة مدسوس جوّه قيمة الـDN. الفاصل بين الحقل والمتن هو النقطتان بعد `digest`
+// وبيوزّيه اسم خوارزمية قبلها: أي اسم خوارزمية (موثّق أو مش موثّق) وأي فاصل بين
+// الكلمات (مش موثّق أو مش) هو حقل بصمة وبيترفض. لازم يبقى فيه اسم خوارزمية قبل
+// الفاصل، عشان اسم عادي زي `CN=Certificate Digest Service` (أو `CN=Certificate Digest:
+// Service`) يفضل بيانات مرافقة، والفحص ما يرفضش APK سليم.
+const INJECTED_DIGEST_SUBJECT = new RegExp(`(?:${CERTIFICATE_SUBJECT}|${PUBLIC_KEY_SOURCE})`, 'gi');
+const INJECTED_DIGEST_DELIMITER = /digest[ \t]*:/gi;
+const ALGORITHM_CHARACTER = /[A-Za-z0-9]/;
 
-// سطر العدّاد: `Number of signers: 1` بس. أي قيمة تانية مش مقروءة، فالفحص بيرفض بدل ما
+// سطر العدّاد: `Number of signers: 1` بس، واسمه بيقبل أي مسافة أفقية بين كلماته
+// (مسافة أو تاب) زي اسم الحقل الموثّق. أي قيمة تانية مش مقروءة، فالفحص بيرفض بدل ما
 // يعدّي على عدّاد ناقص أو غلط.
 const DECLARED_SIGNER_COUNT = new RegExp(
-  `^${HORIZONTAL}*Number of signers:${HORIZONTAL}*([0-9]+)${HORIZONTAL}*$`,
+  `^${HORIZONTAL}*Number${HORIZONTAL}+of${HORIZONTAL}+signers:${HORIZONTAL}*([0-9]+)${HORIZONTAL}*$`,
   'i',
 );
-// سطر عدّاد مش على الشكل الموثّق (مسافة بادئة غلط أو قيمة مش مقروءة) هو سطر تالف مش
-// سطر غايب: لازم يتشخّص وبيرفض، ما يختفيش من الفحص ويسيب التوقيع يعدّي.
-const SIGNER_COUNT_ROW = new RegExp(`^${ANY_WHITESPACE}*Number of signers:`, 'i');
+// سطر عدّاد مش على الشكل الموثّق (فاصل مش أفقي بين الكلمات، مسافة بادئة غلط، أو قيمة
+// مش مقروءة) هو سطر تالف مش سطر غايب: لازم يتشخّص وبيرفض، ما يختفيش من الفحص ويسيب
+// التوقيع يعدّي.
+const SIGNER_COUNT_ROW = new RegExp(
+  `^${ANY_WHITESPACE}*Number${ANY_WHITESPACE}*of${ANY_WHITESPACE}*signers:`,
+  'i',
+);
 const NUMBERED_SIGNER = new RegExp(`^${HORIZONTAL}*Signer #([0-9]+)\\b`, 'i');
 const HEX_64 = /^[0-9A-F]{64}$/;
 const MAX_DIAGNOSTIC_LINES = 200;
@@ -191,6 +203,32 @@ function looksLikeDigestField(text) {
 }
 
 /**
+ * هل جوّه القيمة دي فيه حقل بصمة مدسوس؟
+ *
+ * الفاصل هو النقطتان بعد `digest`، وقبله اسم موضوع (شهادة أو مفتاح عام) يليه اسم
+ * خوارزمية. المسح linear: مرة واحدة على المواضيع ومرة واحدة على الفواصل، والدمج
+ * بينهم بترتيب السطر.
+ *
+ * @param {string} value قيمة الحقل (نص الـDN)
+ * @returns {boolean} هل فيه حقل بصمة مدسوس
+ */
+function hasInjectedDigestField(value) {
+  const subjects = [...value.matchAll(INJECTED_DIGEST_SUBJECT)];
+  if (subjects.length === 0) return false;
+  const delimiters = [...value.matchAll(INJECTED_DIGEST_DELIMITER)];
+  let index = 0;
+  for (const subject of subjects) {
+    while (index < delimiters.length && delimiters[index].index < subject.index) index += 1;
+    const delimiter = delimiters[index];
+    // الفواصل مرتّبة، فأول فاصل بعد الموضوع ده هو الوحيد اللي ممكن يكون حدّه.
+    if (delimiter === undefined) return false;
+    const gap = value.slice(subject.index + subject[0].length, delimiter.index);
+    if (ALGORITHM_CHARACTER.test(gap)) return true;
+  }
+  return false;
+}
+
+/**
  * يحدّد سطر الشهادة: بصمة توقيع موثّقة، بيانات مرافقة موثّقة، أو سطر مش معروف.
  *
  * @param {string} line سطر مخرجات apksigner
@@ -205,7 +243,7 @@ function classifyRow(line) {
     // القيمة لازم ما تحتويش حقل بصمة مدسوس: سطر زي `certificate DN: CN=certificate
     // SHA-256 digest: …` فيه بصمة مش موثّقة، فبترفض بدل ما يتجاهل. الفحص ده بيغطي
     // شهادة source stamp كمان: نفس الـDN المدسوس لازم يترفض تحت أي اسم موقّع.
-    if (INJECTED_DIGEST_FIELD.test(value)) return { kind: 'unknown', label, value };
+    if (hasInjectedDigestField(value)) return { kind: 'unknown', label, value };
     // شهادة source stamp شهادة Google مش توقيع التطبيق، فحقلاتها مرافقة.
     if (SOURCE_STAMP_LABEL.test(label)) return { kind: 'ancillary', label, value };
     return { kind: row.kind, label, value };
