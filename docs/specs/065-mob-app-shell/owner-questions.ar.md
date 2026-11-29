@@ -642,3 +642,46 @@ docs/owner-decisions.ar.md).
 (ملحق ADR-0055 وملحق ADR-0019 وموافقة مدير الويب). `TODO(spec)`: إن جلسة الموظفة تفضل بعد قفل التطبيق على الآيفون (spec
 065، معيار القبول 3) لسه مش متحقق، وiOS (b) مش أخضر لحد ما التعديل ده يعدّي الفحص. وبقرار وليد (25 أكتوبر 2026، ≈13:30)
 التعديل بيبدأ بعد التسليم، وهو أول حاجة في شغل Codex على الموبايل.
+
+### O-6 — فتح روابط الموظفة من Android على staging (#1398، 2026-11-29)
+
+**الحالة:** تعديل nginx `ANSWERED` وبصمة staging العامة معتمدة. إعداد `mobile-staging` مؤكد. التوقيع يبدأ من `main` بعد الدمج فقط.
+
+**إجابة وليد حرفيًا (29 نوفمبر 2026، حوالي 11:58 بتوقيت الكويت):** «موافق، ادمجه (المقترح)».
+
+**تحديث 12:26 بتوقيت الكويت:** البصمة العامة المعتمدة مثبتة في `apps/pos/assetlinks/staging.json` للمفتاح `pospay-staging`. قبول البناء الموقّع مشروط بمطابقة بصمة الـAPK وبإيصال تأكيد الأسرار الأربعة في `mobile-staging` قبل تشغيل التوقيع. بعد نشر البصمة، المتوقع `200 application/json` لـ`assetlinks.json` على staging، و`404` على production. يظل AASA غائبًا على المضيفين.
+
+**البصمة العامة المعتمدة (من `apps/pos/assetlinks/staging.json`، قيمة عامة مش سر):**
+
+```
+76:64:91:01:7E:36:19:B9:C9:8D:35:02:78:88:80:DB:32:6D:13:C4:81:58:AE:BB:8A:08:A3:14:64:A1:FC:AA
+```
+
+**تأكيد المدير النهائي:** بيئة `mobile-staging` فيها أسماء الأسرار الأربعة، وقاعدة نشر واحدة رقمها `68715374`، اسمها `main` ونوعها `branch`. التصحيح ده يلغي القراءة الأولية لاسم القاعدة. شرط تهيئة البيئة اتحقق، والتوقيع من `main` بعد الدمج فقط.
+
+**شروط الدمج:** ملف staging بيغيب من الصورة طالما `staging.json` مفيش فيه بصمة معتمدة، ولما البصمة تتقبل الملف بيتنشر (والبصمة معتمدة دلوقتي). الـ`map` خارج `server {}`، و`Dockerfile.pos` ينسخ JSON ضمن مخرجات البناء، وCI يفحص الاستجابات. **إيصال staging بعد النشر (الوضع الحالي بعد اعتماد البصمة):**
+
+| المضيف | المسار | المتوقّع |
+| --- | --- | --- |
+| `pos.staging.pospay.systems` | `/.well-known/assetlinks.json` | `200` `application/json` بالبصمة المعتمدة، من غير redirect |
+| `pos.staging.pospay.systems` | `/.well-known/apple-app-site-association` | `404` (مفيش Team ID لسه) |
+| `pos.staging.pospay.systems` | `/.well-known` و`/.well-known/*` | `404` |
+| `pos.staging.pospay.systems` | `/` و`/personal` | `200` |
+| `pos.pospay.systems` | `/.well-known/assetlinks.json` | `404` (Play App Signing لسه) |
+| `pos.pospay.systems` | `/.well-known/apple-app-site-association` | `404` |
+| `pos.pospay.systems` | `/` و`/personal` | `200` |
+
+**سابقًا كان مكتوب في نفس الفقرة إن الملفين كلهم بيردوا 404 على المضيفين** — التوقع ده كان صح
+قبل اعتماد البصمة، وبتحديث 12:26 بتوقيت الكويت اتغيّر: بعد الاعتماد، `assetlinks.json` بيرد
+200 على staging بس. فتح الـPR بعد دمج #1397 عقب إيصال DEP-1.
+
+**السؤال التقني للمدير:** هل توافق على تعديل nginx داخل صورة POS (يقدّم `/.well-known/assetlinks.json` كـJSON من غير redirect، وكل مسار تاني في `/.well-known/` بيرد 404، و`/personal` زي ما هو) وعلى signing ثابت لنسخة `staging` في بيئة `mobile-staging` مقيّدة بفرع `main` بس؟ **النشر محتاج موافقتك**، والبصمة المعتمدة بتتحط في إعداد عام مراجَع (`apps/pos/assetlinks/staging.json`) بعد موافقتك عليها.
+
+- **المقترح:** اختبار Android staging بشهادة اختبار ثابتة ومخصصة له، وتقديم ملف ارتباطه من الـPOS host. يتأكد الاختبار من `application/json`، ومن 404 للملفات الغائبة في `/.well-known/`، ومن استمرار فتح `/personal` على الويب. تسجيل iOS وAndroid production يستنى معرّفات التوقيع الخاصة بخطوة O-6 في M-2.
+- **الاختيار التاني:** نخلي فتح الرابط يدويًا في إعدادات Android لحد O-6 في M-2.
+
+**السبب:** بصمة APK الـstaging اختلفت بين تشغيلَي `46083272276` و`46196685018`، فالملف المبني على بصمة أحد التشغيلين مش هيغطي البناء التاني. إعدادات nginx الحالية ترجع HTML بدل ملفات الارتباط الغائبة على staging.
+
+**المرشّح اللي اتبنى (محليًا، ومنفّذ على أي سيرفر):** تعديل `deploy/pos-nginx.conf` بـ`map $host` بيختار مستند لكل host، ومكانين مخصصين لـ`assetlinks.json` و`apple-app-site-association` بيردوا JSON من غير redirect، و`location ^~ /.well-known/` بيرد 404 لكل حاجة تانية؛ وإعداد عام في `apps/pos/assetlinks/{staging,production}.json` (بصمة staging معتمدة دلوقتي، وproduction فاضي لحد ما تتقبل بصمة Play App Signing) مع سكريبت `apps/pos/scripts/render-assetlinks.mjs` اللي بيرفض أي إعداد باسم تطبيق تاني؛ وفحص صورة حقيقي `scripts/staging/pos-assetlinks-image-smoke.mjs` بيبني صورة الـPOS الحقيقية (`deploy/Dockerfile.pos` — نفس الصورة اللي CI بينشرها) وبيسأل 9 أسئلة (JSON بالبصمة المعتمدة على staging، 404 لمستند Apple، 404 لـproduction، 404 لكل مسار تاني في `/.well-known/` بما فيهم `/.well-known` من غير شرطة، و`/` و`/personal` بيرجعوا لصفحة التطبيق) — كلهم خضرا؛ وworkflow مستقل `.github/workflows/mobile-staging-signing.yml` بيشتغل على `main` بس، بيعلن `environment: mobile-staging`، بيقرا أربع أسرار بس (`ANDROID_STAGING_KEYSTORE_BASE64` و`ANDROID_STAGING_KEYSTORE_PASSWORD` و`ANDROID_STAGING_KEY_ALIAS` و`ANDROID_STAGING_KEY_PASSWORD`)، بينزّل المفتاح في مجلد مؤقت على الـrunner بصلاحيات 600 وبيشيله في خطوة بتشتغل دايمًا، ومش بينزل artifact ولا log. بناء الـdebug العادي في `mobile.yml` ماتمسّش، ومفيش أي وكيل بيعمل المفتاح ولا بيقراه ولا بيخزّنه.
+
+**المطلوب من وليد:** (1) موافقة على نشر تعديل `deploy/pos-nginx.conf`، (2) إنشاء بيئة `mobile-staging` في GitHub مع حصر فروع النشر على `main` والأسرار الأربعة (قيمها من جهازه)، (3) موافقة على بصمة الشهادة اللي بتوقّع البناء الثابت عشان تتحط في `apps/pos/assetlinks/staging.json`. من غير (1) و(3) الـhost بيفضل 404 والبناء مش هيفتح من رابط.
