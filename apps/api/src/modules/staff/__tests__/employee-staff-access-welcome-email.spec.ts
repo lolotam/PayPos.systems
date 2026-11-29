@@ -75,6 +75,8 @@ const assertSealedAndClean = async (f: Fixture, payload: unknown) => {
     .owner`SELECT action, before, after FROM audit_log WHERE company_id = ${f.company}`;
   expect(JSON.stringify(audits)).not.toContain(PIN);
   expect(JSON.stringify(audits)).not.toContain(RECOVERY_EMAIL);
+  // سجل الـ fixture كله، والفحص بقيمته المنطقية عشان ما ينطبعش السجل عند الفشل.
+  expect(f.logs.text().includes(RECOVERY_EMAIL)).toBe(false);
 };
 
 async function grantAndReadRecipients(f: Fixture, employeeId: string) {

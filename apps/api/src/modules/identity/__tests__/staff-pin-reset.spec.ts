@@ -124,6 +124,23 @@ const requestCode = (identifier: string, channel: 'EMAIL' | 'WHATSAPP' = 'EMAIL'
 const resetWith = (challengeId: string, code: string, pin = NEW_PIN) =>
   post('otp/reset', { challenge_id: challengeId, code, pin });
 
+// طابق الرقم كاملاً، واستبعد مدة الطلب الرقمية فقط من سطر اكتماله.
+function leakedNumber(lines: readonly string[], secret: string): boolean {
+  const token = new RegExp(`(?<![\\w-])${secret}(?![\\w-])`);
+  return lines.some((line) => {
+    if (!token.test(line)) return false;
+    try {
+      const log = JSON.parse(line) as { msg?: string; http?: { ms?: number } };
+      if (log?.msg !== 'request completed' || typeof log.http?.ms !== 'number') return true;
+      const http = JSON.stringify(log.http);
+      const withoutDuration = JSON.stringify({ ...log.http, ms: null });
+      return token.test(line.replace(`"http":${http}`, `"http":${withoutDuration}`));
+    } catch {
+      return true;
+    }
+  });
+}
+
 async function assertClean(
   mark: number,
   response: Parameters<typeof requestIdOf>[0],
@@ -238,6 +255,10 @@ describe('what the recovery leaves behind', () => {
     expect(platform?.['action']).toBe('staffpin.reset_completed');
     const everything = JSON.stringify([events, audit]);
     for (const secret of [NEW_PIN, code, email]) expect(everything).not.toContain(secret);
+    const logs = f.logs.text();
+    expect(logs.includes(email)).toBe(false);
+    expect(leakedNumber(f.logs.since(0), NEW_PIN)).toBe(false);
+    expect(leakedNumber(f.logs.since(0), code)).toBe(false);
   });
 
   it('exhausts the challenge after five wrong codes, even for the right code afterwards', async () => {
