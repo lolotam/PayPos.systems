@@ -171,8 +171,8 @@ jobs:
           # كلمة مرور الـkeystore بتتبعت على stdin (keytool بيقراها من الـprompt)، فمفيش
           # سر في process table: JDK 21 مافيش `-storepass:env` أصلاً.
           cert_der="$RUNNER_TEMP/staging-cert.der"
-          printf '%s\n' "$KEYSTORE_PASSWORD" \
-            | keytool -exportcert -keystore "$KEYSTORE" -alias "$KEY_ALIAS" -file "$cert_der" >/dev/null
+          keytool -exportcert -keystore "$KEYSTORE" -alias "$KEY_ALIAS" \
+            -storepass:env KEYSTORE_PASSWORD -file "$cert_der" >/dev/null
           keystore_sha="$(openssl dgst -sha256 -r "$cert_der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
           # البصمة من الـAPK من غير نقطتين وبحروف كبيرة، فالنقطتين والحالة بتتوحّد قبل المقارنة.
           apk_sha="$("$apksigner" verify --print-certs "$apk" \
