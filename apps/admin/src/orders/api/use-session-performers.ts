@@ -36,9 +36,14 @@ export function useSessionPerformerFacts(scope: SessionServiceScope, instant: st
   });
 }
 
-export function useSessionPerformers(scope: SessionServiceScope, occurredAt?: string, search = '', enabled = true) {
-  const lang = useLocale(), context = useRecordingContext(scope, null, enabled, occurredAt === undefined || occurredAt === 'now' ? 'now' : occurredAt);
-  const instant = occurredAt === undefined || occurredAt === 'now' ? context.data?.generated_at : occurredAt;
+/** لحظة الخادم المثبّتة والمنطقة الزمنية من سياق المحرر. */
+export type SessionPerformerAnchor = { instant: string; timeZone: string };
+
+export function useSessionPerformers(scope: SessionServiceScope, occurredAt?: string, search = '', enabled = true, anchor?: SessionPerformerAnchor) {
+  const lang = useLocale();
+  const useServerNow = occurredAt === undefined || occurredAt === 'now';
+  const context = useRecordingContext(scope, null, enabled && anchor === undefined, useServerNow ? 'now' : occurredAt);
+  const instant = useServerNow ? anchor?.instant ?? context.data?.generated_at : occurredAt;
   const q = search.trim() || undefined, [settled, setSettled] = useState(q);
   const valid = sessionPerformerOptionsQuery.safeParse({ lang, q, occurred_at: instant }).success;
   useEffect(() => {
@@ -55,7 +60,7 @@ export function useSessionPerformers(scope: SessionServiceScope, occurredAt?: st
     },
     getNextPageParam: (page) => page.next_cursor ?? undefined,
   });
-  return { ...query, data: enabled && ready ? query.data : undefined, instant, timeZone: context.data?.business_timezone,
+  return { ...query, data: enabled && ready ? query.data : undefined, instant, timeZone: anchor?.timeZone ?? context.data?.business_timezone,
     factsKey: JSON.stringify([scope.companyId, scope.businessId, scope.branchId, scope.userId, instant]),
     invalidSearch: !sessionPerformerOptionsQuery.omit({ occurred_at: true }).safeParse({ lang, q }).success,
     context };

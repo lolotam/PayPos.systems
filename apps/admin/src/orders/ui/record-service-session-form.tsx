@@ -1,18 +1,20 @@
 'use client';
 import type { RecordingContext } from '@pospay/contracts';
+import { normalizeToleratedVisitInstant } from '@pospay/domain';
 import { t } from '@pospay/i18n';
 import { Button } from '@pospay/ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useForm, useWatch, type UseFormReset, type UseFormReturn } from 'react-hook-form';
 import { useRevokeOwnRecording } from '../api/use-own-recordings';
 import type { SessionServiceScope } from '../api/use-session-services';
+import type { SessionPerformerAnchor } from '../api/use-session-performers';
 import type { ExpiredRecoveryProof, SessionAttemptJournal } from '../model/session-attempt-journal';
 import { createSessionDraft, type SessionDraftForm } from '../model/session-drafts';
 import { sessionLocalTime } from '../model/session-local-time';
 import { confirmExpiredRecording, leaveUnknownVisit, sessionLeaveFeedback, sessionResultFrozen, type RecoveryConfirmOutcome, type SessionFeedback, type SessionRecordingResult } from '../model/session-recording-result';
 import { reportSessionSubmitError } from '../model/session-submit-error';
 import type { SessionRecordingController } from '../model/use-session-recording';
-import { useServerAnchoredValue } from '../model/use-server-anchored-now';
+import { useServerAnchoredValue, usePinnedServerInstant } from '../model/use-server-anchored-now';
 import { useLocale } from '@/shared/locale/locale-context';
 import { changeSessionCustomer } from './record-service-session-customer';
 import { RecordVisitColumns } from './record-visit-columns';
@@ -62,18 +64,22 @@ export function bindExpiredConfirm(recording: SessionRecordingController, revoke
 }
 
 // النتيجة المحفوظة بتختفي لما session تكون null، فالزر هنا هو طريق الخروج الوحيد من زيارة وقتها مش معروف.
-function leaveUnknownTimeVisit(
-  result: SessionRecordingResult,
-  journal: Pick<SessionAttemptJournal, 'leaveVisit'> | null,
-  replace: (next: SessionRecordingResult) => void,
-  report: (feedback: SessionFeedback) => void,
-  hideCustomer: boolean,
-) {
+function leaveUnknownTimeVisit({
+  result, journal, replace, report, hideCustomer, startVisit,
+}: {
+  result: SessionRecordingResult;
+  journal: Pick<SessionAttemptJournal, 'leaveVisit'> | null;
+  replace: (next: SessionRecordingResult) => void;
+  report: (feedback: SessionFeedback) => void;
+  hideCustomer: boolean;
+  startVisit: () => void;
+}) {
   if (!journal) return;
   try {
     const next = leaveUnknownVisit(result, journal);
     // رفض ملف الزبونة يمنع ترجيع بياناتها عند بدء زيارة جديدة بعد الخروج من وقت غير معروف (#1187).
     replace(hideCustomer ? { ...next, customer: null, customerId: null } : next);
+    startVisit();
   } catch (error) {
     report(sessionLeaveFeedback(error));
   }
@@ -111,9 +117,49 @@ function useCustomerDenial({
   };
 }
 
-export function RecordServiceSessionForm({ scope, context, online, recording, onRefreshScope, top }: {
+function resolvePackageVisitAt(draftedAt: string, serverNowIso: string): string | undefined {
+  const draftedDate = new Date(draftedAt);
+  const serverNowDate = new Date(serverNowIso);
+  if (!Number.isFinite(draftedDate.getTime()) || !Number.isFinite(serverNowDate.getTime())) {
+    return undefined;
+  }
+  return normalizeToleratedVisitInstant(draftedDate, serverNowDate).toISOString();
+}
+
+function usePackageVisitWindow(
+  context: RecordingContext,
+  form: UseFormReturn<SessionDraftForm>,
+  savedAt: string | undefined,
+) {
+  const draftedAt = useWatch({ control: form.control, name: 'occurred_at' });
+  const occurredAt = savedAt ?? draftedAt;
+  const packageTimezone = context.branch_timezone ?? context.business_timezone;
+  const impliedDate = useServerAnchoredValue(context.generated_at, (instant) =>
+    sessionLocalTime(instant, packageTimezone).slice(0, 10),
+  );
+  const draftedPackageAt = useServerAnchoredValue(
+    context.generated_at,
+    (instant) =>
+      savedAt === undefined && draftedAt ? resolvePackageVisitAt(draftedAt, instant) : undefined,
+    `${savedAt ?? ''}|${draftedAt ?? ''}`,
+  );
+  const packageOccurredAt = savedAt ?? draftedPackageAt;
+  const visitDate = packageOccurredAt
+    ? sessionLocalTime(packageOccurredAt, packageTimezone).slice(0, 10)
+    : impliedDate;
+  return { occurredAt, packageOccurredAt, visitDate };
+}
+
+// مرساة المؤدين: لحظة الخادم المثبّتة للزيارة مع المنطقة الزمنية بتاعة النشاط.
+function usePerformerAnchor(context: RecordingContext, scope: SessionServiceScope, freshContextEpoch: number, visitEpoch: number): SessionPerformerAnchor {
+  const scopeKey = JSON.stringify([scope.companyId, scope.businessId, scope.branchId, scope.userId]);
+  const instant = usePinnedServerInstant(context.generated_at, scopeKey, `${freshContextEpoch}:${visitEpoch}`);
+  return { instant, timeZone: context.business_timezone };
+}
+
+export function RecordServiceSessionForm({ scope, context, online, recording, onRefreshScope, freshContextEpoch = 0, top }: {
   scope: SessionServiceScope; context: RecordingContext; online: boolean; recording: SessionRecordingController;
-  onRefreshScope: () => void; top?: ReactNode;
+  onRefreshScope: () => void; freshContextEpoch?: number; top?: ReactNode;
 }) {
   const locale = useLocale();
   const revoke = useRevokeOwnRecording();
@@ -122,6 +168,9 @@ export function RecordServiceSessionForm({ scope, context, online, recording, on
   useEffect(() => {
     if (result.customerId !== null) lastKnownCustomerId.current = result.customerId;
   }, [result.customerId]);
+  // الزيارة الجديدة بتفتح مرساة جديدة من ساعة الخادم الحيّة؛ العدّاد بيتزاد مرة واحدة لكل زيارة.
+  const [visitEpoch, setVisitEpoch] = useState(0);
+  const startVisit = () => setVisitEpoch((epoch) => epoch + 1);
   const frozen = sessionResultFrozen(result);
   // أول حفظ بيثبّت رأس الزيارة (الزبونة والوقت والعضوية)؛ سطور التصحيح بس اللي تفضل مفتوحة.
   const locked = frozen || result.sessionId !== null;
@@ -139,10 +188,8 @@ export function RecordServiceSessionForm({ scope, context, online, recording, on
   const endLineEdit = () => { setEditsInFlight((count) => count - 1); };
   const form = useForm<SessionDraftForm>({ defaultValues: seed });
   const { hideCustomer, hiddenPackageDraft, denyCustomer } = useCustomerDenial({ scope, result, recording, form, lastKnownCustomerId });
-  const draftedAt = useWatch({ control: form.control, name: 'occurred_at' });
-  const occurredAt = savedAt ?? draftedAt;
-  const impliedDate = useServerAnchoredValue(context.generated_at, (instant) => sessionLocalTime(instant, context.business_timezone).slice(0, 10));
-  const visitDate = occurredAt ? sessionLocalTime(occurredAt, context.business_timezone).slice(0, 10) : impliedDate;
+  const { occurredAt, packageOccurredAt, visitDate } = usePackageVisitWindow(context, form, savedAt);
+  const anchor = usePerformerAnchor(context, scope, freshContextEpoch, visitEpoch);
   useDraftReset(form.reset, result.drafts, savedAt);
   const rootError = form.formState.errors.root?.message;
   const unknownLeave = leaveFailure?.source === result ? leaveFailure.feedback : null;
@@ -156,11 +203,13 @@ export function RecordServiceSessionForm({ scope, context, online, recording, on
         onAccessDenied={() => { denyCustomer(); onRefreshScope(); }} />
       {timeUnknown ? <div className="grid gap-2">
         <p role="alert">{t(locale, 'serviceSessions.unknownVisitTime')}</p>
-        <Button type="button" variant="outline" disabled={!journal || editBusy} onClick={() => { if (editBusy) return; leaveUnknownTimeVisit(result, journal, recording.replaceResult, (feedback) => setLeaveFailure({ source: result, feedback }), hideCustomer); }}>{t(locale, hideCustomer ? 'serviceSessions.newVisit' : 'serviceSessions.newVisitSameCustomer')}</Button>
+        <Button type="button" variant="outline" disabled={!journal || editBusy} onClick={() => { if (editBusy) return; leaveUnknownTimeVisit({ result, journal, replace: recording.replaceResult, report: (feedback) => setLeaveFailure({ source: result, feedback }), hideCustomer, startVisit }); }}>{t(locale, hideCustomer ? 'serviceSessions.newVisit' : 'serviceSessions.newVisitSameCustomer')}</Button>
         {unknownLeave ? <SessionWriteFeedback result={{ ...result, feedback: unknownLeave, attempt: null }} /> : null}
-      </div> : <SessionTimeField context={context} disabled={locked} />}
+      </div> : <SessionTimeField context={context} disabled={locked} onUseNow={startVisit} />}
       <SessionRecordingHeader scope={scope} disabled={!online || frozen} readOnly={membershipFixed} onLimitChange={onLimitChange} />
-      <SessionDraftLines scope={scope} customerId={hideCustomer ? null : result.customerId} {...(occurredAt !== undefined ? { occurredAt } : {})} visitDate={visitDate} disabled={!online || frozen || timeUnknown} />
+      <SessionDraftLines scope={scope} customerId={hideCustomer ? null : result.customerId} {...(occurredAt !== undefined ? { occurredAt } : {})}
+        {...(packageOccurredAt !== undefined ? { packageOccurredAt } : {})}
+        anchor={anchor} visitDate={visitDate} disabled={!online || frozen || timeUnknown} />
       <SessionRejectedLines result={result} onEdit={focusDraftPrice} scope={scope} online={online} />
       {rootError ? <p role="alert">{rootError}</p> : null}
       <SessionWriteFeedback result={result} onRefreshScope={onRefreshScope} {...(online && !editBusy ? { onReplay: () => { void recording.retry(); } } : {})}
@@ -169,6 +218,6 @@ export function RecordServiceSessionForm({ scope, context, online, recording, on
         {t(locale, result.sessionId ? 'serviceSessions.correctAndAppend' : 'serviceSessions.save')}
       </Button>
     </form>
-    {journal ? <SessionSavedResult result={result} journal={journal} onNewVisit={recording.replaceResult} hideCustomer={hideCustomer} scope={scope} online={online} editBusy={editBusy} onRequestStart={beginLineEdit} onRequestEnd={endLineEdit} /> : null}
+    {journal ? <SessionSavedResult result={result} journal={journal} onNewVisit={(next) => { recording.replaceResult(next); startVisit(); }} hideCustomer={hideCustomer} scope={scope} online={online} editBusy={editBusy} onRequestStart={beginLineEdit} onRequestEnd={endLineEdit} /> : null}
   </>} />;
 }

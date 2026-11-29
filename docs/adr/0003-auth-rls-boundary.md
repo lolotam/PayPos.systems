@@ -339,12 +339,23 @@ type Principal = {
   grants: Grant[]; // what the guard actually evaluates — see below
 };
 
+type PermissionConstraints = {
+  max_pct?: number;
+  max_amount?: bigint; // integer mills (1 KWD = 1000n), parsed from non-negative integer mills
+  max_variance?: bigint; // integer mills (1 KWD = 1000n)
+  backdate_days?: number;
+  manual_edit?: boolean;
+  max_rows?: number;
+  invalid?: boolean; // set when stored constraints JSON is malformed; merge fails closed (null)
+};
+
 type Grant = {
   permission: string; // 'action:resource:scope'
   effect: 'ALLOW' | 'DENY'; // DENY entries are kept, never pre-subtracted
   source: 'role' | 'override' | 'device' | 'api-key' | 'platform';
   scopeType: 'PLATFORM' | 'COMPANY' | 'BUSINESS' | 'BRANCH';
   scopeId: string | null;
+  constraints?: PermissionConstraints; // carried from role_permissions.constraints when non-empty (#10)
 };
 ```
 
@@ -365,6 +376,8 @@ The guard evaluates `grants` only, so it has one code path for every credential.
 4. else → refuse (deny by default).
 
 So a business-wide ALLOW with a DENY on branch 3 permits branches 1, 2, 4 and refuses branch 3.
+
+**Grant constraints (`#10`).** `role_permissions.constraints` travels on each `ALLOW` `Grant` as `constraints?: PermissionConstraints` (omitted when `{}`). Monetary limits (`max_amount`, `max_variance`) use `bigint` mills (`1 KWD = 1000n`), never JS `number`. When `evaluateAccess` permits a target and multiple covering `ALLOW` grants carry constraints, they merge with **the most restrictive wins** — matching `DENY` wins (`Math.min` / bigint min across numeric bounds `max_pct`, `max_amount`, `max_variance`, `backdate_days`, `max_rows`; `false` wins over `true` for boolean `manual_edit`). Malformed stored `constraints` produce `{ invalid: true }` and cause `mergeGrantConstraints` to fail closed (`null`), never degrading into an unlimited `ALLOW`. When P2-T7 enforces constraints at an action boundary, over-limit requests route to `approval_requests` (`P2-T7.2`).
 
 ### 4.1 Rules
 
@@ -562,6 +575,28 @@ covers it. The Redis permission cache is deferred to the first membership-changi
 before any user holds a platform permission. Revocation keeps the row. `platform_audit_log` rows: `user.created`,
 `grant.granted`, `grant.revoked`. The set-password link reuses Better Auth's reset verification row and is printed once
 to the operator.
+
+**PP-285.2(b) — personal sign-in proof from a paired reception device.**
+Owner card PP-285.2(b)-1 confirmed reception approval. Independent security review closed without
+blockers. Abu Salem's decision is pending.
+The short-lived QR nonce and phone attempt are authentication proofs. If a new durable credential
+record is required, classify it as global auth-only storage, not a tenant business table. Owning
+tenant and pairing identifiers are immutable proof bindings, never grants. Use a dedicated,
+purpose-separated auth adapter with a least-privilege auth role and explicit bounded retention.
+Store only proof digests and the minimum immutable context needed for verification, with
+terminal secrets removed. The kiosk rechecks its own pairing through the existing device
+boundary. The phone gets no tenant access from scanning. Once an authorized operator has
+approved a specific attempt and the phone proves possession of its attempt key, the server may
+resolve the employee and read her PIN hash through a narrowly declared pre-auth exception
+using `pospay_app` with `withTenant` for only the server-bound company, business and branch.
+Keep the hash in the verification boundary. The implementation plan must explicitly amend
+CLAUDE.md §5 for this new entry point before code. No auth role tenant access,
+`withUser` before proof, runtime DDL privilege, or new `BYPASSRLS` grant is authorized.
+Classify the per-session method as a global, server-only credential restriction like the
+existing personal purpose. The proof does not satisfy another route's credential requirements.
+The implementation proposal must identify exact tables, atomicity, grants and test the denied
+role and cross-tenant paths before review. See [ADR-0019](0019-staff-otp-login.md) and
+[ADR-0027](0027-personal-staff-session.md). This entry does not authorize a migration.
 
 ## 7. Consequences
 

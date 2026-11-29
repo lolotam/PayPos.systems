@@ -5,6 +5,77 @@
 - **Slice:** Phase 1 · PR 6 (`feat/p1-06-staff-otp`)
 - **Dependencies:** plan rows 3, 4 and 5; passkey enrollment remains PR 20
 
+## Addendum — reception QR and PIN for personal sign-in (PP-285.2(b))
+
+**Status:** Owner confirmed reception approval in PP-285.2(b)-1. Independent security review
+closed without blockers. Abu Salem's decision is pending. This addendum records design only.
+[ADR-0027](0027-personal-staff-session.md) defines the personal session and enrollment limits.
+
+1. Only a currently authorized paired reception device may display and confirm a login QR in
+   its assigned branch. The server issues an opaque one-purpose nonce, live for at most
+   **60 seconds** on server time, and invalidates the previous nonce on rotation. A consumed
+   nonce can be replaced immediately. The server binds it to device, pairing generation,
+   company, business and branch. Recheck the same live pairing and scope for confirmation and
+   redemption. Revocation, re-pairing and a branch move invalidate outstanding attempts.
+2. The app scans the QR and proves possession of an ephemeral key for the pending attempt.
+   A scan makes no identity lookup and checks no PIN. The QR contains no identity, PIN or
+   tenant selector. The personal app cannot nominate a company, branch or device. Any
+   company or business hint already in the entry link must match the server-proven context
+   or the attempt is refused generically.
+3. The pending attempt expires at the original QR deadline. The
+   reception operator compares the short live confirmation number on the phone physically
+   present with the number on the authorized reception display, then confirms that exact
+   attempt. The number is a comparison aid. Only the live paired device can approve, and
+   only the same phone attempt key can redeem. Reject expired, superseded, mismatched and
+   terminal attempts. A photo and a valid PIN alone cannot complete the ceremony. This
+   relies on the operator checking the phone in person and does not prove distance or defeat
+   a cooperating operator or a live relay the operator accepts. Approval requires a live,
+   authorized `STAFF_POS` operator session on the same paired device and branch, with an explicit
+   approval action. Device credentials and an unattended display cannot approve. When the
+   employee is alone and holds such a session, she can confirm her own attempt by tapping
+   approval at reception. Record the actual operator identity and whether it matches the
+   employee's global user once resolved. The phone proof cannot call the approval operation.
+   A cooperating authorized operator with another employee's PIN can still obtain a portable
+   own-read session for that employee. That session carries the restrictions in ADR-0027.
+   Generate the six-digit comparison number randomly and uniquely for concurrent attempts on
+   this QR. The display identifies the attempt by number only and does not show a phone or name.
+4. Approval atomically reserves one QR for one phone attempt and invalidates other attempts
+   on that QR. Only after approval may the same phone submit the employee's normalized
+   approved phone number and her own permanent PIN. PP-285.2(b) creates this exception to Q8's
+   branch-device PIN entry for this flow only. The manager confirmed the approval-before-PIN
+   ordering as a technical refinement. A compromised personal phone can capture the PIN. The
+   server checks branch eligibility and the live operator's approval authority before comparison. A scan
+   or unapproved submission discloses nothing about the PIN and never touches the employee
+   lock counter. Map temporary, expired, reset and revoked PINs to the generic refusal and
+   never issue an F2 PIN-change proof here.
+5. Rotate or expire the display code at its deadline, and invalidate pending and approved
+   attempts under that code. Atomically consume the reserved nonce and attempt with successful
+   durable session issuance, or permanently burn the proof on an ambiguous outcome before
+   permitting a retry. Concurrent approvals and redemptions can issue at most one session.
+   A rejected identity, eligibility or PIN submission ends that attempt and requires a new
+   scan and approval. Never
+   return the existing staff session token to a second redeemer. Failure preserves the
+   previous valid personal session.
+6. Before comparison, reserve against the existing employee PIN counter and lock shared with
+   device PIN sign-in. Keep the five-failure, fifteen-minute lock and comparison concurrency
+   limit. Apply bounded per-origin/IP and per-device request limits on pre-auth admission,
+   and cap active attempts per rotating QR before tenant lookup. QR rotation, a different
+   kiosk and retries must not reset the employee counter. A limit decision, unavailable
+   limiter or lost reservation refuses before hashing. Use the existing finite rate-limit
+   policy where applicable. Any additional numeric public caps need to be pinned in the
+   implementation review before a route can open.
+7. Online and exact configured origins only. Keep raw QR, PIN, attempt key and confirmation
+   number out of logs, URLs, analytics, persistent client storage and background queues.
+   Audit only minimal identifiers and finite outcomes. Expected denial or dependency failure
+   issues no cookie. This credential is distinct from an attendance QR, a device pairing
+   link, or a WhatsApp/email OTP.
+
+**Alternatives.** Wi-Fi and BLE are rejected. They add platform permissions and operational
+dependencies without proving in-person confirmation. The owner card also evaluates reception
+opening a QR for one named employee on demand and QR + PIN without a reception step. Waleed
+selected reception approval. Naming a claimant limits who can sign in. A live reception
+confirmation also requires the branch device to participate before any PIN check.
+
 ## Context
 
 CLAUDE.md §§5/8 and ADR-0003 reserve global identity access and credential/session operations to
@@ -977,8 +1048,8 @@ not change while the list is unset. On staging the iOS app also needs CORS, whic
 same list Better Auth trusts for its own origin checks. So staging, where the web manager set it in Dokploy on 2026-10-24 (O-1; an operations change, never code: ADR-0055
 decision 3), trusts `capacitor://localhost` on every Better Auth route, not only the staff routes. This is
 accepted for staging, since no browser can send that origin and staging holds test data only. They are one list on purpose,
-so they cannot drift apart (ADR-0001, consequences; `apps/api/src/shared/config.ts`). Whether to split the CORS list
-from Better Auth's trusted origins before any production use, which needs an ADR-0001 addendum, is issue #669.
+so they cannot drift apart (`docs/adr/0001-domain-and-subdomain-topology.md`, consequences; `apps/api/src/shared/config.ts`). Splitting the CORS list
+from Better Auth's trusted origins is now implemented via optional `API_CORS_ORIGINS` (`docs/adr/0001-domain-and-subdomain-topology.md#ملحق-فصل-api_cors_origins-عن-auth_trusted_origins-669`, #669), which accepts exact origins (`http(s)` or `capacitor://localhost`) and defaults to `AUTH_TRUSTED_ORIGINS` when unset so production can grant native origins CORS without adding them to `trustedOrigins` or password-reset trust (forwarding `API_CORS_ORIGINS` in the staging/production deploy compose files is a separate deploy prerequisite).
 
 ## Addendum 2026-10-25 (c) — a PIN set by someone else is one-time (spec 071, DV-Q8 / DV-Q9)
 

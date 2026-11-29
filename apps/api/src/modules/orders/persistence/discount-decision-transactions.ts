@@ -91,11 +91,14 @@ function assemble(
       await appendAuditLogs(tx, entries.map((entry) => ({ id: ids.newId(), entry })));
     },
     emit: async (payload) => {
+      const event = discountApprovedByPerformer.parse(payload);
       await appendOutboxEvent(tx, ids.newId(), {
         aggregateType: 'discount_approval_decision',
-        aggregateId: ids.newId(),
+        // معرّف الـ aggregate هو مفتاح القرار نفسه فيبقى ثابتاً لكل معاملة موافقة؛
+        // ومعرّف الصف يبقى UUID جديداً فيتفرّد سجل الجرس ومنع التكرار بمعرّف الصف.
+        aggregateId: event.decision_id,
         eventType: 'DiscountApprovedByPerformer',
-        payload: discountApprovedByPerformer.parse(payload),
+        payload: event,
       });
     },
   };
