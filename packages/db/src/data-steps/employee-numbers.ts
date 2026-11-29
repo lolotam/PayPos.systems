@@ -12,6 +12,16 @@ const DEFAULT_BATCH_SIZE = 500;
 const MAX_BATCH_ATTEMPTS = 3;
 
 /**
+ * سقف الصفوف اللي الخطوة بتتتبّعها في الشركة الواحدة، مضروباً في حجم الدفعة.
+ *
+ * السبب: صف اتقرا وما زال بلا رقم ممكن يطلع من أول الدفعة لو دفعة تانية دخلت قبله (إدخال موظف بتاريخ
+ * تعييد أقدم)، فيفضل متتبَّع لحد ما يرجع لأول الدفعة. من غير سقف كان عدد الصفوف المتتبَّعة بيكبر مع كل
+ * دفعة مزاحمة ومن غير حد. السقف بيخلي التزاحم المحدود يعدّي، وأي تزاحم مستمر بيوقّف الخطوة برفض قابل
+ * لإعادة التشغيل قبل أي كتابة تانية، فمفيش ولا صف بيتحسب مرتين ولا صف بيتنسب.
+ */
+const TRACKED_ROWS_PER_BATCH = 2;
+
+/**
  * رفض ثابت النص لدور ترحيل بلا تجاوز للعزل: لا يحمل رابطاً ولا باسورد ولا بيانات.
  * بدون التجاوز، قراءة الشركات تحت FORCE RLS ترجع صفر صفوف، والخطوة كانت هتعدّي من غير ما ترقّم أحداً.
  */
@@ -37,7 +47,25 @@ export class EmployeeNumbersExhaustedError extends Error {
   }
 }
 
-/** عدّادات خطوة الترقيم دون أي اسم أو رقم: الشركات والصفوف المقروءة والمرقّمة والتي لم يتسع لها النطاق. */
+/**
+ * رفض ثابت النص حين تصادم الدفعة مع معاملة أخرى مرات متتالية: المحاولات محدودة، فالدفعة ما بتتعلّقش
+ * للأبد، والخطوة تُفشل فتبقى قابلة لإعادة التشغيل. لا يحمل أي اسم أو رقم.
+ */
+export class EmployeeNumbersBatchAbandonedError extends Error {
+  readonly code = '40001';
+  constructor() {
+    super(
+      'Migration data step employee-numbers could not apply a batch after repeated concurrent updates',
+    );
+  }
+}
+
+/**
+ * عدّادات خطوة الترقيم دون أي اسم أو رقم: الشركات والصفوف المقروءة والمرقّمة والتي لم يتسع لها النطاق.
+ *
+ * `read` هو عدد الصفوف المختلفة اللي اتقرت، و`assigned` هو اللي رقّمناها. فالعلاقة مغلقة: كل صف اتقرا
+ * اترقم أو اتحسم من غيرنا، والصف اللي اتقرا وما زال بلا رقم بيفضل محسوب لحد ما يتحسم.
+ */
 export interface EmployeeNumbersCounts {
   readonly companies: number;
   readonly read: number;
@@ -78,7 +106,14 @@ const SKIPPED_ROW_ROLLBACK = Symbol('employeeNumbersSkippedRow');
 type BatchAttempt =
   | { readonly kind: 'assigned'; readonly rows: readonly AssignedRow[] }
   | { readonly kind: 'skipped' }
-  | { readonly kind: 'conflict'; readonly error: unknown };
+  | { readonly kind: 'conflict'; readonly error: unknown }
+  | { readonly kind: 'exhausted'; readonly exhausted: number };
+
+/** نتيجة تخطيط الدفعة: أرقام مخططة، أو دليل أن النطاق امتلأ، أو أن الصف المرشّح اتحسم من غيرنا. */
+type PlanResult =
+  | { readonly kind: 'plan'; readonly assignments: readonly Assignment[] }
+  | { readonly kind: 'exhausted'; readonly exhausted: number }
+  | { readonly kind: 'resolved' };
 
 /**
  * يرقّم الموظفين الذين بلا رقم وظيفي داخل كل شركة بالترتيب: تاريخ التعيين ثم وقت الإنشاء ثم المعرف، والمحذوفون
@@ -88,6 +123,12 @@ type BatchAttempt =
  * النطاق قبل أوانه. تصادم المفتاح الفريد بعد قراءة الأرقام المستخدمة يُعاد داخل savepoint، فتُقرأ الأرقام من
  * جديد وتُخطّط الدفعة على الصفوف التي ما زالت بلا رقم. الخطوة مبنية على ADR-0038؛ مالك الترحيل يقرأ معرفات
  * الشركات فقط.
+ *
+ * تتبّع الصفوف المقروءة محدود بسقف: المتتبَّع هو الصف اللي قُرئ وما زال بلا رقم. الصف اللي رُقّم بيخرج
+ * من المتتبَّع فوراً، والصف اللي اتحسم من معاملة تانية بيخرج لما الدليل على قاعدة البيانات يثبته. فالذاكرة
+ * ما بتكبرش مع كل موظف في الشركة، والعدّاد بيفضل مضبوطاً: الصف اللي اتقري مرتين بيتحسب مرة واحدة. والسقف
+ * ضعف حجم الدفعة، فتزاحم محدود يعدّي والدفعة اللي مالها مكان بتوقّف الخطوة برفض قابل لإعادة التشغيل قبل
+ * أي كتابة تانية.
  *
  * @param owner اتصال الترحيل لاكتشاف معرفات الشركات فقط
  * @param app واجهة التطبيق المقيدة بعزل الشركات
@@ -108,10 +149,11 @@ export async function assignEmployeeNumbers(
   const companies = await owner<{ id: string }[]>`SELECT id FROM companies ORDER BY id`;
   const counts = { companies: companies.length, read: 0, assigned: 0, exhausted: 0 };
   for (const { id: companyId } of companies) {
-    const seen = new Set<string>();
+    const tracked = new Set<string>();
+    const maxTracked = TRACKED_ROWS_PER_BATCH * batchSize;
     for (;;) {
       const batch = await app.withTenant(companyId, (tx) =>
-        numberOneBatch(tx, companyId, batchSize, seen),
+        numberOneBatch(tx, companyId, batchSize, tracked, maxTracked),
       );
       counts.read += batch.read;
       counts.assigned += batch.assigned;
@@ -125,61 +167,181 @@ export async function assignEmployeeNumbers(
 
 /**
  * يرقّم دفعة واحدة داخل معاملة الشركة: يقفل العدّاد، ويقرأ صفوف الموظفين بلا رقم، ويقرأ الأرقام المستخدمة من
- * العدّاد فما فوق، ثم يخطّط الدفعة ويطبّقها. الصفوف التي رقّمتها معاملة أخرى لا تُحتسب، والعدّاد لا يتحرك
- * إلا بالرقم الذي كُتب فعلاً. تصادم المفتاح الفريد يعود إلى savepoint ويعيد قراءة الصفوف والأرقام.
+ * العدّاد فما فوق، ثم يخطّط الدفعة ويطبّقها. تصادم المفتاح الفريد يعود إلى savepoint ويعيد قراءة الصفوف
+ * والأرقام.
+ *
+ * ترتيب الأقفال (TD-4): صف العدّاد أولاً، ثم صف الموظف المرشّح. أي مسار آخر يأخذ العدّاد قبل صفوف الموظفين،
+ * والعكس ممنوع.
+ *
+ * ترتيب الجمل (دقة العدّ): البتر قبل قراءة المرشّحين. المعاملة في READ COMMITTED، فكل جملة بتشوف لقطة
+ * مستقلة: لو القراءة جت قبل البتر، جملة تانية تقدر ترقّم صفاً متتبَّعاً بين الجملتين، فيشيله البتر من
+ * المتتبَّع ويبان «جديد» في الجولة دي فيُحسب مرتين. البتر قبل القراءة بيسكر النافذة: الصف اللي بيطلع من
+ * المتتبَّع بقى نهائي (رقمه اتكتب أو الصف اتمسح)، والصف النهائي ما بيرجعش بلا رقم أبداً — الكتابة
+ * المدعومة ما بتمسحش رقماً ولا بترجع صفاً محذوفاً — فما فيش صف بيتقرا مرتين.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
  * @param batchSize أقصى عدد صفوف
+ * @param tracked الصفوف التي قُرئت وما زالت بلا رقم
+ * @param maxTracked سقف الصفوف المتتبَّعة
  * @returns ما قُرئ وما رُقّم وما لم يتسع له النطاق
  */
 async function numberOneBatch(
   tx: Tx,
   companyId: string,
   batchSize: number,
-  seen: Set<string>,
+  tracked: Set<string>,
+  maxTracked: number,
 ): Promise<BatchCounts> {
   await ensureSequence(tx, companyId);
+  const counter = await lockCounter(tx, companyId);
+  if (counter === null) return { read: 0, assigned: 0, exhausted: 0, done: true };
+  let read = 0;
+  let attempt = 0;
+  for (;;) {
+    // الدليل على قاعدة البيانات بيثبت أي صف من الصفوف المتتبَّعة بقى له رقم أو اتمسح، واللي لسه بلا رقم
+    // بيفضل متتبَّع عشان لو رجع لأول الدفعة ما يتقراش مرتين. البتر بييجي قبل قراءة المرشّحين مش بعدها:
+    // كل صف بيطلع من المتتبَّع بقى نهائي (رقمه اتكتب أو الصف اتمسح)، والصف النهائي ما بيرجعش بلا رقم
+    // أبداً، فمش ممكن يتقرا تاني بعد ما اتحسب. لو البتر كان بعد القراءة، كانت معاملة تانية تقدر ترقّم
+    // صفاً بين الجملتين، فيطلع الصف من المتتبَّع ويبان «جديد» في الجولة دي فيتقرا مرتين.
+    await pruneResolved(tx, companyId, tracked);
+    const rows = await readNullBatch(tx, companyId, batchSize);
+    if (rows.length === 0) return { read, assigned: 0, exhausted: 0, done: true };
+    const fresh = rows.filter((row) => !tracked.has(row.id));
+    if (tracked.size + fresh.length > maxTracked) {
+      // المتتبَّع ملّ والصفوف الجديدة ما بتدخلش: العدّ الدقيق بقى مستحيل من غير ما نخسر صف ولا نعدّه مرتين،
+      // فالخطوة بتتوقف قبل أي كتابة في الدفعة دي وتبقى قابلة لإعادة التشغيل.
+      throw new EmployeeNumbersBatchAbandonedError();
+    }
+    for (const row of fresh) {
+      tracked.add(row.id);
+      read += 1;
+    }
+    const outcome = await attemptBatch(tx, companyId, rows, counter);
+    if (outcome.kind === 'assigned') {
+      for (const row of outcome.rows) tracked.delete(row.id);
+      if (outcome.rows.length > 0) {
+        await advanceCounter(tx, companyId, Math.max(counter, highestNumber(outcome.rows) + 1));
+      }
+      return { read, assigned: outcome.rows.length, exhausted: 0, done: false };
+    }
+    if (outcome.kind === 'exhausted') {
+      return { read, assigned: 0, exhausted: outcome.exhausted, done: true };
+    }
+    // الدفعة ما اتطبقتش: الحد الأقصى للمحاولات بيقف الخطوة، والصف اللي اترقم أو اتمسح من معاملة تانية
+    // بيخرج من المتتبَّع لما الدليل على قاعدة البيانات يثبته.
+    attempt += 1;
+    if (attempt >= MAX_BATCH_ATTEMPTS) {
+      if (outcome.kind === 'conflict') throw outcome.error;
+      throw new EmployeeNumbersBatchAbandonedError();
+    }
+  }
+}
+
+/**
+ * يحاول الدفعة مرة واحدة: يخطّطها، ويمسك صف الموظف المرشّح لو بدى إن النطاق امتلأ، ثم يطبّقها.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @param rows صفوف بلا رقم
+ * @param counter العدّاد المخزّن
+ * @returns نتيجة المحاولة
+ */
+async function attemptBatch(
+  tx: Tx,
+  companyId: string,
+  rows: readonly { id: string }[],
+  counter: number,
+): Promise<BatchAttempt> {
+  const plan = await planBatch(tx, companyId, rows, counter);
+  if (plan.kind === 'exhausted') return { kind: 'exhausted', exhausted: plan.exhausted };
+  // المرشّح اترقم أو اتمسح قبل القفل: الدفعة لازم تتفرّغ وتُقرأ من جديد.
+  if (plan.kind === 'resolved') return { kind: 'skipped' };
+  return applyBatch(tx, companyId, plan.assignments);
+}
+
+/**
+ * يخطّط أرقام الدفعة: أول رقم حر عند العدّاد أو بعده. ولو النطاق بدا ممتلئاً، بيقفل الصف المرشّح وبيعيد
+ * قراءة الإشغال تحت القفل، لأن رقماً ممكن يكون اتحرّر بين القراءة والقرار.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @param rows صفوف بلا رقم
+ * @param counter العدّاد المخزّن
+ * @returns الخطة أو دليل الامتلاء أو أن الصف المرشّح اتحسم من غيرنا
+ */
+async function planBatch(
+  tx: Tx,
+  companyId: string,
+  rows: readonly { id: string }[],
+  counter: number,
+): Promise<PlanResult> {
+  const plan = planAssignments(rows, counter, await readUsed(tx, companyId, counter));
+  if (plan.assignments.length > 0) return { kind: 'plan', assignments: plan.assignments };
+  const candidate = rows[0];
+  if (candidate === undefined) return { kind: 'exhausted', exhausted: 0 };
+  if (!(await lockCandidate(tx, companyId, candidate.id))) return { kind: 'resolved' };
+  const fresh = planAssignments(rows, counter, await readUsed(tx, companyId, counter));
+  if (fresh.assignments.length === 0) return { kind: 'exhausted', exhausted: fresh.exhausted };
+  return { kind: 'plan', assignments: fresh.assignments };
+}
+
+/**
+ * يثبت داخل الشركة أي صف من الصفوف المتتبَّعة اتحسم: بقى له رقم أو الصف اتمسح. الصفوف اللي لسه بلا رقم
+ * بتفضل متتبَّعة، لأنها ممكن ترجع لأول الدفعة فتتقري تاني، وحساب «read» ما بيتكررش.
+ *
+ * البتر لازم يسبق قراءة المرشّحين: الصف اللي بيخرج من المتتبَّع هنا بقى نهائي، والصف النهائي ما بيرجعش
+ * بلا رقم، فمفيش صف بيترجع للقراءة دي ويتحسب مرتين.
+ *
+ * الاستعلام بمعامل واحد (JSON) مش بمعامل لكل صف، عشان عدد الصفوف المتتبَّعة مضمون بسقفه.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @param tracked الصفوف المتتبَّعة
+ */
+async function pruneResolved(tx: Tx, companyId: string, tracked: Set<string>): Promise<void> {
+  if (tracked.size === 0) return;
+  const ids = [...tracked];
+  const payload = JSON.stringify(ids.map((id) => ({ id })));
+  const pending = await tx.execute<{ id: string }>(sql`
+    SELECT e.id FROM employees e
+    JOIN jsonb_to_recordset(${payload}::jsonb) AS v(id uuid) ON e.id = v.id
+    WHERE e.company_id = ${companyId} AND e.employee_number IS NULL`);
+  const stillPending = new Set(pending.map((row) => row.id));
+  for (const id of ids) {
+    if (!stillPending.has(id)) tracked.delete(id);
+  }
+}
+
+/**
+ * يقفل صف عدّاد الشركة ويقرأ قيمته، فكل كتابة رقم في الشركة تمر على نفس القفل.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @returns العدّاد المخزّن، أو null إذا مفيش صف
+ */
+async function lockCounter(tx: Tx, companyId: string): Promise<number | null> {
   const [sequence] = await tx.execute<{ next_number: number }>(
     sql`SELECT next_number FROM employee_number_sequences WHERE company_id = ${companyId} FOR UPDATE`,
   );
-  if (sequence === undefined) return { read: 0, assigned: 0, exhausted: 0, done: true };
-  const counter = sequence.next_number;
-  let newRead = 0;
-  let attempt = 0;
-  for (;;) {
-    const rows = await readNullBatch(tx, companyId, batchSize);
-    for (const row of rows) {
-      if (!seen.has(row.id)) {
-        seen.add(row.id);
-        newRead += 1;
-      }
-    }
-    const firstRow = rows[0];
-    if (firstRow === undefined) return { read: newRead, assigned: 0, exhausted: 0, done: true };
-    const used = await readUsed(tx, companyId, counter);
-    const plan = planAssignments(rows, counter, used);
-    if (plan.assignments.length === 0) {
-      const locked = await tx.execute<{ id: string }>(sql`
-        SELECT id FROM employees
-        WHERE company_id = ${companyId} AND id = ${firstRow.id} AND employee_number IS NULL
-        FOR NO KEY UPDATE`);
-      if (locked.length === 0) continue;
-      return { read: newRead, assigned: 0, exhausted: plan.exhausted, done: true };
-    }
-    const attemptResult = await applyBatch(tx, companyId, plan.assignments);
-    if (attemptResult.kind === 'skipped') continue;
-    if (attemptResult.kind === 'conflict') {
-      attempt += 1;
-      if (attempt < MAX_BATCH_ATTEMPTS) continue;
-      throw attemptResult.error;
-    }
-    const updated = attemptResult.rows;
-    if (updated.length > 0) {
-      await advanceCounter(tx, companyId, Math.max(counter, highestNumber(updated) + 1));
-    }
-    return { read: newRead, assigned: updated.length, exhausted: 0, done: false };
-  }
+  return sequence?.next_number ?? null;
+}
+
+/**
+ * يقفل صف الموظف المرشّح لو كان ما زال بلا رقم، فيثبت أن الامتلاء محسوب على صف حقيقي. القفل يمنع أي
+ * كتابة تانية عليه حتى نهاية المعاملة.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @param employeeId معرّف الصف المرشّح
+ * @returns true إذا كان الصف ما زال بلا رقم
+ */
+async function lockCandidate(tx: Tx, companyId: string, employeeId: string): Promise<boolean> {
+  const locked = await tx.execute<{ id: string }>(sql`
+    SELECT id FROM employees
+    WHERE company_id = ${companyId} AND id = ${employeeId} AND employee_number IS NULL
+    FOR NO KEY UPDATE`);
+  return locked.length > 0;
 }
 
 /**
@@ -215,7 +377,8 @@ async function readNullBatch(
 
 /**
  * يقرأ الأرقام المستخدمة داخل الشركة من العدّاد فما فوق، في كل محاولة: معاملة أخرى قد تكون كتبت رقماً بعد
- * القراءة السابقة، فالقراءة القديمة كانت ستخصم رقماً محجوزاً.
+ * القراءة السابقة، فالقراءة القديمة كانت ستخصم رقماً محجوزاً. وتُقرأ مرة ثانية تحت قفل الصف المرشّح قبل
+ * إعلان الامتلاء، فقد تحرّر رقم بين القراءتين.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية

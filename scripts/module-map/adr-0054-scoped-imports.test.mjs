@@ -1,7 +1,7 @@
 // node --test "scripts/module-map/*.test.mjs" — #765 (T-6): compare the imports of the 14 ADR-0054 §4.1 files
 // against the exhaustive allowlist without modifying general lint rules.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,43 @@ const ADR_PATH = join(
 );
 const MODULE_PREFIX = 'apps/api/src/modules/commissions/';
 
+/** الطبقات اللي §4.1 بتمسّها: أي ملف جواها بيتفحص، سواء كان مسجّل في الجدول أو لأ. */
+const APPLICABLE_LAYERS = ['ports', 'use-cases', 'queries', 'persistence', 'http'];
+
+/**
+ * الصلاحيات اللي ADR-0054 §4.1 منحها لملف بعينه: كل سطر بيقول الطبقة والحزمة والاستيراد اللي أي ملف تاني
+ * في نفس الطبقة بيترفضه. دي أزواج سالبة: الفحص العادي بيمرّ على كل الملفات، والضابط السالب بيثبت إن
+ * الإذن محدد بالملف مش عام في الطبقة.
+ */
+const SCOPED_PERMISSIONS = [
+  { layer: 'ports', pkg: '@pospay/db', source: "import type { Tx } from '@pospay/db';\n" },
+  {
+    layer: 'ports',
+    pkg: '@pospay/contracts',
+    source: "import type { SomeDto } from '@pospay/contracts';\n",
+  },
+  {
+    layer: 'use-cases',
+    pkg: '@pospay/i18n',
+    source: "import { localDate } from '@pospay/i18n';\n",
+  },
+  { layer: 'queries', pkg: 'zod', source: "import { z } from 'zod';\n" },
+  {
+    layer: 'persistence',
+    pkg: '@pospay/contracts',
+    source: "import { someSchema } from '@pospay/contracts';\n",
+  },
+  {
+    layer: 'http',
+    pkg: '@pospay/db',
+    source: "import type { TenantWrappers } from '@pospay/db';\n",
+  },
+];
+
+/**
+ * خط الأساس الضيّق لملفات §4.1: الحزم اللي طبقتها بتسمح بيها جنب الاستيراد المحدود.
+ * القاعدة دي زي ما هي: تضييقها أو توسيعها تغيير في صلاحيات موثّقة.
+ */
 const BASE_PACKAGE_RULES = {
   ports: new Map([
     ['@pospay/domain', { typeOnly: false }],
@@ -41,10 +78,127 @@ const BASE_PACKAGE_RULES = {
   ]),
 };
 
+/**
+ * خط أساس الطبقة: الحزم اللي ملف في الطبقة دي يقدر يسميها، حسب مصفوفة المعمارية (CLAUDE.architecture.md §3.1
+ * وصفوف الإضافة بتاعتها) وADR-0054 §1. الغرض مناه إن الفحص يغطي ملفات الطبقة كلها — حتى اللي مش في
+ * جدول §4.1 — من غير ما يدي صلاحية لملف واحد ما تسمّيهوش وثيقة.
+ *
+ * المدخلات دي بتوثّق اللي الطبقات بتستخدمه دلوقتي تحت المصفوفة، فأي حزمة برّاها بتترفض في ملف جديد.
+ *
+ * الاستثناء المحدود بملف (§4.1) بيفضل فوق ده: الملف المسموح له ياخد من حزمته المحددة الأسماء المكتوبة
+ * بس، والأسماء التانية بتترفض حتى لو الطبقة كلها بتسمح بالحزمة. والصلاحيات دي مش عمومية: الحزم اللي
+ * ADR-0054 §4.1 منحها لملف بعينه (أنواع DTO و`Tx` في ports، و`localDate` في use-cases، وZod في queries،
+ * وعقود الرد في persistence، و`TenantWrappers` في http) مش في الخط الأساس ده، فالملف التاني في نفس
+ * الطبقة بيترفض.
+ */
+const LAYER_BASELINE = {
+  ports: new Map([
+    ['@pospay/domain', { typeOnly: false }],
+    ['@pospay/commissions-engine', { typeOnly: false }],
+    ['@pospay/commissions-posting', { typeOnly: false }],
+  ]),
+  'use-cases': new Map([
+    ['@pospay/domain', { typeOnly: false }],
+    ['@pospay/commissions-engine', { typeOnly: false }],
+    ['@pospay/commissions-posting', { typeOnly: false }],
+    ['@pospay/contracts', { typeOnly: false }],
+  ]),
+  queries: new Map([
+    ['@pospay/db', { typeOnly: false }],
+    ['@pospay/contracts', { typeOnly: false }],
+    ['drizzle-orm', { typeOnly: false }],
+  ]),
+  persistence: new Map([
+    ['@pospay/db', { typeOnly: false }],
+    ['@pospay/domain', { typeOnly: false }],
+    ['@pospay/commissions-engine', { typeOnly: false }],
+    ['@pospay/commissions-posting', { typeOnly: false }],
+    ['drizzle-orm', { typeOnly: false }],
+    ['node:crypto', { typeOnly: false }],
+  ]),
+  http: new Map([
+    ['@pospay/contracts', { typeOnly: false }],
+    ['@nestjs/common', { typeOnly: false }],
+    ['fastify', { typeOnly: true }],
+  ]),
+};
+
+/**
+ * يبني استثناء ملف واحد: الحزمة والأسماء المسموحة ونوع الاستيراد.
+ *
+ * @param {string} pkg الحزمة
+ * @param {string[]} names الأسماء المسموحة بالظبط
+ * @param {boolean} typeOnly true لو الاستيراد نوع بس
+ * @returns {{pkg: string, names: Set<string>, typeOnly: boolean}} الاستثناء
+ */
+function allow(pkg, names, typeOnly) {
+  return { pkg, names: new Set(names), typeOnly };
+}
+
+// دَين قائم على main، مش ترخيص معماري. القائمة مؤقتة ومقفولة على الملف والحزمة والرمز ونوع الاستيراد.
+// احذف المدخل لما الملف أو الاستخدام يختفي. توفيق القائمة مع ADR-0054 §4.1 متسجّل في #1423.
+const PRE_EXISTING_FILE_ALLOWANCES = new Map([
+  ['ports/alert-rules.port.ts', [allow('@pospay/db', ['Tx'], true)]],
+  ['ports/commission-statement-pay-access.port.ts', [allow('@pospay/db', ['Tx'], true)]],
+  [
+    'ports/commission-statement-pay-transactions.port.ts',
+    [allow('@pospay/db', ['StatementStatus'], true)],
+  ],
+  ['ports/commission-statement-providers.port.ts', [allow('@pospay/db', ['Tx'], true)]],
+  ['ports/commission-statement-review.port.ts', [allow('@pospay/db', ['Tx'], true)]],
+  ['ports/employee-employment.port.ts', [allow('@pospay/db', ['Tx'], true)]],
+  ['ports/pending-commission-events.port.ts', [allow('@pospay/db', ['Tx'], true)]],
+  [
+    'ports/staff-columns.port.ts',
+    [allow('@pospay/contracts', ['StaffColumnCode'], true), allow('@pospay/db', ['Tx'], true)],
+  ],
+  ['ports/statement-export.port.ts', [allow('@pospay/contracts', ['DocumentRenderState'], true)]],
+  [
+    'use-cases/mark-statement-paid/mark-statement-paid.usecase.ts',
+    [allow('@pospay/i18n', ['localDate'], false)],
+  ],
+  [
+    'persistence/commission-service-override-list-readers.ts',
+    [allow('@pospay/contracts', ['CommissionOverrideServicePage'], true)],
+  ],
+  [
+    'persistence/drizzle-commission-statement-approve-transactions.ts',
+    [allow('@pospay/contracts', ['commissionClosedStatementView'], false)],
+  ],
+  [
+    'persistence/own-commission-estimate.reader.ts',
+    [allow('@pospay/contracts', ['OwnCommissionEstimate'], true)],
+  ],
+  [
+    'http/commission-override-services.controller.ts',
+    [allow('@pospay/db', ['TenantWrappers'], true)],
+  ],
+  ['http/own-commission-estimate.controller.ts', [allow('@pospay/db', ['TenantWrappers'], true)]],
+  [
+    'http/commission-input-errors.ts',
+    [
+      allow(
+        '@pospay/db',
+        ['IdempotencyKeyBusyError', 'IdempotencyKeyReusedError', 'StatementPeriodClosedError'],
+        false,
+      ),
+    ],
+  ],
+]);
+
+/**
+ * parses the §4.1 table: every row names a file, a package and the symbols it may take from it. The
+ * type-only rule is per symbol: the row says "type-only" for all of them, or a single symbol says "its
+ * `X` type", so a mixed schema/DTO row keeps the schema a value and the DTO a type.
+ *
+ * @param {string} markdown the ADR text
+ * @returns {Array<{file: string, pkg: string, names: Set<string>, typeOnly: Map<string, boolean>}>} the rows
+ */
 function parseAdrScopedTable(markdown) {
-  const section = /### 4\.1[\s\S]*?\| File \| Additional permitted import \|[\r\n]+\| --- \| --- \|([\s\S]*?)\r?\n\r?\n/.exec(
-    markdown,
-  );
+  const section =
+    /### 4\.1[\s\S]*?\| File \| Additional permitted import \|[\r\n]+\| --- \| --- \|([\s\S]*?)\r?\n\r?\n/.exec(
+      markdown,
+    );
   assert.ok(section, 'ADR-0054 §4.1 table not found');
   const rows = [];
   for (const line of section[1].trim().split(/\r?\n/)) {
@@ -54,28 +208,53 @@ function parseAdrScopedTable(markdown) {
     const fromMatch = /^(.*?\bfrom\s+`([^`]+)`)([\s\S]*)$/.exec(spec);
     assert.ok(fromMatch, `Missing "from \`pkg\`" in ADR-0054 §4.1 row for ${file}: ${spec}`);
     const [, beforeFrom, pkg, afterFrom] = fromMatch;
-    const names = [...beforeFrom.slice(0, beforeFrom.lastIndexOf(' from ')).matchAll(/`([^`]+)`/g)].map(
-      (m) => m[1],
-    );
-    assert.ok(names.length > 0, `No permitted symbols listed in ADR-0054 §4.1 row for ${file}`);
+    const listed = beforeFrom.slice(0, beforeFrom.lastIndexOf(' from '));
+    const symbols = [...listed.matchAll(/`([^`]+)`/g)];
+    assert.ok(symbols.length > 0, `No permitted symbols listed in ADR-0054 §4.1 row for ${file}`);
+    const rowTypeOnly = /\btype-only\b/.test(afterFrom);
+    const typeOnly = new Map();
+    symbols.forEach((symbol, index) => {
+      const after = symbol.index + symbol[0].length;
+      const until = index + 1 < symbols.length ? symbols[index + 1].index : listed.length;
+      typeOnly.set(symbol[1], rowTypeOnly || /\btype\b/.test(listed.slice(after, until)));
+    });
     rows.push({
       file,
       pkg,
-      names: new Set(names),
-      typeOnly: /\btype-only\b/.test(afterFrom),
+      names: new Set(symbols.map((symbol) => symbol[1])),
+      typeOnly,
     });
   }
   return rows;
 }
 
+/**
+ * @param {string} file the file path inside the module
+ * @returns {string} the layer of the file
+ */
 function layerOf(file) {
   const layer = file.split('/')[0];
   assert.ok(layer in BASE_PACKAGE_RULES, `Unexpected layer in ${file}`);
   return layer;
 }
 
+/**
+ * collects the package references of a file: an import, a re-export, an import type or a dynamic
+ * form. An empty named import or an empty re-export binds nothing, and it still names its package, so
+ * it is collected as a no-binding reference instead of disappearing from the count.
+ *
+ * @param {string} filePath the file path
+ * @param {string} sourceText the file content
+ * @returns {Array<{specifier: string, name: string, isTypeOnly: boolean, isDynamic: boolean}>} the references
+ */
 function collectPackageImports(filePath, sourceText) {
-  const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const sf = ts.createSourceFile(
+    filePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
   const refs = [];
   const push = (specifier, name, isTypeOnly, isDynamic = false) => {
     if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
@@ -93,24 +272,42 @@ function collectPackageImports(filePath, sourceText) {
         const bindings = clause.namedBindings;
         if (bindings && ts.isNamespaceImport(bindings)) push(spec, '*', clauseType);
         else if (bindings && ts.isNamedImports(bindings)) {
+          if (bindings.elements.length === 0) push(spec, '*no-binding*', clauseType);
           for (const el of bindings.elements) {
             push(spec, (el.propertyName ?? el.name).text, clauseType || el.isTypeOnly);
           }
         }
       }
-    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+    } else if (
+      ts.isExportDeclaration(node) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
       const spec = node.moduleSpecifier.text;
-      if (!node.exportClause || ts.isNamespaceExport(node.exportClause)) push(spec, '*', node.isTypeOnly);
+      if (!node.exportClause || ts.isNamespaceExport(node.exportClause))
+        push(spec, '*', node.isTypeOnly);
       else {
+        if (node.exportClause.elements.length === 0) push(spec, '*no-binding*', node.isTypeOnly);
         for (const el of node.exportClause.elements) {
           push(spec, (el.propertyName ?? el.name).text, node.isTypeOnly || el.isTypeOnly);
         }
       }
-    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference)
+    ) {
       const expr = node.moduleReference.expression;
-      push(ts.isStringLiteral(expr) ? expr.text : '*computed*', '*', Boolean(node.isTypeOnly), true);
+      push(
+        ts.isStringLiteral(expr) ? expr.text : '*computed*',
+        '*',
+        Boolean(node.isTypeOnly),
+        true,
+      );
     } else if (ts.isImportTypeNode(node)) {
-      const lit = ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal) ? node.argument.literal.text : '*computed*';
+      const lit =
+        ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)
+          ? node.argument.literal.text
+          : '*computed*';
       const name = node.qualifier && ts.isIdentifier(node.qualifier) ? node.qualifier.text : '*';
       push(lit, name, true);
     } else if (ts.isCallExpression(node)) {
@@ -127,44 +324,174 @@ function collectPackageImports(filePath, sourceText) {
   return refs;
 }
 
-export function validateAdrScopedImports(file, sourceText, rule) {
-  const errors = [];
-  const layer = layerOf(file);
-  const baseRules = BASE_PACKAGE_RULES[layer];
-  const refs = collectPackageImports(file, sourceText);
-  const seenScopedNames = new Set();
+/**
+ * checks one reference against the file-scoped exception of ADR-0054 §4.1: the scoped package answers
+ * to the documented symbols only, and every symbol keeps its documented type-only-ness.
+ *
+ * @param {string} file the file path
+ * @param {{specifier: string, name: string, isTypeOnly: boolean, isDynamic: boolean}} ref the reference
+ * @param {{pkg: string, names: Set<string>, typeOnly: Map<string, boolean>}} scoped the row
+ * @param {Set<string>} seen the documented symbols the file already takes
+ * @returns {string[] | null} the errors, or null when the reference is allowed
+ */
+function checkScopedRef(file, ref, scoped, seen) {
+  if (ref.isDynamic || ref.name === '*' || ref.name === 'default' || ref.name === '*side-effect*') {
+    return [
+      `${file}: scoped import ${ref.specifier} (${ref.name}) must use explicit named imports`,
+    ];
+  }
+  if (ref.name === '*no-binding*') {
+    return [
+      `${file}: scoped import ${ref.specifier} binds no symbol; ADR-0054 §4.1 names the permitted symbols`,
+    ];
+  }
+  if (!scoped.names.has(ref.name)) {
+    return [
+      `${file}: unlisted import ${ref.name} from ${ref.specifier} outside ADR-0054 §4.1 (${[...scoped.names].join(', ')} from ${scoped.pkg})`,
+    ];
+  }
+  seen.add(ref.name);
+  const mustBeTypeOnly = scoped.typeOnly.get(ref.name) === true;
+  if (mustBeTypeOnly && !ref.isTypeOnly) {
+    return [`${file}: ${ref.name} from ${scoped.pkg} must be type-only per ADR-0054 §4.1`];
+  }
+  if (!mustBeTypeOnly && ref.isTypeOnly) {
+    return [`${file}: ${ref.name} from ${scoped.pkg} must be a value import per ADR-0054 §4.1`];
+  }
+  return null;
+}
 
-  for (const ref of refs) {
-    const scopedMatch = ref.specifier === rule.pkg;
-    if (scopedMatch) {
-      if (ref.isDynamic || ref.name === '*' || ref.name === 'default' || ref.name === '*side-effect*') {
-        errors.push(`${file}: scoped import ${ref.specifier} (${ref.name}) must use explicit named imports`);
-        continue;
-      }
-      if (rule.names.has(ref.name)) {
-        seenScopedNames.add(ref.name);
-        if (rule.typeOnly && !ref.isTypeOnly) {
-          errors.push(`${file}: ${ref.name} from ${rule.pkg} must be type-only per ADR-0054 §4.1`);
-        }
-        continue;
-      }
-    }
-    const basePkg = baseRules.get(ref.specifier);
-    if (basePkg !== undefined) {
-      if (basePkg.typeOnly && !ref.isTypeOnly) {
-        errors.push(`${file}: base import ${ref.name} from ${ref.specifier} in ${layer}/ must be type-only`);
-      }
+/**
+ * checks one reference against a file-scoped allowance: the package answers to the documented symbols
+ * only, and every symbol keeps its documented type-only-ness.
+ *
+ * @param {string} file the file path
+ * @param {{specifier: string, name: string, isTypeOnly: boolean, isDynamic: boolean}} ref the reference
+ * @param {{pkg: string, names: Set<string>, typeOnly: boolean}} allowance the allowance
+ * @returns {string[] | null} the errors, or null when the reference is allowed
+ */
+function checkAllowedRef(file, ref, allowance) {
+  if (!allowance.names.has(ref.name)) {
+    return [
+      `${file}: unlisted import ${ref.name} from ${allowance.pkg} outside the ${layerOf(file)} file allowance`,
+    ];
+  }
+  if (allowance.typeOnly && !ref.isTypeOnly) {
+    return [`${file}: ${ref.name} from ${allowance.pkg} must be type-only in ${file}`];
+  }
+  if (!allowance.typeOnly && ref.isTypeOnly) {
+    return [`${file}: ${ref.name} from ${allowance.pkg} must be a value import in ${file}`];
+  }
+  return null;
+}
+
+/**
+ * checks the package references of a file against a baseline and, when the file has one, against its
+ * file-scoped exception of ADR-0054 §4.1 or against its narrow pre-existing allowance.
+ *
+ * @param {string} file the file path
+ * @param {string} sourceText the file content
+ * @param {Map<string, {typeOnly: boolean}>} baseline the packages the layer may name
+ * @param {{pkg: string, names: Set<string>, typeOnly: Map<string, boolean>} | undefined} scoped the row
+ * @param {Array<{pkg: string, names: Set<string>, typeOnly: boolean}>} allowances the file allowances
+ * @returns {string[]} the errors
+ */
+function checkImports(file, sourceText, baseline, scoped, allowances) {
+  const errors = [];
+  const seen = new Set();
+  const seenAllowances = new Map(allowances.map((entry) => [entry, new Set()]));
+  for (const ref of collectPackageImports(file, sourceText)) {
+    if (scoped !== undefined && ref.specifier === scoped.pkg) {
+      const scopedErrors = checkScopedRef(file, ref, scoped, seen);
+      if (scopedErrors !== null) errors.push(...scopedErrors);
       continue;
     }
-    errors.push(`${file}: unlisted import ${ref.name} from ${ref.specifier} outside ADR-0054 §4.1 (${[...rule.names].join(', ')} from ${rule.pkg})`);
+    const allowance = allowances.find((entry) => entry.pkg === ref.specifier);
+    if (allowance !== undefined) {
+      const allowanceErrors = checkAllowedRef(file, ref, allowance);
+      if (allowanceErrors === null) seenAllowances.get(allowance).add(ref.name);
+      else errors.push(...allowanceErrors);
+      continue;
+    }
+    const allowed = baseline.get(ref.specifier);
+    if (allowed === undefined) {
+      errors.push(
+        `${file}: unlisted import ${ref.name} from ${ref.specifier} outside the ${layerOf(file)} baseline`,
+      );
+      continue;
+    }
+    if (allowed.typeOnly && !ref.isTypeOnly) {
+      errors.push(
+        `${file}: base import ${ref.name} from ${ref.specifier} in ${layerOf(file)}/ must be type-only`,
+      );
+    }
   }
-
-  for (const expectedName of rule.names) {
-    if (!seenScopedNames.has(expectedName)) {
-      errors.push(`${file}: missing documented ADR-0054 §4.1 import ${expectedName} from ${rule.pkg}`);
+  if (scoped !== undefined) {
+    for (const name of scoped.names) {
+      if (!seen.has(name)) {
+        errors.push(`${file}: missing documented ADR-0054 §4.1 import ${name} from ${scoped.pkg}`);
+      }
+    }
+  }
+  for (const allowance of allowances) {
+    for (const name of allowance.names) {
+      if (!seenAllowances.get(allowance).has(name)) {
+        errors.push(`${file}: remove stale baseline symbol ${name} from ${allowance.pkg}`);
+      }
     }
   }
   return errors;
+}
+
+/**
+ * checks a §4.1 file against the narrow baseline of its layer and against its file-scoped exception.
+ *
+ * @param {string} file the file path
+ * @param {string} sourceText the file content
+ * @param {{pkg: string, names: Set<string>, typeOnly: Map<string, boolean>}} rule the row
+ * @returns {string[]} the errors
+ */
+export function validateAdrScopedImports(file, sourceText, rule) {
+  return checkImports(file, sourceText, BASE_PACKAGE_RULES[layerOf(file)], rule, []);
+}
+
+/**
+ * checks any file of an applicable layer against the baseline of the layer and, when the file has one,
+ * against its file-scoped exception of ADR-0054 §4.1 or its narrow pre-existing allowance.
+ *
+ * @param {string} file the file path
+ * @param {string} sourceText the file content
+ * @param {{pkg: string, names: Set<string>, typeOnly: Map<string, boolean>} | undefined} rule the row
+ * @returns {string[]} the errors
+ */
+export function validateLayerImports(file, sourceText, rule) {
+  const allowances = PRE_EXISTING_FILE_ALLOWANCES.get(file) ?? [];
+  return checkImports(file, sourceText, LAYER_BASELINE[layerOf(file)], rule, allowances);
+}
+
+/**
+ * lists the production files of a layer: the recursive walk of the layer folder, without the specs and
+ * without the test folders, because the rule is about the code of the layer and not about its tests.
+ *
+ * @param {string} layer the layer folder
+ * @returns {string[]} the file paths, relative to the module folder
+ */
+export function layerFiles(layer) {
+  const files = [];
+  const walk = (folder, prefix) => {
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      const relative = `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (entry.name === '__tests__') continue;
+        walk(path, relative);
+      } else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.spec.ts')) {
+        files.push(relative);
+      }
+    }
+  };
+  walk(join(ROOT, MODULE_PREFIX, layer), layer);
+  return files;
 }
 
 describe('ADR-0054 §4.1 exact scoped-import inventory (#765)', () => {
@@ -181,9 +508,26 @@ describe('ADR-0054 §4.1 exact scoped-import inventory (#765)', () => {
   it('rejects value imports when ADR-0054 §4.1 requires type-only', () => {
     const portRow = rows.find((r) => r.file === 'ports/business-calendar.port.ts');
     const httpRow = rows.find((r) => r.file === 'http/commission-plan-versions.controller.ts');
-    const dtoRow = rows.find((r) => r.file === 'ports/commission-plan-version-transactions.port.ts');
-    assert.match(validateAdrScopedImports(portRow.file, "import { Tx } from '@pospay/db';\n", portRow).join('\n'), /must be type-only/);
-    assert.match(validateAdrScopedImports(httpRow.file, "import { TenantWrappers } from '@pospay/db';\n", httpRow).join('\n'), /must be type-only/);
+    const dtoRow = rows.find(
+      (r) => r.file === 'ports/commission-plan-version-transactions.port.ts',
+    );
+    const overrideDtoRow = rows.find(
+      (r) => r.file === 'ports/commission-service-override-transactions.port.ts',
+    );
+    assert.match(
+      validateAdrScopedImports(portRow.file, "import { Tx } from '@pospay/db';\n", portRow).join(
+        '\n',
+      ),
+      /must be type-only/,
+    );
+    assert.match(
+      validateAdrScopedImports(
+        httpRow.file,
+        "import { TenantWrappers } from '@pospay/db';\n",
+        httpRow,
+      ).join('\n'),
+      /must be type-only/,
+    );
     assert.match(
       validateAdrScopedImports(
         dtoRow.file,
@@ -192,6 +536,53 @@ describe('ADR-0054 §4.1 exact scoped-import inventory (#765)', () => {
       ).join('\n'),
       /must be type-only/,
     );
+    assert.match(
+      validateAdrScopedImports(
+        overrideDtoRow.file,
+        "import { CommissionServiceOverride, type CreateCommissionServiceOverrideInput } from '@pospay/contracts';\n",
+        overrideDtoRow,
+      ).join('\n'),
+      /must be type-only/,
+    );
+  });
+
+  it('keeps the type-only rule per symbol in the two mixed schema/DTO writer rows', () => {
+    const planWriter = rows.find((r) => r.file === 'persistence/commission-plan-version-writer.ts');
+    const overrideWriter = rows.find(
+      (r) => r.file === 'persistence/commission-service-override-writer.ts',
+    );
+    assert.match(
+      validateAdrScopedImports(
+        planWriter.file,
+        "import { commissionPlanVersion, CommissionPlanVersion } from '@pospay/contracts';\n",
+        planWriter,
+      ).join('\n'),
+      /must be type-only/,
+    );
+    assert.match(
+      validateAdrScopedImports(
+        overrideWriter.file,
+        "import { commissionServiceOverride, CommissionServiceOverride } from '@pospay/contracts';\n",
+        overrideWriter,
+      ).join('\n'),
+      /must be type-only/,
+    );
+    assert.deepEqual(
+      validateAdrScopedImports(
+        planWriter.file,
+        "import { commissionPlanVersion, type CommissionPlanVersion } from '@pospay/contracts';\n",
+        planWriter,
+      ),
+      [],
+    );
+    assert.deepEqual(
+      validateAdrScopedImports(
+        overrideWriter.file,
+        "import { commissionServiceOverride, type CommissionServiceOverride } from '@pospay/contracts';\n",
+        overrideWriter,
+      ),
+      [],
+    );
   });
 
   it('rejects unlisted symbols, unlisted packages, and dynamic/namespace forms', () => {
@@ -199,11 +590,164 @@ describe('ADR-0054 §4.1 exact scoped-import inventory (#765)', () => {
     const zodRow = rows.find((r) => r.file === 'queries/commission-service-override-cursor.ts');
     const writerRow = rows.find((r) => r.file === 'persistence/commission-plan-version-writer.ts');
     const portRow = rows.find((r) => r.file === 'ports/employee-row-lock.port.ts');
-    assert.match(validateAdrScopedImports(i18nRow.file, "import { localDate, formatMoney } from '@pospay/i18n';\n", i18nRow).join('\n'), /unlisted import formatMoney/);
-    assert.match(validateAdrScopedImports(zodRow.file, "import { z, ZodError } from 'zod';\n", zodRow).join('\n'), /unlisted import ZodError/);
-    assert.match(validateAdrScopedImports(writerRow.file, "import { commissionPlanVersion, commissionServiceOverride, type CommissionPlanVersion } from '@pospay/contracts';\n", writerRow).join('\n'), /unlisted import commissionServiceOverride/);
-    assert.match(validateAdrScopedImports(portRow.file, "import type { Tx } from '@pospay/db';\nimport 'node:fs';\n", portRow).join('\n'), /unlisted import \*side-effect\* from node:fs/);
-    assert.match(validateAdrScopedImports(i18nRow.file, "import { localDate } from '@pospay/i18n';\nexport const d = () => import('@pospay/db');\n", i18nRow).join('\n'), /unlisted import/);
-    assert.match(validateAdrScopedImports(zodRow.file, "const zMod = require('zod');\nexport { zMod };\n", zodRow).join('\n'), /explicit named imports/);
+    assert.match(
+      validateAdrScopedImports(
+        i18nRow.file,
+        "import { localDate, formatMoney } from '@pospay/i18n';\n",
+        i18nRow,
+      ).join('\n'),
+      /unlisted import formatMoney/,
+    );
+    assert.match(
+      validateAdrScopedImports(zodRow.file, "import { z, ZodError } from 'zod';\n", zodRow).join(
+        '\n',
+      ),
+      /unlisted import ZodError/,
+    );
+    assert.match(
+      validateAdrScopedImports(
+        writerRow.file,
+        "import { commissionPlanVersion, commissionServiceOverride, type CommissionPlanVersion } from '@pospay/contracts';\n",
+        writerRow,
+      ).join('\n'),
+      /unlisted import commissionServiceOverride/,
+    );
+    assert.match(
+      validateAdrScopedImports(
+        portRow.file,
+        "import type { Tx } from '@pospay/db';\nimport 'node:fs';\n",
+        portRow,
+      ).join('\n'),
+      /unlisted import \*side-effect\* from node:fs/,
+    );
+    assert.match(
+      validateAdrScopedImports(
+        i18nRow.file,
+        "import { localDate } from '@pospay/i18n';\nexport const d = () => import('@pospay/db');\n",
+        i18nRow,
+      ).join('\n'),
+      /unlisted import/,
+    );
+    assert.match(
+      validateAdrScopedImports(
+        zodRow.file,
+        "const zMod = require('zod');\nexport { zMod };\n",
+        zodRow,
+      ).join('\n'),
+      /explicit named imports/,
+    );
+  });
+
+  it('counts an empty named import and an empty re-export as package references', () => {
+    const zodRow = rows.find((r) => r.file === 'queries/commission-service-override-cursor.ts');
+    const i18nRow = rows.find((r) => r.file === 'use-cases/lock-through-decision.ts');
+    assert.match(
+      validateAdrScopedImports(zodRow.file, "import {} from 'zod';\n", zodRow).join('\n'),
+      /binds no symbol/,
+    );
+    assert.match(
+      validateAdrScopedImports(i18nRow.file, "export {} from '@pospay/i18n';\n", i18nRow).join(
+        '\n',
+      ),
+      /binds no symbol/,
+    );
+    assert.match(
+      validateAdrScopedImports(i18nRow.file, "import {} from '@pospay/i18n';\n", i18nRow).join(
+        '\n',
+      ),
+      /missing documented ADR-0054 §4.1 import localDate/,
+    );
+    assert.match(
+      validateAdrScopedImports(
+        i18nRow.file,
+        "import { localDate } from '@pospay/i18n';\nexport {} from '@pospay/i18n';\n",
+        i18nRow,
+      ).join('\n'),
+      /binds no symbol/,
+    );
+  });
+});
+
+function staleBaselineFiles(files, baselineFiles) {
+  return [...baselineFiles].filter((file) => !files.has(file));
+}
+
+describe('ADR-0054 §4.1 across the applicable commissions layers', () => {
+  const rows = parseAdrScopedTable(readFileSync(ADR_PATH, 'utf8'));
+
+  it('matches every production file of the applicable layers, the listed ones and the unlisted ones', () => {
+    const byFile = new Map(rows.map((row) => [row.file, row]));
+    const files = new Set(APPLICABLE_LAYERS.flatMap(layerFiles));
+    assert.deepEqual(
+      staleBaselineFiles(files, PRE_EXISTING_FILE_ALLOWANCES.keys()),
+      [],
+      'remove deleted files from the temporary baseline',
+    );
+    for (const file of files) {
+      const sourceText = readFileSync(join(ROOT, MODULE_PREFIX, file), 'utf8');
+      assert.deepEqual(
+        validateLayerImports(file, sourceText, byFile.get(file)),
+        [],
+        `${file} is outside the ${layerOf(file)} baseline`,
+      );
+    }
+    assert.ok(files.size > rows.length, 'the scan must reach the files §4.1 does not name');
+  });
+
+  it('refuses the ADR-0054 §4.1 scoped permissions on an unlisted sibling of the same layer', () => {
+    for (const permission of SCOPED_PERMISSIONS) {
+      const file = `${permission.layer}/unlisted-sibling.ts`;
+      const errors = validateLayerImports(file, permission.source, undefined).join('\n');
+      assert.match(
+        errors,
+        new RegExp(
+          `unlisted import .* from ${permission.pkg.replace('/', '\\/')} outside the ${permission.layer} baseline`,
+        ),
+        `${file} must refuse ${permission.pkg}`,
+      );
+    }
+  });
+
+  it('keeps the pre-existing file allowances narrow: another symbol of the same package is refused', () => {
+    const file = 'ports/example.port.ts';
+    const errors = checkImports(
+      file,
+      "import type { AllowedCode, OtherCode } from '@pospay/contracts';\n",
+      new Map(),
+      undefined,
+      [allow('@pospay/contracts', ['AllowedCode'], true)],
+    ).join('\n');
+    assert.match(
+      errors,
+      /unlisted import OtherCode from @pospay\/contracts outside the ports file allowance/,
+    );
+  });
+
+  it('keeps the pre-existing file allowances narrow: the same package in another file is refused', () => {
+    const file = 'ports/other.port.ts';
+    const errors = validateLayerImports(
+      file,
+      "import type { Tx } from '@pospay/db';\n",
+      undefined,
+    ).join('\n');
+    assert.match(errors, /unlisted import Tx from @pospay\/db outside the ports baseline/);
+  });
+
+  it('requires removal of each baseline symbol that is no longer imported', () => {
+    const file = 'http/example.controller.ts';
+    const errors = checkImports(
+      file,
+      "import { FirstError } from '@pospay/db';\n",
+      new Map(),
+      undefined,
+      [allow('@pospay/db', ['FirstError', 'SecondError'], false)],
+    );
+    assert.deepEqual(errors, [`${file}: remove stale baseline symbol SecondError from @pospay/db`]);
+  });
+
+  it('requires removal of each baseline file that no longer exists', () => {
+    const present = 'ports/present.port.ts';
+    const removed = 'ports/removed.port.ts';
+    assert.deepEqual(staleBaselineFiles(new Set([present]), [present, removed]), [removed]);
   });
 });

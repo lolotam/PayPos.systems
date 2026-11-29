@@ -9,14 +9,23 @@ import { createTestDatabase, type TestDatabase } from '../../test/test-database.
 import { createDatabase, type Database } from '../client.ts';
 import {
   assignEmployeeNumbers,
+  EmployeeNumbersBatchAbandonedError,
   EmployeeNumbersExhaustedError,
   EmployeeNumbersRoleRefusedError,
 } from '../data-steps/employee-numbers.ts';
+import {
+  displaceFirstBatch,
+  type EmployeeNumbersHarness,
+  runAgainstBlockedWindow,
+  runAgainstDisplacingWriter,
+  runAgainstHeldLock,
+} from './employee-numbers.harness.ts';
 
 const { A, B } = TENANT;
 type Tenant = typeof A | typeof B;
 type Tx = Parameters<Parameters<Database['withTenant']>[1]>[0];
 let testDb: TestDatabase, owner: postgres.Sql, app: Database;
+let harness: EmployeeNumbersHarness;
 
 interface Seed {
   readonly name: string;
@@ -31,6 +40,7 @@ beforeAll(async () => {
   await seedTwoTenants(testDb.ownerUrl);
   owner = postgres(testDb.ownerUrl, { max: 1, onnotice: () => undefined });
   app = createDatabase({ url: testDb.appUrl, ids: systemUuidV7(), maxConnections: 1 });
+  harness = { testDb, owner, app };
 });
 beforeEach(async () => {
   await owner`DELETE FROM employee_number_sequences`;
@@ -60,8 +70,7 @@ async function insert(tenant: Tenant, seed: Seed): Promise<string> {
   const id = systemUuidV7().newId();
   if (seed.number === undefined) await suspendEmployeeNumberContract();
   await owner`INSERT INTO employees(company_id,id,business_id,primary_branch_id,name_en,name_en_key,role_code,hire_date,created_at,deleted_at,employee_number)
-    VALUES (${tenant.company},${id},${tenant.business},${tenant.branch},${seed.name},${employeeNameMatchKey(seed.name)},'staff',${seed.hire},
-      ${seed.created ?? '2026-01-01T00:00:00Z'},${seed.deleted === true ? '2026-09-01T00:00:00Z' : null},${seed.number ?? null})`;
+    VALUES (${tenant.company},${id},${tenant.business},${tenant.branch},${seed.name},${employeeNameMatchKey(seed.name)},'staff',${seed.hire},${seed.created ?? '2026-01-01T00:00:00Z'},${seed.deleted === true ? '2026-09-01T00:00:00Z' : null},${seed.number ?? null})`;
   return id;
 }
 
@@ -75,17 +84,6 @@ async function counter(tenant: Tenant): Promise<number | undefined> {
   const [row] = await owner<{ next_number: number }[]>`
     SELECT next_number FROM employee_number_sequences WHERE company_id = ${tenant.company}`;
   return row?.next_number;
-}
-
-async function waitForBlockedBackend(): Promise<void> {
-  for (let waits = 0; waits < 200; waits++) {
-    const [blocked] = await owner<{ n: number }[]>`
-      SELECT count(*)::int AS n FROM pg_stat_activity
-      WHERE datname = current_database() AND wait_event_type = 'Lock'`;
-    if ((blocked?.n ?? 0) > 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error('the backfill never blocked on a lock');
 }
 
 it('EN-01 numbers by hire date, then creation time, deleted included, and starts the counter after the last', async () => {
@@ -139,27 +137,13 @@ it('numbers across several small batches in the same order, skipping a hand numb
 it('does not overwrite a number written after the batch was read, and keeps going while null rows remain', async () => {
   await insert(A, { name: 'Raced', hire: '2025-01-01' });
   await insert(A, { name: 'After', hire: '2025-02-01' });
-  const locker = postgres(testDb.ownerUrl, { max: 1, onnotice: () => undefined });
-  try {
-    let locked!: () => void;
-    let release!: () => void;
-    const lockTaken = new Promise<void>((resolve) => (locked = resolve));
-    const mayCommit = new Promise<void>((resolve) => (release = resolve));
-    const writer = locker.begin(async (tx) => {
-      await tx`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'Raced'`;
-      locked();
-      await mayCommit;
-    });
-    await lockTaken;
-    const run = assignEmployeeNumbers(owner, app, 1);
-    await waitForBlockedBackend();
-    release();
-    await writer;
-    const counts = await run;
-    expect(counts).toMatchObject({ read: 2, assigned: 1, exhausted: 0 });
-  } finally {
-    await locker.end();
-  }
+  const counts = await runAgainstHeldLock(
+    harness,
+    async (tx) =>
+      tx`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'Raced'`,
+    () => assignEmployeeNumbers(owner, app, 1),
+  );
+  expect(counts).toMatchObject({ read: 2, assigned: 1, exhausted: 0 });
   expect(await numbers(A)).toEqual({ Raced: 500, After: 1 });
   expect(await counter(A)).toBe(2);
 });
@@ -168,27 +152,13 @@ it('a row numbered by another transaction does not move the counter, so the next
   await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},999999)`;
   await insert(A, { name: 'Raced', hire: '2025-01-01' });
   await insert(A, { name: 'After', hire: '2025-02-01' });
-  const locker = postgres(testDb.ownerUrl, { max: 1, onnotice: () => undefined });
-  try {
-    let locked!: () => void;
-    let release!: () => void;
-    const lockTaken = new Promise<void>((resolve) => (locked = resolve));
-    const mayCommit = new Promise<void>((resolve) => (release = resolve));
-    const writer = locker.begin(async (tx) => {
-      await tx`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'Raced'`;
-      locked();
-      await mayCommit;
-    });
-    await lockTaken;
-    const run = assignEmployeeNumbers(owner, app);
-    await waitForBlockedBackend();
-    release();
-    await writer;
-    const counts = await run;
-    expect(counts).toMatchObject({ read: 2, assigned: 1, exhausted: 0 });
-  } finally {
-    await locker.end();
-  }
+  const counts = await runAgainstHeldLock(
+    harness,
+    async (tx) =>
+      tx`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'Raced'`,
+    () => assignEmployeeNumbers(owner, app),
+  );
+  expect(counts).toMatchObject({ read: 2, assigned: 1, exhausted: 0 });
   expect(await numbers(A)).toEqual({ Raced: 500, After: 999999 });
   expect(await counter(A)).toBe(1000000);
 });
@@ -197,32 +167,136 @@ it('a hand number committed after the read is retried inside a savepoint, and on
   await insert(A, { name: 'Hand', hire: '2025-01-01', number: 5 });
   await insert(A, { name: 'First', hire: '2025-02-01' });
   await insert(A, { name: 'Second', hire: '2025-03-01' });
-  const locker = postgres(testDb.ownerUrl, { max: 1, onnotice: () => undefined });
-  try {
-    let locked!: () => void;
-    let release!: () => void;
-    const lockTaken = new Promise<void>((resolve) => (locked = resolve));
-    const mayCommit = new Promise<void>((resolve) => (release = resolve));
-    const writer = locker.begin(async (tx) => {
-      await tx`UPDATE employees SET employee_number = 1 WHERE company_id = ${A.company} AND name_en = 'Hand'`;
-      locked();
-      await mayCommit;
-    });
-    await lockTaken;
-    const run = assignEmployeeNumbers(owner, app);
-    await waitForBlockedBackend();
-    release();
-    await writer;
-    const counts = await run;
-    expect(counts).toMatchObject({ read: 2, assigned: 2, exhausted: 0 });
-  } finally {
-    await locker.end();
-  }
+  // دفعة بصف واحد: «First» بتتقري مرتين — مرة قبل التصادم ومرة بعده — والعدّاد يعدّها مرة واحدة.
+  const counts = await runAgainstHeldLock(
+    harness,
+    async (tx) =>
+      tx`UPDATE employees SET employee_number = 1 WHERE company_id = ${A.company} AND name_en = 'Hand'`,
+    () => assignEmployeeNumbers(owner, app, 1),
+  );
+  expect(counts).toMatchObject({ read: 2, assigned: 2, exhausted: 0 });
   expect(await numbers(A)).toEqual({ Hand: 1, First: 2, Second: 3 });
   expect(await counter(A)).toBe(4);
 });
 
-it.each([0, -1, 1.5])('refuses a batchSize of %s before reading or writing anything (#311)', async (batchSize) => {
+it('a number freed between the occupancy read and the exhaustion decision is used instead of reported exhausted', async () => {
+  await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},999999)`;
+  await insert(A, { name: 'Last', hire: '2025-01-01', number: 999999 });
+  await insert(A, { name: 'Late', hire: '2025-02-01' });
+  // القفل على «Late» بيوقف الـ backfill بالضبط بعد قراءة الإشغال وقبل قرار الامتلاء.
+  const counts = await runAgainstHeldLock(
+    harness,
+    async (tx) =>
+      tx`SELECT id FROM employees WHERE company_id = ${A.company} AND name_en = 'Late' FOR UPDATE`,
+    () => assignEmployeeNumbers(owner, app),
+    () =>
+      owner`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'Last'`,
+  );
+  expect(counts).toMatchObject({ read: 1, assigned: 1, exhausted: 0 });
+  expect(await numbers(A)).toEqual({ Last: 500, Late: 999999 });
+  expect(await counter(A)).toBe(1000000);
+});
+
+it('a still-NULL row that leaves the top-N stays tracked, comes back, and is counted once', async () => {
+  await suspendEmployeeNumberContract();
+  await insert(A, { name: 'First', hire: '2025-01-01' });
+  await insert(A, { name: 'Second', hire: '2025-02-01' });
+  const counts = await runAgainstHeldLock(
+    harness,
+    async (tx) => {
+      // القفل على الصفّين بيوقف الـ backfill عند التحديث؛ رقم «First» بيترقّم وصفّان بداخل الدفعة
+      // بيتبخّروا، والتغييرات كلها بتتحسم مع بعض لما المعاملة المحتجَزة تخلص.
+      await tx`SELECT id FROM employees WHERE company_id = ${A.company} AND name_en IN ('First','Second') FOR UPDATE`;
+      await tx`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'First'`;
+      await tx`INSERT INTO employees(company_id,id,business_id,primary_branch_id,name_en,name_en_key,role_code,hire_date,created_at,deleted_at,employee_number) SELECT ${A.company}, gen_random_uuid(), ${A.business}, ${A.branch}, 'Early ' || g, 'early-' || g, 'staff', ('2024-12-0' || g)::date, '2026-01-01T00:00:00Z', null, null FROM generate_series(1, 2) AS g`;
+    },
+    () => assignEmployeeNumbers(owner, app, 2),
+  );
+  // «Second» اتقري في الدفعة الأولى، ولما دخّلنا صفّين قبله خرج من أول الدفعة وهو لسه بلا رقم، فلما رجع
+  // اتقري تاني والعدّاد عدّه مرة واحدة بس. و«First» رقمته معاملة تانية، فالدليل على قاعدة البيانات أثبت
+  // إنه اتحسم وطلع من المتتبَّع من غير ما يتقراش تاني.
+  expect(counts).toMatchObject({ read: 4, assigned: 3, exhausted: 0 });
+  expect(await numbers(A)).toEqual({ 'Early 1': 1, 'Early 2': 2, Second: 3, First: 500 });
+  expect(await counter(A)).toBe(4);
+});
+
+it('takes the pruning evidence before the candidate read, so a row another transaction numbers is never counted twice', async () => {
+  await suspendEmployeeNumberContract();
+  await insert(A, { name: 'First', hire: '2025-01-01' });
+  await insert(A, { name: 'Second', hire: '2025-02-01' });
+  const outcome = await runAgainstBlockedWindow(harness, {
+    // جولة البداية: «First» بيترقم من معاملة تانية والصفّين بيتقفلوا، فبتخلص الجولة الأولى بـ«Second»
+    // متتبَّع وبلا رقم: اتقرا قبل، وما زال بلا رقم، ولسه في المتتبَّع.
+    seed: async (tx) => {
+      await tx`SELECT id FROM employees WHERE company_id = ${A.company} AND name_en IN ('First','Second') FOR UPDATE`;
+      await tx`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'First'`;
+      await tx`INSERT INTO employees(company_id,id,business_id,primary_branch_id,name_en,name_en_key,role_code,hire_date,created_at,deleted_at,employee_number) SELECT ${A.company}, gen_random_uuid(), ${A.business}, ${A.branch}, 'Early ' || g, 'early-' || g, 'staff', ('2024-12-0' || g)::date, '2026-01-01T00:00:00Z', null, null FROM generate_series(1, 2) AS g`;
+    },
+    // جولة النافذة: «Second» بيترقم من معاملة تانية، والكتابة دي بتقع جوه نافذة الجولة.
+    commit: async (tx) => {
+      await tx`UPDATE employees SET employee_number = 501 WHERE company_id = ${A.company} AND name_en = 'Second'`;
+    },
+    run: (gated) => assignEmployeeNumbers(owner, gated, 2),
+  });
+  // الدليل على الترتيب: قفل الجدول بيوقّف الـ backfill على أول جملة بتمسّ جدول الموظفين، فالجملة
+  // المعلّقة هي اللي بتحدّد الترتيب. لازم تكون جملة الدليل (البتر) مش جملة قراءة المرشّحين.
+  //
+  // ليه الترتيب ده بيسكر النافذة (اللقطة في READ COMMITTED بتاخد وقت الجملة نفسها):
+  //   - الكتابة قبل البتر: البتر بيشوف «Second» برقم فيشيله من المتتبَّع، والقراءة الجاية بعد الكتابة
+  //     فما بترجعش له → ما يتحسبش تاني.
+  //   - الكتابة بين البتر والقراءة: البتر بيشوفه بلا رقم فيفضل متتبَّع، والقراءة بعد الكتابة ما
+  //     بترجعش له → ما يتحسبش تاني.
+  //   - الكتابة بعد القراءة: الاتنين شافوه بلا رقم فيفضل متتبَّع، والتحديث بيتخطّاه لأنه مش بلا رقم،
+  //     والـ savepoint بيرجع والجولة بتتقري من جديد → ما يتحسبش تاني.
+  //   - الترتيب القديم (القراءة قبل البتر) كان بيسمح بالكتابة في النافذة دي: القراءة كانت بتقول «بلا
+  //     رقم» والبتر بعدي كان بيشوف «برقم» فيشيله من المتتبَّع، فالصف كان بيتحسب مرتين.
+  expect(outcome.blockedStatement).toContain('jsonb_to_recordset');
+  expect(outcome.blockedStatement).not.toContain('ORDER BY hire_date');
+  // العدّاد دقيق: أربع صفوف مختلفة اتقرت (First وSecond وEarly 1 وEarly 2)، وكل واحد اتحسب مرة واحدة
+  // رغم إن «Second» اترقّم من معاملة تانية جوه نافذة الجولة.
+  expect(outcome.counts).toMatchObject({ read: 4, assigned: 2, exhausted: 0 });
+  expect(await numbers(A)).toEqual({ 'Early 1': 1, 'Early 2': 2, First: 500, Second: 501 });
+  expect(await counter(A)).toBe(3);
+});
+
+it('stops with a retryable refusal when the tracked rows fill the bound, before writing the affected batch', async () => {
+  await suspendEmployeeNumberContract();
+  await insert(A, { name: 'First', hire: '2025-01-01' });
+  await insert(A, { name: 'Second', hire: '2025-02-01' });
+  // ثلاث جولات تزاحم: كل جولة بتسيب صف واحد بلا رقم خارج أول الدفعة، فالمتتبَّع بيوصل السقف (ضعف حجم
+  // الدفعة = 4) والخطوة بتتوقف في الجولة التالتة قبل أي كتابة.
+  const result = await runAgainstDisplacingWriter(
+    harness,
+    displaceFirstBatch,
+    (gated) => assignEmployeeNumbers(owner, gated, 2),
+    3,
+  );
+  expect(result.ok).toBe(false);
+  if (result.ok) throw new Error('the backfill was expected to be refused');
+  expect(result.error).toBeInstanceOf(EmployeeNumbersBatchAbandonedError);
+  expect((result.error as { code: string }).code).toBe('40001');
+  // الدفعة المتأثرة ما اتكتبتش: السقف وقف الخطوة قبل أي كتابة فيها، والصفوف اللي اترقمت قبل كده ما
+  // اتغيّرتش.
+  expect(await numbers(A)).toEqual({
+    First: 501,
+    Second: null,
+    'Displaced 1-1': 1,
+    'Displaced 1-2': 2,
+    'Displaced 1-3': 502,
+    'Displaced 1-4': null,
+    'Displaced 2-1': 3,
+    'Displaced 2-2': 4,
+    'Displaced 2-3': 503,
+    'Displaced 2-4': null,
+    'Displaced 3-1': null,
+    'Displaced 3-2': null,
+    'Displaced 3-3': null,
+    'Displaced 3-4': null,
+  });
+  expect(await counter(A)).toBe(5);
+});
+
+it.each([0, -1, 1.5])('refuses a batchSize of %s without reading (#311)', async (batchSize) => {
   await insert(A, { name: 'Untouched', hire: '2025-01-01' });
   await expect(assignEmployeeNumbers(owner, app, batchSize)).rejects.toThrow(RangeError);
   expect(await numbers(A)).toEqual({ Untouched: null });
@@ -260,6 +334,9 @@ it('fails with a fixed message when the range is full, keeps the migration retry
   expect(failure).toBeInstanceOf(EmployeeNumbersExhaustedError);
   expect((failure as Error).message).not.toMatch(/Late|Last/);
   expect((await numbers(A)).Late).toBeNull();
+  // الضابط الحقيقي: النطاق فعلاً ممتلئ، فما ات consumingش ولا اتحرّكش العدّاد.
+  expect((await numbers(A)).Last).toBe(999999);
+  expect(await counter(A)).toBe(999999);
   await owner`UPDATE employees SET employee_number = 5 WHERE company_id = ${A.company} AND name_en = 'Last'`;
   await owner`UPDATE employee_number_sequences SET next_number = 1 WHERE company_id = ${A.company}`;
   await expect(assignEmployeeNumbers(owner, app)).resolves.toMatchObject({ exhausted: 0 });
@@ -353,7 +430,12 @@ it('8c-11 numbers pre-migration NULL rows in hire order without moving a hand nu
   await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},40)`;
   await insert(A, { name: 'Hand', hire: '2020-01-01', number: 50 });
   await insert(A, { name: 'Second', hire: '2025-01-01', created: '2026-02-01T00:00:00Z' });
-  await insert(A, { name: 'First', hire: '2025-01-01', created: '2026-01-01T00:00:00Z', deleted: true });
+  await insert(A, {
+    name: 'First',
+    hire: '2025-01-01',
+    created: '2026-01-01T00:00:00Z',
+    deleted: true,
+  });
   await insert(A, { name: 'Earlier', hire: '2024-06-01' });
   const counts = await assignEmployeeNumbers(owner, app);
   expect(counts).toMatchObject({ assigned: 3 });

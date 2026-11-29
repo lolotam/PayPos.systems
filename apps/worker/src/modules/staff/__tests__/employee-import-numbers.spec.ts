@@ -34,6 +34,64 @@ async function numbersNamed(name: string) {
   return rows.map((row) => Number(row.employee_number));
 }
 
+/** تتبع جمل SQL المنفّذة في معاملة الاستيراد. */
+interface SqlTrace {
+  /** نص كل جملة، بالترتيب. */
+  readonly queries: readonly string[];
+  /** عدد صفوف الأرقام المشغولة اللي اتقرت فعلاً. */
+  readonly occupiedRows: number;
+}
+
+/** جملة قراءة الأرقام المشغولة: هي اللي بتقرأ الذيل، فعدد صفوفها هو الضمان الحقيقي. */
+function isOccupiedRead(query: string): boolean {
+  return query.includes('SELECT employee_number FROM employees');
+}
+
+/**
+ * ينفّذ استيراداً ويسجّل جمل SQL وعدد صفوف الأرقام المشغولة اللي اتقرت: الضمان الحقيقي مش عدد الجمل،
+ * لكنه عدد الصفوف اللي اتجابت عن سؤال «كم رقم مشغول؟».
+ *
+ * @param rowCount عدد صفوف الاستيراد
+ * @param label اسم كل الصفوف المستوردة
+ * @returns التتبع
+ */
+async function traceImport(rowCount: number, label: string): Promise<SqlTrace> {
+  const dialect = new PgDialect();
+  const queries: string[] = [];
+  let occupiedRows = 0;
+  const spiedDb: Pick<TenantWrappers, 'withTenant'> = {
+    withTenant: (companyId, work, options) =>
+      f.db.withTenant(
+        companyId,
+        (tx) => {
+          const execute = tx.execute.bind(tx);
+          const spiedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === 'execute') {
+                return async (query: SQL) => {
+                  const text = dialect.sqlToQuery(query).sql;
+                  queries.push(text);
+                  const result = await execute(query);
+                  if (isOccupiedRead(text)) occupiedRows += result.length;
+                  return result;
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          }) as Tx;
+          return work(spiedTx);
+        },
+        options,
+      ),
+  };
+  const worker = new CommitEmployeeImport(employeeImportTransactions(spiedDb, f.ids), f.ids, {
+    now: () => f.clock.value,
+  });
+  const id = await f.requested(label, { count: rowCount });
+  await worker.execute(f.company, id);
+  return { queries, occupiedRows };
+}
+
 it('EN-13 numbers three imported rows in file order, skips a hand-typed number, and advances the counter', async () => {
   await setCounter(10);
   await f.owner`INSERT INTO employees (
@@ -57,7 +115,8 @@ it('an import that exhausts the range rolls back and records IMPORT_COMMIT_FAILE
   const before = await readCounter();
   const id = await f.requested('ignored', { names: ['Exhaust A', 'Exhaust B', 'Exhaust C'] });
   await f.worker.execute(f.company, id);
-  const [status] = await f.owner`SELECT status, error_code, created_count FROM import_previews WHERE id=${id}`;
+  const [status] =
+    await f.owner`SELECT status, error_code, created_count FROM import_previews WHERE id=${id}`;
   expect(status).toMatchObject({
     status: 'failed',
     error_code: 'IMPORT_COMMIT_FAILED',
@@ -104,55 +163,58 @@ it('an import and a create-employee assignment serialise on the counter', async 
 });
 
 it('allocates a multi-row import with O(1) counter and used-number SQL statements', async () => {
-  const dialect = new PgDialect();
-  async function countStatements(rowCount: number) {
-    const queries: string[] = [];
-    const spiedDb: Pick<TenantWrappers, 'withTenant'> = {
-      withTenant: (companyId, work, options) =>
-        f.db.withTenant(
-          companyId,
-          (tx) => {
-            const execute = tx.execute.bind(tx);
-            const spiedTx = new Proxy(tx, {
-              get(target, prop, receiver) {
-                if (prop === 'execute') {
-                  return (query: SQL) => {
-                    queries.push(dialect.sqlToQuery(query).sql);
-                    return execute(query);
-                  };
-                }
-                return Reflect.get(target, prop, receiver);
-              },
-            }) as Tx;
-            return work(spiedTx);
-          },
-          options,
-        ),
-    };
-    const worker = new CommitEmployeeImport(employeeImportTransactions(spiedDb, f.ids), f.ids, {
-      now: () => f.clock.value,
-    });
-    const id = await f.requested(`SqlCount ${rowCount}`, { count: rowCount });
-    await worker.execute(f.company, id);
-    return queries;
-  }
-
   await setCounter(20_000);
-  const smallQueries = await countStatements(2);
+  const small = await traceImport(2, 'SqlCount small');
   await setCounter(21_000);
-  const batchQueries = await countStatements(25);
+  const batch = await traceImport(25, 'SqlCount 25');
 
-  expect(batchQueries).toHaveLength(smallQueries.length);
-  const counterQueries = batchQueries.filter((q) => q.includes('employee_number_sequences'));
-  const usedNumberQueries = batchQueries.filter((q) =>
-    q.includes('SELECT employee_number FROM employees'),
-  );
+  // الضمان: عدد الجمل مش تابع لعدد الموظفين، وعدد قراءات الأرقام المشغولة تابع لصفحات الأرقام
+  // المشغولة نفسها، مش لحجم الشركة.
+  expect(batch.queries).toHaveLength(small.queries.length);
+  const counterQueries = batch.queries.filter((q) => q.includes('employee_number_sequences'));
+  const occupiedReads = batch.queries.filter(isOccupiedRead);
   expect(counterQueries).toHaveLength(3);
-  expect(usedNumberQueries).toHaveLength(1);
+  expect(occupiedReads).toHaveLength(1);
   expect(await numbersNamed('SqlCount 25')).toEqual(
     Array.from({ length: 25 }, (_, i) => 21_000 + i),
   );
   expect(await readCounter()).toBe(21_025);
+});
+
+it('reads one bounded page of occupied numbers instead of the whole far-higher tail', async () => {
+  await setCounter(30_000);
+  await f.owner`INSERT INTO employees (
+      company_id, id, business_id, primary_branch_id, name_en, name_en_key, role_code, hire_date,
+      employee_number)
+    SELECT ${f.company}, gen_random_uuid(), ${f.business}, ${f.branch},
+      'Tail ' || g, 'tail-' || g, 'staff', '2020-01-01', 500000 + g
+    FROM generate_series(0, 1999) AS g`;
+  const trace = await traceImport(2, 'Tail import');
+
+  // الذيل 2000 رقم بعيد فوق العدّاد: الدفعة محتاجة رقمين، فالقراءة لازم تتوقف عند صفحة واحدة.
+  expect(trace.queries.filter(isOccupiedRead)).toHaveLength(1);
+  expect(trace.occupiedRows).toBeGreaterThan(0);
+  expect(trace.occupiedRows).toBeLessThanOrEqual(256);
+  expect(await numbersNamed('Tail import')).toEqual([30_000, 30_001]);
+  expect(await readCounter()).toBe(30_002);
+});
+
+it('reads a dense multi-page tail once per page and allocates after it', async () => {
+  await setCounter(600_000);
+  await f.owner`INSERT INTO employees (
+      company_id, id, business_id, primary_branch_id, name_en, name_en_key, role_code, hire_date,
+      employee_number)
+    SELECT ${f.company}, gen_random_uuid(), ${f.business}, ${f.branch},
+      'Dense ' || g, 'dense-' || g, 'staff', '2020-01-01', 600000 + g
+    FROM generate_series(0, 2999) AS g`;
+  const trace = await traceImport(2, 'Dense import');
+
+  // الذيل 3000 رقم متلاصق: 12 صفحة (11 كاملة وواحدة ناقصة). كل صفحة تُقرأ مرة واحدة، والصفوف
+  // المقطوعة ما بتتقراش تاني، والأرقام المسنَدة بعد الذيل.
+  expect(trace.queries.filter(isOccupiedRead)).toHaveLength(12);
+  expect(trace.occupiedRows).toBe(3000);
+  expect(await numbersNamed('Dense import')).toEqual([603_000, 603_001]);
+  expect(await readCounter()).toBe(603_002);
 });
 
 it('succeeds at the exact 999999 boundary and rolls back when a gap pushes the batch past 999999', async () => {
@@ -167,7 +229,8 @@ it('succeeds at the exact 999999 boundary and rolls back when a gap pushes the b
   const before = await readCounter();
   const failId = await f.requested('BoundaryFail', { names: ['Gap A', 'Gap B', 'Gap C'] });
   await f.worker.execute(f.company, failId);
-  const [status] = await f.owner`SELECT status, error_code, created_count FROM import_previews WHERE id=${failId}`;
+  const [status] =
+    await f.owner`SELECT status, error_code, created_count FROM import_previews WHERE id=${failId}`;
   expect(status).toMatchObject({
     status: 'failed',
     error_code: 'IMPORT_COMMIT_FAILED',

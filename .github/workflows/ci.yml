@@ -47,6 +47,8 @@ jobs:
               case "$path" in
                 # The module map is an executable input of the gate: its markdown generates the checked YAML.
                 docs/module-map.md|docs/module-map.yaml) code=true; break ;;
+                # ADR-0054 §4.1 is an executable input too: the module-map check reads its scoped-import table.
+                docs/adr/0054-commissions-engine-package-recovery-flags-and-read-path.md) code=true; break ;;
                 docs/*|*.md) ;;
                 *) code=true; break ;;
               esac
