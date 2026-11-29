@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 // نسخة البناء (flavour) بتتنقل كمتغير بيئة، مش كوسيط في السطر: كده نفس الأمر بيشتغل على
 // ويندوز ولينكس.
@@ -73,6 +73,12 @@ function main() {
   }
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const entryPath = process.argv[1];
+const isMain =
+  import.meta.main ??
+  (entryPath !== undefined &&
+    existsSync(entryPath) &&
+    realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entryPath));
+if (isMain) {
   main();
 }

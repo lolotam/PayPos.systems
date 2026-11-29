@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -17,6 +18,18 @@ const PRODUCTION_ID = 'systems.pospay.business';
 function scriptPath(relative) {
   return fileURLToPath(new URL(relative, import.meta.url));
 }
+
+it('sync rejects an invalid flavour when launched through a linked directory', (t) => {
+  const temp = mkdtempSync(join(tmpdir(), 'pospay-sync-entry-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const linked = join(temp, 'scripts');
+  symlinkSync(scriptPath('./'), linked, process.platform === 'win32' ? 'junction' : 'dir');
+  const result = spawnSync(process.execPath, [join(linked, 'sync.mjs'), 'bogus'], {
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /staging.*production/);
+});
 
 /** نص الـ build phase بتاع Xcode كما هو مكتوب في ملف المشروع. */
 function iosFlavourPhaseScript() {
