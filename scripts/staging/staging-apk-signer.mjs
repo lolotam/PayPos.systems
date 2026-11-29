@@ -17,13 +17,8 @@ import { pathToFileURL } from 'node:url';
 // `build-tools 37` بيسبق كل سطر بصمة باسم المخطط وبنقطتين: `V2 Signer:`، `V3.0 Signer:`،
 // `V3.1 Signer:`، `V3.2 Hybrid Classical Signer:`… وده السبب اللي كان بيخلي التحقق يفشل
 // من غير سبب واضح: الفحص القديم كان بيدوّر على `Signer` في أول السطر بس.
-const SIGNER_LABEL =
-  'Signer #\\d+|Signer \\(minSdkVersion=\\d+(?:, maxSdkVersion=\\d+)?\\)|' +
-  '[A-Za-z][A-Za-z0-9.]*(?: [A-Za-z0-9.]+)* Signer:';
-const DIGEST_LINE = new RegExp(
-  `^\\s*(${SIGNER_LABEL})\\s+certificate SHA-256 digest:\\s*(.*?)\\s*$`,
-  'i',
-);
+const LEGACY_LABEL = /^Signer (?:#\d+|\(minSdkVersion=\d+(?:, maxSdkVersion=\d+)?\))$/i;
+const DIGEST_LINE = /^\s*([^:]+:?)\s+certificate SHA-256 digest:\s*(.*?)\s*$/i;
 // شهادة الـsource stamp هي شهادة Google مش توقيع التطبيق، فسطرها ما بيتحسبش في المقارنة.
 const SOURCE_STAMP_LABEL = /^Source Stamp Signer:/i;
 const SCHEME_LABEL = /^(?:V[12]|V3(?:\.[01])?|V3\.2 Hybrid (?:Classical|PQC)) Signer:$/i;
@@ -55,9 +50,10 @@ export function parseSignerDigests(output) {
     const match = DIGEST_LINE.exec(line);
     if (match === null) continue;
     if (SOURCE_STAMP_LABEL.test(match[1])) continue;
-    if (match[1].endsWith(':')) {
+    const label = match[1].trim();
+    if (!LEGACY_LABEL.test(label)) {
       requiresCount = true;
-      if (!SCHEME_LABEL.test(match[1])) {
+      if (!SCHEME_LABEL.test(label)) {
         malformed += 1;
         continue;
       }
@@ -109,10 +105,11 @@ export function diagnosticLines(output) {
 }
 
 /**
- * بيتأكد إن `apksigner`.report توقيع واحد بس: إما عدّاد معلن `Number of signers: 1`، أو
- * ترقيم التوقيعات القديم `Signer #N`. أيعدّاد تاني أو ترقيم أكبر من واحد = رفض.
+ * أسماء المخططات الجديدة بتحتاج عدّاد واحد صريح `Number of signers: 1`.
+ * الصيغة القديمة ممكن تغفل العدّاد، لكن أي عدّاد أو رقم موقّع غير واحد يترفض.
  *
  * @param {string} output مخرجات apksigner
+ * @param {boolean} requiresCount هل صيغة البصمة بتحتاج عدّاد صريح
  * @returns {boolean} هل التوقيع واحد
  */
 function reportsSingleSigner(output, requiresCount) {

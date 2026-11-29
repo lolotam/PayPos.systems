@@ -109,6 +109,8 @@ test('scheme-prefixed digests require a known label and one declared signer', ()
   }
   const unknown = `Undocumented Signer: certificate SHA-256 digest: ${KEY}\n`;
   assert.equal(checkApkSigner(V2_ONLY_SUMMARY + digestLine + unknown, KEY).code, 1);
+  const qualified = `V3.2 (SDK 37) Signer: certificate SHA-256 digest: ${OTHER}\n`;
+  assert.equal(checkApkSigner(V2_ONLY_SUMMARY + digestLine + qualified, KEY).code, 1);
 });
 
 test('a missing digest is reported as missing, not as a mismatch', () => {
