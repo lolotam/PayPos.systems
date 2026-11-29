@@ -193,17 +193,22 @@ describe('recovering the PIN with an email code', () => {
     expect(jobs.at(-1)?.challengeId).toBe(body['challenge_id']);
     const challengeId = body['challenge_id'] as string;
     const code = await codeOf(challengeId);
-    await assertCleanAuthResponse(() => resetWith(challengeId, '000000'), 401, [NEW_PIN]);
+    const wrongCode = code === '111111' ? '222222' : '111111';
+    await assertCleanAuthResponse(() => resetWith(challengeId, wrongCode), 401, [
+      NEW_PIN,
+      wrongCode,
+    ]);
     await assertCleanAuthResponse(() => resetWith(challengeId, code), 204, [NEW_PIN, code]);
     const [after] = await f.h
       .owner`SELECT id,temporary,expires_at,set_by FROM cashier_pins WHERE user_id=${staff.userId}`;
     expect(after).toMatchObject({ temporary: false, expires_at: null, set_by: null });
     expect(after?.['id']).not.toBe(before?.['id']);
     await assertCleanAuthResponse(() => resetWith(challengeId, code), 401, [NEW_PIN, code]);
-    await assertCleanAuthResponse(() => post('sign-in', { phone: staff.phone, pin: NEW_PIN }), 200, [
-      NEW_PIN,
-      staff.phone,
-    ]);
+    await assertCleanAuthResponse(
+      () => post('sign-in', { phone: staff.phone, pin: NEW_PIN }),
+      200,
+      [NEW_PIN, staff.phone],
+    );
   });
 });
 
@@ -232,8 +237,7 @@ describe('what the recovery leaves behind', () => {
       WHERE target_user_id=${staff.userId} AND action='staffpin.reset_completed'`;
     expect(platform?.['action']).toBe('staffpin.reset_completed');
     const everything = JSON.stringify([events, audit]);
-    for (const secret of [NEW_PIN, code, email])
-      expect(everything).not.toContain(secret);
+    for (const secret of [NEW_PIN, code, email]) expect(everything).not.toContain(secret);
   });
 
   it('exhausts the challenge after five wrong codes, even for the right code afterwards', async () => {
