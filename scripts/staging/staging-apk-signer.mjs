@@ -1,21 +1,33 @@
 #!/usr/bin/env node
 // فحص شهادة توقيع الـAPK لنسخة `staging` من مخرجات `apksigner verify --print-certs` (#1398، O-6).
-// الفحص بيفرّق بين ثلاث حالات بدل رسالة واحدة: البصمة مش موجودة/مش مقروءة، أكتر من توقيع،
+// الفحص بيفرّق بين أربع حالات بدل رسالة واحدة: البصمة مش موجودة/مش مقروءة، أكتر من توقيع،
 // أو بصمة مختلفة عن بصمة المفتاح المعتمد. المساواة المطلوبة ما بتتخفّفش: أي حالة غير
-// المساواة التامة بتفشل. كل اللي بيتطبع بصمات شهادة عامة وسطور apksigner العامة، ومفيش سر.
+// المساواة التامة بتفشل. كل اللي بيتطبع هو مخرجات `apksigner` نفسها بعد إزالة محارف
+// التحكّم، ومفيش سر: apksigner بيطبع شهادات عامة وخلاصة تحقق بس.
 //
 //   check <KEYSTORE_SHA-256>  ← بيقرا مخرجات apksigner من stdin، ويطبع بصمة الـAPK (hex كبير
 //                               من غير نقطتين) على stdout لو طابقت، وإلا يفشل بتشخيص على stderr.
+//   dump                     ← بيطبع كل سطور المخرجات اللي على stdin (محدود في العدد والطول
+//                               وبعد إزالة محارف التحكّم) عشان التشخيص يبقى كامل.
 
 import { pathToFileURL } from 'node:url';
 
-// صيغتين معروفتين لنفس السطر: `Signer #1 certificate ...` والصيغة اللي فيها مدى النسخ
-// `Signer (minSdkVersion=24, maxSdkVersion=...) certificate ...`.
-const DIGEST_LINE =
-  /^\s*Signer (?:#\d+|\(minSdkVersion=\d+(?:, maxSdkVersion=\d+)?\)) certificate SHA-256 digest:\s*(.*?)\s*$/i;
+// أسماء شهادات التوقيع اللي `apksigner` بيكتبها قبل كل سطر بصمة. الشكلين القديمين
+// (`Signer #1` و`Signer (minSdkVersion=...)`) لسه مدعومين، لكن الشكل الحقيقي من
+// `build-tools 37` بيسبق كل سطر بصمة باسم المخطط وبنقطتين: `V2 Signer:`، `V3.0 Signer:`،
+// `V3.1 Signer:`، `V3.2 Hybrid Classical Signer:`… وده السبب اللي كان بيخلي التحقق يفشل
+// من غير سبب واضح: الفحص القديم كان بيدوّر على `Signer` في أول السطر بس.
+const SIGNER_LABEL =
+  'Signer #\\d+|Signer \\(minSdkVersion=\\d+(?:, maxSdkVersion=\\d+)?\\)|' +
+  '[A-Za-z][A-Za-z0-9.]*(?: [A-Za-z0-9.]+)* Signer:';
+const DIGEST_LINE = new RegExp(
+  `^\\s*(${SIGNER_LABEL})\\s+certificate SHA-256 digest:\\s*(.*?)\\s*$`,
+  'i',
+);
+// شهادة الـsource stamp هي شهادة Google مش توقيع التطبيق، فسطرها ما بيتحسبش في المقارنة.
+const SOURCE_STAMP_LABEL = /^Source Stamp Signer:/i;
 const HEX_64 = /^[0-9A-F]{64}$/;
-const PUBLIC_LINE = /^\s*(Signer\b|WARNING|ERROR|DOES NOT VERIFY|Number of signers|Verif)/i;
-const MAX_ECHO_LINES = 20;
+const MAX_DIAGNOSTIC_LINES = 200;
 const MAX_LINE_LENGTH = 200;
 
 /**
@@ -40,7 +52,8 @@ export function parseSignerDigests(output) {
   for (const line of output.split(/\r?\n/)) {
     const match = DIGEST_LINE.exec(line);
     if (match === null) continue;
-    const value = match[1];
+    if (SOURCE_STAMP_LABEL.test(match[1])) continue;
+    const value = match[2];
     const digest = canonicalDigest(value);
     if (!/\s/.test(value) && HEX_64.test(digest)) digests.push(digest);
     else malformed += 1;
@@ -49,17 +62,55 @@ export function parseSignerDigests(output) {
 }
 
 /**
- * سطور apksigner العامة اللي بتفيد التشخيص، بطول وعدد محدودين.
+ * يشيل محارف التحكّم من سطر عشان ما يقدرش يزوّر شكل السطر في لوج الشغلانة.
+ *
+ * @param {string} text السطر الأصلي
+ * @returns {string} السطر بعد إزالة محارف التحكّم
+ */
+export function neutralizeControlChars(text) {
+  return text.replace(
+    // eslint-disable-next-line no-control-regex -- matching the control characters is the whole point here
+    /[\u0000-\u001f\u007f\u2028\u2029]/g,
+    (char) => `\\x${char.codePointAt(0).toString(16).padStart(2, '0')}`,
+  );
+}
+
+/**
+ * كل سطور مخرجات apksigner للتشخيص، بعد إزالة محارف التحكّم وقصّ السطر الطويل، وبحد أقصى
+ * في عدد السطور. الفلاتر اللي كانت بتجيب سطور معيّنة بس كانت بتخفي سطور الشهادة
+ * (`V2 Signer: …`) خفيان كامل، فالتشخيص لازم يعرض الملف زي ما هو.
  *
  * @param {string} output مخرجات apksigner
- * @returns {string[]} سطور مقصوصة
+ * @returns {string[]} سطور التشخيص
  */
-export function publicEcho(output) {
-  return output
-    .split(/\r?\n/)
-    .filter((line) => PUBLIC_LINE.test(line))
-    .slice(0, MAX_ECHO_LINES)
-    .map((line) => line.trim().slice(0, MAX_LINE_LENGTH));
+export function diagnosticLines(output) {
+  const split = output.split(/\r?\n/);
+  const lines = split.length > 0 && split[split.length - 1] === '' ? split.slice(0, -1) : split;
+  const shown = lines
+    .slice(0, MAX_DIAGNOSTIC_LINES)
+    .map((line) => neutralizeControlChars(line).slice(0, MAX_LINE_LENGTH));
+  if (lines.length > MAX_DIAGNOSTIC_LINES) {
+    shown.push(
+      `... ${lines.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
+    );
+  }
+  return shown;
+}
+
+/**
+ * بيتأكد إن `apksigner`.report توقيع واحد بس: إما عدّاد معلن `Number of signers: 1`، أو
+ * ترقيم التوقيعات القديم `Signer #N`. أيعدّاد تاني أو ترقيم أكبر من واحد = رفض.
+ *
+ * @param {string} output مخرجات apksigner
+ * @returns {boolean} هل التوقيع واحد
+ */
+function reportsSingleSigner(output) {
+  const declaredCounts = [...output.matchAll(/^\s*Number of signers:\s*([^\r\n]*)/gim)];
+  if (declaredCounts.some((match) => match[1].trim() !== '1')) return false;
+  const signerNumbers = new Set(
+    [...output.matchAll(/^\s*Signer #(\d+)\b/gim)].map((match) => match[1]),
+  );
+  return signerNumbers.size <= 1;
 }
 
 /**
@@ -67,7 +118,7 @@ export function publicEcho(output) {
  *
  * @param {string} output مخرجات apksigner
  * @param {string} expected بصمة شهادة المفتاح (SHA-256)
- * @returns {{ code: number, apkDigest?: string, message: string, echo: string[] }} النتيجة
+ * @returns {{ code: number, apkDigest?: string, message: string, diagnostic: string[] }} النتيجة
  */
 export function checkApkSigner(output, expected) {
   const want = canonicalDigest(expected);
@@ -75,24 +126,20 @@ export function checkApkSigner(output, expected) {
     return {
       code: 1,
       message: 'the expected keystore fingerprint is empty or not a SHA-256 value',
-      echo: [],
+      diagnostic: [],
     };
   }
   const { digests, malformed } = parseSignerDigests(output);
-  const echo = publicEcho(output);
-  const counts = [...output.matchAll(/^\s*Number of signers:\s*([^\r\n]*)/gim)];
-  const signerNumbers = new Set(
-    [...output.matchAll(/^\s*Signer #(\d+)\b/gim)].map((match) => match[1]),
-  );
-  if (signerNumbers.size > 1 || counts.some((match) => match[1].trim() !== '1')) {
-    return { code: 1, message: 'apksigner did not report a single signer', echo };
+  const diagnostic = diagnosticLines(output);
+  if (!reportsSingleSigner(output)) {
+    return { code: 1, message: 'apksigner did not report a single signer', diagnostic };
   }
   if (digests.length === 0) {
     const why = malformed > 0 ? 'unparsable' : 'missing';
     return {
       code: 1,
       message: `the apksigner output has a ${why} signer certificate SHA-256 digest (apksigner output format or verification problem, not a certificate mismatch)`,
-      echo,
+      diagnostic,
     };
   }
   const distinct = [...new Set(digests)];
@@ -100,21 +147,21 @@ export function checkApkSigner(output, expected) {
     return {
       code: 1,
       message: `expected exactly one signer certificate, found ${distinct.length} distinct (${malformed} unparsable): ${distinct.join(', ')}`,
-      echo,
+      diagnostic,
     };
   }
   if (distinct[0] !== want) {
     return {
       code: 1,
       message: `signer certificate mismatch: apk=${distinct[0]} keystore=${want}`,
-      echo,
+      diagnostic,
     };
   }
   return {
     code: 0,
     apkDigest: distinct[0],
     message: 'the APK signer matches the keystore certificate',
-    echo,
+    diagnostic,
   };
 }
 
@@ -125,18 +172,24 @@ async function readStdin() {
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (process.argv[2] !== 'check') {
+  const command = process.argv[2];
+  if (command === 'dump') {
+    for (const line of diagnosticLines(await readStdin()))
+      process.stderr.write(`  apksigner: ${line}\n`);
+  } else if (command === 'check') {
+    const verification = checkApkSigner(await readStdin(), process.argv[3] ?? '');
+    if (verification.code === 0) {
+      process.stdout.write(`${verification.apkDigest}\n`);
+    } else {
+      process.stderr.write(`staging apk signer: ${verification.message}\n`);
+      for (const line of verification.diagnostic) process.stderr.write(`  apksigner: ${line}\n`);
+    }
+    process.exitCode = verification.code;
+  } else {
     process.stderr.write(
-      'usage: staging-apk-signer.mjs check <KEYSTORE_SHA-256> < apksigner-output\n',
+      'usage: staging-apk-signer.mjs check <KEYSTORE_SHA-256> < apksigner-output\n' +
+        '       staging-apk-signer.mjs dump < apksigner-output\n',
     );
     process.exit(2);
   }
-  const result = checkApkSigner(await readStdin(), process.argv[3] ?? '');
-  if (result.code === 0) {
-    process.stdout.write(`${result.apkDigest}\n`);
-  } else {
-    process.stderr.write(`staging apk signer: ${result.message}\n`);
-    for (const line of result.echo) process.stderr.write(`  apksigner: ${line}\n`);
-  }
-  process.exitCode = result.code;
 }
