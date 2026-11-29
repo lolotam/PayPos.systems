@@ -1,0 +1,237 @@
+name: Mobile staging signing
+
+# ملف مستقل بيوقّع نسخة الأندرويد لنسخة `staging` بس (#1398، O-6). مفيش pull_request خالص،
+# فأي PR ما بيقدرش يوصل لشغلانة بتقرأ أسرار التوقيع. وdebug builds بتاعت `mobile.yml` مستقلة
+# تمامًا عن الملف ده، فالتشغيل العادي ما بياخدش أربع أسرار وما بيستهلكش وقت signing.
+on:
+  push:
+    branches: [main]
+    # الشغلانة دي بتوقّع نسخة بتتغيّر بإدخالات التطبيق نفسها: كود الـPOS، الغلاف الأصلي،
+    # وباكدجز الـworkspace اللي الـPOS بيعتمد عليها. تغيير التوثيق بس مش بيغيّر النسخة،
+    # فمش بياخد دقايق runner.
+    paths:
+      - 'apps/business/**'
+      - 'apps/pos/**'
+      - 'packages/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'turbo.json'
+      - '.nvmrc'
+      - '.github/workflows/mobile-staging-signing.yml'
+      - 'scripts/staging/android-staging-signing.init.gradle'
+
+permissions:
+  contents: read
+
+# تشغيل أقدم ما بيستنى في الطابور: البناء الموقّع بياخد وقت، وأحدث commit على main هو المطلوب.
+# القاعدة زي قرار ADR-0055 (6): commit أحدث بيلغي build مستني في الطابور، وبيسيب build شغال
+# يكمّل. المجموعة دي مستقلة عن `mobile-staging-release` (النسخة المنشورة في M-2) وعن بناء
+# الـdebug في `mobile.yml`: دي نسخة مختلفة، ولها أسرار مختلفة.
+concurrency:
+  group: mobile-staging-signing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  android-staging-signed:
+    name: android staging (signed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # البيئة دي مقيّدة بفرع `main` بس (إعداد المالك في GitHub)، فحتى لو الـworkflow اتغيّر
+    # ما هيوصلش شغلانة بتفتح سر التوقيع على فرع تاني. مراجعة الـPR ما بتفتحش البيئة دي أصلاً.
+    environment: mobile-staging
+    steps:
+      # كل action مثبّت بـSHA كاملة من نفس المراجعات في المستودع (`mobile.yml` بيستخدم نفس
+      # الـpins دي): tag متغيّر في شغلانة فيها أسرار التوقيع = كود أي حد يقدر يتغيّر قبل ما
+      # السر ينفتح، والـSHA هي الحماية الوحيدة من كده.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # نسخة واحدة end to end: نفس الـ API origin والـ flavour في البناء وفي المزامنة، زي
+      # شغلانة android في `mobile.yml`.
+      - name: Build the web assets and sync the native project
+        env:
+          VITE_API_URL: https://api.staging.pospay.systems
+          FLAVOUR: staging
+        run: pnpm turbo run sync:staging --filter=@pospay/business
+
+      # هوية النسخة بتتأكد قبل ما أي سر ينزل من البيئة: لو المزامنة قربت نسخة تانية
+      # (الـappId أو الـhost أو الـAPI origin غلط)، الشغلانة بتقف هنا من غير ما تفتح
+      # مفتاح التوقيع خالص.
+      - name: Check the staged flavour before signing
+        run: |
+          set -euo pipefail
+          config=apps/business/android/app/src/main/assets/capacitor.config.json
+          gradle_project=apps/business/android/app/build.gradle
+          bundle=apps/business/android/app/src/main/assets/public
+          app_id="$(jq -r '.appId' "$config")"
+          host="$(jq -r '.server.hostname // ""' "$config")"
+          if [ "$app_id" != "systems.pospay.business.staging" ]; then
+            echo "::error::the synced app id is $app_id, expected systems.pospay.business.staging"
+            exit 1
+          fi
+          if [ "$host" != "pos.staging.pospay.systems" ]; then
+            echo "::error::the synced host is $host, expected pos.staging.pospay.systems"
+            exit 1
+          fi
+          if ! grep -q "applicationId 'systems.pospay.business.staging'" "$gradle_project"; then
+            echo "::error::the staging application id is missing from $gradle_project"
+            exit 1
+          fi
+          if ! grep -rqs 'https://api.staging.pospay.systems' "$bundle"; then
+            echo "::error::the synced bundle carries no staging API origin"
+            exit 1
+          fi
+
+      # الإعداد العام هو المرجع: من غير بصمة معتمدة، الشغلانة بترفض تفتح أي سر أصلاً. الفحص
+      # بيمر على نفس الـrenderer اللي بينشر مستند الـApp Links، فملف مش مطابق للـschema
+      # (قائمة مش مصفوفة، بصمة مش SHA-256، تكرار) بيفشل هنا زي ما بيفشل في بناء الـPOS.
+      - name: Require an approved App Links fingerprint
+        run: node scripts/staging/staging-fingerprint-gate.mjs require
+
+      # فحص ربط التوقيع بالـflavour من غير أي سر ولا توقيع: Gradle بيقيّم المشروع فعلاً
+      # (`--dry-run` ما بينفّذش tasks)، فالـinit script بيشتغل على DSL الحقيقي وبيرفض لو
+      # `staging` مش مربوط أو لو `production` مربوط. القيم هنا ثابتة وصفية، وملف المفتاح
+      # المشار إليه مش موجود ومش بيتقرا، لأن dry-run ما بيوصلش لأي مهمة توقيع.
+      - name: Check the signing wiring without any secret
+        working-directory: apps/business/android
+        run: |
+          set -euo pipefail
+          for name in STAGING_SIGNING_STORE_FILE STAGING_SIGNING_STORE_PASSWORD \
+            STAGING_SIGNING_KEY_ALIAS STAGING_SIGNING_KEY_PASSWORD; do
+            export "$name=dry-run-wiring-check"
+          done
+          ./gradlew -I "$GITHUB_WORKSPACE/scripts/staging/android-staging-signing.init.gradle" \
+            --dry-run assembleStagingRelease | tee "$RUNNER_TEMP/wiring.log"
+          grep -q 'staging signing wiring verified' "$RUNNER_TEMP/wiring.log"
+
+      # المفتاح بينزل في مجلد الـrunner المؤقت بره المستودع، بصلاحيات 600، وبيتشال في آخر
+      # خطوة حتى لو فشلت أي خطوة في النص. ما بينكتبش في log وما بيترفعش artifact أبدًا
+      # (ADR-0055 قرار 5): السر بيفضل في بيئة الشغلانة بس. بعد ما بيتفك، شهادته العامة
+      # بتتقارن بالبصمة المعتمدة **قبل** أي توقيع: مفتاح مش معتمد ما بيوصلش لـGradle أصلاً.
+      - name: Restore the staging keystore and check its certificate
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_STAGING_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_STAGING_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_STAGING_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_STAGING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] \
+            || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "::error::the mobile-staging environment is missing one of the four signing secrets"
+            exit 1
+          fi
+          # الـalias اسم عام نشره المالك (`pospay-staging`)، فبيتكتب حرفيًا في سطر `keytool`
+          # بدل ما قيمة السر تعدّي على argv. قيمة السر لازم تساوي الاسم ده قبل أي استخدام؛
+          # لو اختلفت الشغلانة بتقف من غير ما تطبع القيمة، لأن Gradle بياخدها من البيئة.
+          public_alias=pospay-staging
+          if [ "$KEY_ALIAS" != "$public_alias" ]; then
+            echo "::error::ANDROID_STAGING_KEY_ALIAS does not match the published staging alias; nothing was signed"
+            exit 1
+          fi
+          # `umask 077` قبل الكتابة: الملف بيتكتب بصلاحيات 600 من أول لحظة، من غير ما نسلّم
+          # على `chmod` بعد إنشاء الملف.
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/staging.keystore"
+          echo "KEYSTORE=$RUNNER_TEMP/staging.keystore" >> "$GITHUB_ENV"
+          # بصمة الشهادة: Cert DER بيتصدّر من المفتاح، والـdigest بيتحسب على الـDER نفسه —
+          # وده هو تعريف بصمة SHA-256 للشهادة بالظبط. كلمة المرور بتتقرا من البيئة
+          # (`-storepass:env`)، فمفيش سر في سطر أمر أي عملية.
+          cert_der="$RUNNER_TEMP/staging-cert.der"
+          keytool -exportcert -keystore "$RUNNER_TEMP/staging.keystore" -alias "$public_alias" \
+            -storepass:env KEYSTORE_PASSWORD -file "$cert_der" >/dev/null
+          keystore_sha="$(openssl dgst -sha256 -r "$cert_der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
+          rm -f "$cert_der"
+          if [ -z "$keystore_sha" ]; then
+            echo "::error::the keystore certificate fingerprint could not be computed"
+            exit 1
+          fi
+          if ! node scripts/staging/staging-fingerprint-gate.mjs contains "$keystore_sha"; then
+            echo "::error::the keystore certificate does not match the approved staging App Links fingerprint; nothing was signed"
+            exit 1
+          fi
+          # البصمة عامة، فبتتسلّم للخطوة اللي بعد البناء من غير ما نقرا المفتاح تاني.
+          echo "KEYSTORE_SHA=$keystore_sha" >> "$GITHUB_ENV"
+
+      # التوقيع بيتحقن من غير تعديل في `build.gradle`: مشروع الأندرويد ما فيهوش signingConfig،
+      # فالـinit script (`-I`) هو اللي بيربط signingConfig بالـflavour `staging` بس. القيم
+      # بتوصل **من بيئة الخطوة** بأسماء معرّفات عادية، لأن `./gradlew` بيشتغل بـ`#!/bin/sh`
+      # (dash على ubuntu) وdash بيشيل أي اسم فيه نقطة قبل ما Java تبدأ — فاسم زي
+      # `ORG_GRADLE_PROJECT_android.injected...` كان بيضيع. المسار الوحيد اللي بيتبعت كـargument
+      # هو مسار الـinit script العام. مفيش سر في سطر الأمر ولا في process table. البناء APK
+      # بس: الـAAB بتاع رفع المتجر من M-2، ومفيش له استخدام في اختبار الـApp Links.
+      - name: Build the signed staging APK
+        working-directory: apps/business/android
+        env:
+          STAGING_SIGNING_STORE_FILE: ${{ env.KEYSTORE }}
+          STAGING_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_STAGING_KEYSTORE_PASSWORD }}
+          STAGING_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_STAGING_KEY_ALIAS }}
+          STAGING_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_STAGING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew -I "$GITHUB_WORKSPACE/scripts/staging/android-staging-signing.init.gradle" \
+            assembleStagingRelease
+
+      # الفحص ده شرط القبول بعد البناء: بصمة الشهادة اللي وقّعت النسخة لازم تساوي بصمة المفتاح
+      # اللي اتعتمدت قبل التوقيع، وهي نفس البصمة اللي المالك نسخها في الإعداد العام
+      # (`apps/pos/assetlinks/staging.json`). الفحص ما بيحتاجش أي سر.
+      - name: Check the signed APK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          apksigner="$(printf '%s\n' "$sdk"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          aapt2="$(printf '%s\n' "$sdk"/build-tools/*/aapt2 | sort -V | tail -n 1)"
+          apk="$(printf '%s\n' apps/business/android/app/build/outputs/apk/*/release/*.apk | sed -n '1p')"
+          application_id="$("$aapt2" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          echo "applicationId=$application_id"
+          if [ "$application_id" != "systems.pospay.business.staging" ]; then
+            echo "::error::the application id is $application_id, expected systems.pospay.business.staging"
+            exit 1
+          fi
+          # البصمة من الـAPK من غير نقطتين وبحروف كبيرة، فالنقطتين والحالة بتتوحّد قبل المقارنة.
+          apk_sha="$("$apksigner" verify --print-certs "$apk" \
+            | sed -n 's/^[[:space:]]*Signer #1 certificate SHA-256 digest: //p' \
+            | head -n 1 | tr -d '[:space:]:' | tr '[:lower:]' '[:upper:]')"
+          if [ -z "${KEYSTORE_SHA:-}" ] || [ -z "$apk_sha" ] || [ "$KEYSTORE_SHA" != "$apk_sha" ]; then
+            echo "::error::the APK was not signed with the approved staging keystore certificate"
+            exit 1
+          fi
+          if ! node scripts/staging/staging-fingerprint-gate.mjs contains "$apk_sha"; then
+            echo "::error::the APK certificate does not match the approved staging App Links fingerprint"
+            exit 1
+          fi
+          echo "signing certificate SHA-256: $(printf '%s' "$apk_sha" | sed 's/../&:/g' | sed 's/:$//')"
+
+      # البناء نفسُه (التطبيق) بيتنزل كـartifact عشان يتثبّت على الجهاز؛ المفتاح لأ — الملف
+      # بيتشال قبل الخطوة دي، وبيبقى بره أي مسار بيتترفع.
+      - name: Remove the keystore
+        if: always()
+        run: |
+          rm -f "${KEYSTORE:-}" "$RUNNER_TEMP/staging.keystore" "$RUNNER_TEMP/staging-cert.der"
+          # الـdaemon بتاع Gradle بيعيش بعد البناء، فبنوقّفه قبل ما يخرج من الـrunner.
+          (cd apps/business/android && ./gradlew --stop >/dev/null 2>&1) || true
+
+      - name: Upload the signed staging APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-staging-signed
+          path: apps/business/android/app/build/outputs/apk/*/release/*.apk
+          retention-days: 14
+          if-no-files-found: error

@@ -1,0 +1,9 @@
+{
+  "packageName": "systems.pospay.business.staging",
+  "bundleId": "systems.pospay.business.staging",
+  "sha256CertFingerprints": [
+    "76:64:91:01:7E:36:19:B9:C9:8D:35:02:78:88:80:DB:32:6D:13:C4:81:58:AE:BB:8A:08:A3:14:64:A1:FC:AA"
+  ],
+  "appleTeamId": "",
+  "applePaths": ["/personal", "/personal/*"]
+}
