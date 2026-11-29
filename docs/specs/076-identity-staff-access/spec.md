@@ -329,3 +329,68 @@ All of them are the first mandatory items of F2.
   not fan out one auth query per row; the query test runs `EXPLAIN ANALYZE`; the staff-account reset test
   also covers an account with no credential row; the lock-holding tests release their lock when a wait
   assertion fails.
+
+## 10. Follow-up — personal QR and PIN sign-in (PP-285.2(b))
+
+**Status:** Owner confirmed reception approval in PP-285.2(b)-1. Independent security review
+closed without blockers. Abu Salem's decision is pending. The implementation design remains separate.
+The staff attendance card under PP-285.2(a) is a separate existing flow.
+
+**User journey.** An eligible employee opens «شغلي» on her personal phone, scans the current
+reception sign-in QR and shows the live confirmation number to the reception operator. After
+the operator confirms the matching attempt on the paired device, she enters her approved phone
+number and own permanent PIN on the phone. Successful verification opens her own screen. If
+time runs out, she scans a new QR. No WhatsApp is
+required for this journey. Existing sign-in and recovery options remain available.
+
+- **FR-QR-1** A live paired reception device displays a distinct sign-in QR, rotates it no later
+  than 60 seconds and can replace a consumed code immediately. The server's pairing context is
+  authoritative for company, business and branch. The QR and approval expire at the original
+  deadline, regardless of the phone clock.
+- **FR-QR-2** A scan produces a pending attempt without a PIN or identity check. Issuance requires a live
+  reception approval of that attempt and proof of possession by the same phone attempt key.
+  Confirmation requires a live authorized operator session on the same paired device and branch
+  and matching the number with the phone physically present. A solo employee who holds the
+  operator session can confirm her own attempt at the reception device. A retained photo cannot
+  substitute for that approval.
+  Approval reserves one phone attempt on the QR. PIN comparison is allowed only after approval.
+- **FR-QR-3** Enforce the shared employee PIN lock and bounded device/IP admission before
+  comparison. A temporary PIN, a disabled employee, an unrelated identity or a suspended
+  pairing cannot yield a session. Rate-limit errors, expired and denied proofs disclose no
+  employee or counter information.
+- **FR-QR-4** A successful attempt establishes an online-only isolated personal session with
+  eight hours absolute and only eligible own-scope access. It cannot register a first passkey,
+  rebind a phone, open privileged surfaces, or waive attendance proof.
+
+### Acceptance criteria
+
+- **AC-QR-1** On a seeded eligible phone the flow opens the employee's own services,
+  commissions, attendance history and ratings without WhatsApp. Another employee's data and
+  another workplace are refused. Eligible history in the same business keeps its existing rules.
+- **AC-QR-2** An expired code, replaced code, wrong branch, wrong device, revoked pairing and
+  mismatched phone key cannot produce a session. A photo and a valid PIN without live authorized
+  confirmation are insufficient. Device-only approval is refused. Self-approval succeeds only
+  through the authorized reception session on that same paired device and branch. Two concurrent
+  redemptions result in at most one issuance.
+- **AC-QR-3** Five failed comparisons across fresh QRs and different reception devices trigger
+  the existing employee lock. Even the right PIN is refused for fifteen minutes. Simultaneous
+  failures, unavailable limit storage and temporary PINs fail closed. An unapproved scan cannot
+  compare the PIN or affect the employee lock. A refused phone number, eligibility check or
+  PIN requires a new scan and approval. This route never issues a PIN-change proof.
+- **AC-QR-4** Session access works just before the deadline and is refused at eight hours.
+  Refresh, QR rotation and operator sign-in do not shift that deadline. Failed or uncertain
+  issuance preserves the previously valid session.
+- **AC-QR-5** A QR/PIN session for an employee with no passkey is refused by enrollment options
+  and finish. If personal OTP delivery is off, the employee can read «شغلي» and use the reception
+  attendance card. Phone attendance and enrollment still require their existing trusted flow.
+  A new staff member cannot enroll her first passkey while personal OTP delivery is closed.
+  An employee with an existing passkey is also refused by attendance challenge and assertion
+  while using the QR/PIN session.
+- **AC-QR-6** Logs, audit, URLs, durable browser storage and queues contain none of the proof
+  material. The app gives Arabic and English guidance to retry an expired attempt without
+  exposing whether an employee exists.
+
+The proposal follows [ADR-0019](../../adr/0019-staff-otp-login.md),
+[ADR-0027](../../adr/0027-personal-staff-session.md) and
+[ADR-0003](../../adr/0003-auth-rls-boundary.md). Public caps, exact credential storage and
+the API contract remain part of the reviewed implementation design.

@@ -576,6 +576,28 @@ before any user holds a platform permission. Revocation keeps the row. `platform
 `grant.granted`, `grant.revoked`. The set-password link reuses Better Auth's reset verification row and is printed once
 to the operator.
 
+**PP-285.2(b) — personal sign-in proof from a paired reception device.**
+Owner card PP-285.2(b)-1 confirmed reception approval. Independent security review closed without
+blockers. Abu Salem's decision is pending.
+The short-lived QR nonce and phone attempt are authentication proofs. If a new durable credential
+record is required, classify it as global auth-only storage, not a tenant business table. Owning
+tenant and pairing identifiers are immutable proof bindings, never grants. Use a dedicated,
+purpose-separated auth adapter with a least-privilege auth role and explicit bounded retention.
+Store only proof digests and the minimum immutable context needed for verification, with
+terminal secrets removed. The kiosk rechecks its own pairing through the existing device
+boundary. The phone gets no tenant access from scanning. Once an authorized operator has
+approved a specific attempt and the phone proves possession of its attempt key, the server may
+resolve the employee and read her PIN hash through a narrowly declared pre-auth exception
+using `pospay_app` with `withTenant` for only the server-bound company, business and branch.
+Keep the hash in the verification boundary. The implementation plan must explicitly amend
+CLAUDE.md §5 for this new entry point before code. No auth role tenant access,
+`withUser` before proof, runtime DDL privilege, or new `BYPASSRLS` grant is authorized.
+Classify the per-session method as a global, server-only credential restriction like the
+existing personal purpose. The proof does not satisfy another route's credential requirements.
+The implementation proposal must identify exact tables, atomicity, grants and test the denied
+role and cross-tenant paths before review. See [ADR-0019](0019-staff-otp-login.md) and
+[ADR-0027](0027-personal-staff-session.md). This entry does not authorize a migration.
+
 ## 7. Consequences
 
 - **`CLAUDE.md` §5 is amended** in the same PR: the "no fourth way to reach the DB" sentence names the auth path as the one exception, reachable only from `packages/auth` on `pospay_auth`.
