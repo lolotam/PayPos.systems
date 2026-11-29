@@ -5,6 +5,13 @@
 // المساواة التامة بتفشل. كل اللي بيتطبع هو مخرجات `apksigner` نفسها بعد إزالة محارف
 // التحكّم، ومفيش سر: apksigner بيطبع شهادات عامة وخلاصة تحقق بس.
 //
+// كل سطر بيحمل حقل بصمة لازم يبقى على شكل موثّق واحد بالظبط: اسم موقّع من قائمة السماح
+// (الشكل القديم `Signer #1`، وشكل أدوات البناء 37 `V2 Signer:`) وحقل واحد موثّق
+// (`certificate SHA-256 digest:`). أي سطر فيه حقل بصمة مش موثّق — أو فيه أكتر من حقل
+// بصمة — بيترفض (fail-closed) بدل ما يتجاهل، عشان مفيش سطر بصمة يفوت الفحص جنب سطر
+// صحيح. البصمة اللي بتتقارن هي SHA-256 لوحدها: SHA-1 وMD5 والـDN وبيانات المفتاح العام
+// وشهادة source stamp بيانات مرافقة بتتقفل من غير ما تتحسب توقيع التطبيق.
+//
 //   check <KEYSTORE_SHA-256>  ← بيقرا مخرجات apksigner من stdin، ويطبع بصمة الـAPK (hex كبير
 //                               من غير نقطتين) على stdout لو طابقت، وإلا يفشل بتشخيص على stderr.
 //   dump                     ← بيطبع كل سطور المخرجات اللي على stdin (محدود في العدد والطول
@@ -12,29 +19,91 @@
 
 import { pathToFileURL } from 'node:url';
 
-// أسماء شهادات التوقيع اللي `apksigner` بيكتبها قبل كل سطر بصمة. الشكلين القديمين
-// (`Signer #1` و`Signer (minSdkVersion=...)`) لسه مدعومين، لكن الشكل الحقيقي من
-// `build-tools 37` بيسبق كل سطر بصمة باسم المخطط وبنقطتين: `V2 Signer:`، `V3.0 Signer:`،
-// `V3.1 Signer:`، `V3.2 Hybrid Classical Signer:`… وده السبب اللي كان بيخلي التحقق يفشل
-// من غير سبب واضح: الفحص القديم كان بيدوّر على `Signer` في أول السطر بس.
-const LEGACY_LABEL = /^Signer (?:#\d+|\(minSdkVersion=\d+(?:, maxSdkVersion=\d+)?\))$/i;
-// شهادة الـsource stamp هي شهادة Google مش توقيع التطبيق، فسطرها ما بيتحسبش في المقارنة.
-const SOURCE_STAMP_LABEL = /^Source Stamp Signer:?$/i;
-const SCHEME_LABEL = /^(?:V[12]|V3(?:\.[01])?|V3\.2 Hybrid (?:Classical|PQC)) Signer:$/i;
+// حدود السطر: LF و CRLF بس. الـCR لوحده (من غير LF) مش موثّق في مخرجات apksigner،
+// فبيضل جوّه السطر نفسه: لو اتقسم سطرين، الباقي ممكن يبان سطر توقيع مستقل. محرف التحكّم
+// بيتخفى في التشخيص بدل ما يبقى حدّ سطر.
+const LINE_BOUNDARY = /\r\n|\n/;
+
+// كلمة `digest` مع `certificate` أو `public key` هي التي بتقول إن النص ده فيه حقل
+// بصمة. أي سطر على الشكل ده لازم يبقى على الشكل الموثّق بالظبط؛ غير كده بيتحسب سطر
+// تالف ويرفض الفحص كله (fail-closed). التضييق على `certificate`/`public key` بيخلي
+// تحذيرات `apksigner` العامة (زي تحذيرات توقيع الـJAR) ماترفضش الفحص من غير سبب.
+const DIGEST_TEXT = /digest/i;
+const CERTIFICATE_TEXT = /certificate|public key/i;
+
+// المسافة الأفقية الوحيدة المقبولة في الفحص كله: مسافة أو تاب. نفس القاعدة في اسم
+// الموقّع، وبين الحقول، وفي سطر العدّاد — فسطر فيه مسافة تانية (زي الـvertical tab)
+// بيرفض في كل الحالات بدل ما يعدّي في حالة ويتجاهل في التانية.
+const HORIZONTAL = '[ \\t]';
+
+// أسماء الموقّعين الموثّقين بالظبط:
+//   - الشكل القديم: `Signer #1` و `Signer (minSdkVersion=…, maxSdkVersion=…)`.
+//   - شكل أدوات البناء 37: `V2 Signer:`، `V3.0 Signer:`، `V3.1 Signer:`،
+//     `V3.2 Hybrid Classical Signer:`، `V3.2 Hybrid PQC Signer:`.
+//   - شهادة source stamp: `Source Stamp Signer:` (وبالنقطتين وبدونها) — دي شهادة
+//     Google مش توقيع التطبيق، فحقلاتها بتتقفل من غير ما تتحسب بصمة توقيع.
+const LEGACY_SIGNER_LABEL_SOURCES = [
+  'Signer #[0-9]+',
+  'Signer \\(minSdkVersion=[0-9]+(?:, maxSdkVersion=[0-9]+)?\\)',
+];
+const SCHEME_SIGNER_LABEL_SOURCES = [
+  'V[12] Signer:',
+  'V3(?:[.][01])? Signer:',
+  'V3[.]2 Hybrid (?:Classical|PQC) Signer:',
+];
+const SOURCE_STAMP_LABEL_SOURCE = 'Source Stamp Signer:?';
+const LABEL_SOURCE = `(?:${[
+  ...LEGACY_SIGNER_LABEL_SOURCES,
+  ...SCHEME_SIGNER_LABEL_SOURCES,
+  SOURCE_STAMP_LABEL_SOURCE,
+].join('|')})`;
+const LEGACY_SIGNER_LABEL = new RegExp(`^(?:${LEGACY_SIGNER_LABEL_SOURCES.join('|')})$`, 'i');
+const SOURCE_STAMP_LABEL = new RegExp(`^${SOURCE_STAMP_LABEL_SOURCE}$`, 'i');
+
+/**
+ * يبني نمط قيمة البصمة: hex بطول الخوارزمية، أو نفس الـhex مقسّم بنقطتين (الشكل القديم).
+ *
+ * @param {number} length طول البصمة بالـhex
+ * @returns {string} مصدر نمط القيمة
+ */
+function hexValue(length) {
+  return `(?:[0-9A-Fa-f]{${length}}|[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){${length / 2 - 1}})`;
+}
+const SHA_256_VALUE = hexValue(64);
+const SHA_1_VALUE = hexValue(40);
+const MD5_VALUE = hexValue(32);
+
+// الحقول الموثّقة جوه سطر الشهادة. `certificate SHA-256 digest` هو الدليل الوحيد على
+// توقيع التطبيق؛ الباقي بيانات مرافقة: بصمات SHA-1/MD5، الـDN، خوارزمية المفتاح وحجمه،
+// وبصمات المفتاح العام (دي بصمة المفتاح مش بصمة الشهادة). أي اسم خوارزمية تاني
+// (`SHA256` أو `SHA 256`) مش موثّق، فالسطر بيرفض بدل ما يتحسب `SHA-256` بالتصحيح.
+const DOCUMENTED_ROWS = [
+  { kind: 'evidence', source: `certificate SHA-256 digest:${HORIZONTAL}*(${SHA_256_VALUE})` },
+  { kind: 'ancillary', source: `certificate SHA-1 digest:${HORIZONTAL}*(${SHA_1_VALUE})` },
+  { kind: 'ancillary', source: `certificate MD5 digest:${HORIZONTAL}*(${MD5_VALUE})` },
+  { kind: 'ancillary', source: `public key SHA-256 digest:${HORIZONTAL}*(${SHA_256_VALUE})` },
+  { kind: 'ancillary', source: `public key SHA-1 digest:${HORIZONTAL}*(${SHA_1_VALUE})` },
+  { kind: 'ancillary', source: `public key MD5 digest:${HORIZONTAL}*(${MD5_VALUE})` },
+  { kind: 'ancillary', source: `certificate DN:${HORIZONTAL}*([^\\n]+)` },
+  { kind: 'ancillary', source: `key algorithm:${HORIZONTAL}*([A-Za-z0-9-]+)` },
+  { kind: 'ancillary', source: `key size \\(bits\\):${HORIZONTAL}*([0-9]+)` },
+].map((row) => ({
+  ...row,
+  pattern: new RegExp(
+    `^${HORIZONTAL}*(${LABEL_SOURCE})${HORIZONTAL}+${row.source}${HORIZONTAL}*$`,
+    'i',
+  ),
+}));
+
+// سطر العدّاد: `Number of signers: 1` بس. أي قيمة تانية مش مقروءة، فالفحص بيرفض بدل ما
+// يعدّي على عدّاد ناقص أو غلط.
+const DECLARED_SIGNER_COUNT = new RegExp(
+  `^${HORIZONTAL}*Number of signers:${HORIZONTAL}*([0-9]+)${HORIZONTAL}*$`,
+  'i',
+);
+const DECLARED_SIGNER_COUNT_PREFIX = new RegExp(`^${HORIZONTAL}*Number of signers:`, 'i');
+const NUMBERED_SIGNER = new RegExp(`^${HORIZONTAL}*Signer #([0-9]+)\\b`, 'i');
 const HEX_64 = /^[0-9A-F]{64}$/;
-// سطر الشهادة: `certificate` وبعدها اسم الخوارزمية وبعدها `digest:`. الفاصل بين الحقول
-// مسافة أو تاب، لأن `apksigner` بيطبع نفس السطر بالشكلين: `V2 Signer: certificate
-// SHA-256 digest: …` و`V2 Signer:\tcertificate SHA-256 digest:\t…`. الفحص القديم كان
-// بيسيب الشكل التاب مش مقروء خالص، فبصمة مغلقة كانت بتعدي من غير ما تتحسب أصلاً.
-const CERT_DIGEST_FIELD = /(^|[ \t])(certificate[ \t]+([^\s:]+)[ \t]+digest:)/i;
-// خوارزميات تانية بتطلع مع نفس الشهادة (SHA-1 وMD5): السطر سليم، بس مش بصمة توقيع
-// التطبيق، فبيتقفل من غير ما يتحسب تالف. أي خوارزمية غير معروفة بتتقفل الفحص كله.
-const OTHER_CERTIFICATE_DIGESTS = new Set(['sha1', 'md5']);
-// حدود السطر واحدة في الفحص كله (CRLF أو LF أو CR)، فمفيش regex بيمتد على أكتر من سطر
-// — كان تربيعي على نص فاضي — ولا سطر بيتحسب مرتين بحدود مختلفة.
-const LINE_BOUNDARY = /\r\n|\n|\r/;
-const DECLARED_SIGNER_COUNT = /^[ \t]*Number of signers:[ \t]*(.*)$/i;
-const NUMBERED_SIGNER = /^[ \t]*Signer #([0-9]+)\b/i;
 const MAX_DIAGNOSTIC_LINES = 200;
 const MAX_LINE_LENGTH = 200;
 
@@ -60,19 +129,36 @@ function splitLines(output) {
 }
 
 /**
- * يقرا اسم الموقّع اللي في أول سطر الشهادة، ويرجّع `null` لما السطر بيقول عن حقل تاني
- * (DN أو WARNING) أو عن شهادة الـsource stamp.
+ * هل النص ده فيه حقل بصمة شكله موثّق؟ السطر (أو قيمة الحقل) اللي فيه كلمة `digest`
+ * مع `certificate` أو `public key` شكله حقل بصمة، فلازم يبقى على الشكل الموثّق بالظبط.
+ *
+ * @param {string} text النص
+ * @returns {boolean} هل فيه حقل بصمة
+ */
+function looksLikeDigestField(text) {
+  return DIGEST_TEXT.test(text) && CERTIFICATE_TEXT.test(text);
+}
+
+/**
+ * يحدّد سطر الشهادة: بصمة توقيع موثّقة، بيانات مرافقة موثّقة، أو سطر مش معروف.
  *
  * @param {string} line سطر مخرجات apksigner
- * @param {RegExpExecArray} field نتيجة مطابقة `CERT_DIGEST_FIELD` في السطر ده
- * @returns {string | null} اسم الموقّع، أو `null` لو السطر مش عن توقيع التطبيق
+ * @returns {{ kind: 'evidence' | 'ancillary' | 'unknown', label: string, value: string }} تصنيف السطر
  */
-function readSignerLabel(line, field) {
-  const label = line.slice(0, field.index + field[1].length).trim();
-  // النقطتين جوه الاسم بتدل على حقل تاني زي DN أو WARNING.
-  if (label.includes(':') && !/^[^:]*:$/.test(label)) return null;
-  if (SOURCE_STAMP_LABEL.test(label)) return null;
-  return label;
+function classifyRow(line) {
+  for (const row of DOCUMENTED_ROWS) {
+    const match = row.pattern.exec(line);
+    if (match === null) continue;
+    const label = match[1];
+    const value = match[2] ?? '';
+    // شهادة source stamp شهادة Google مش توقيع التطبيق، فحقلاتها مرافقة.
+    if (SOURCE_STAMP_LABEL.test(label)) return { kind: 'ancillary', label, value };
+    // القيمة لازم ما تحتويش نص بصمة: سطر زي `certificate DN: CN=certificate SHA-256
+    // digest: …` فيه بصمة مش موثّقة، فبترفض بدل ما يتجاهل.
+    if (looksLikeDigestField(value)) return { kind: 'unknown', label, value };
+    return { kind: row.kind, label, value };
+  }
+  return { kind: 'unknown', label: '', value: '' };
 }
 
 /**
@@ -96,28 +182,17 @@ function parseSignerDigestLines(lines) {
   let malformed = 0;
   let requiresCount = false;
   for (const line of lines) {
-    const field = CERT_DIGEST_FIELD.exec(line);
-    if (!field) continue;
-    const label = readSignerLabel(line, field);
-    if (label === null) continue;
-    const algorithm = field[3].toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (algorithm !== 'sha256') {
-      // خوارزمية معروفة تانية (SHA-1/MD5): سطر سليم بس مش بصمة توقيع التطبيق، وأي
-      // خوارزمية مش معروفة بتتقفل الفحص.
-      if (!OTHER_CERTIFICATE_DIGESTS.has(algorithm)) malformed += 1;
+    // السطر اللي مفيهوش حقل بصمة (خلاصة التحقق، سطر العدّاد، سطر DN نضيف) مش بيقدّم دليل.
+    if (!looksLikeDigestField(line)) continue;
+    const row = classifyRow(line);
+    if (row.kind === 'unknown') {
+      malformed += 1;
       continue;
     }
-    if (!LEGACY_LABEL.test(label)) {
-      requiresCount = true;
-      if (!SCHEME_LABEL.test(label)) {
-        malformed += 1;
-        continue;
-      }
-    }
-    const value = line.slice(field.index + field[1].length + field[2].length).trim();
-    const digest = canonicalDigest(value);
-    if (!/\s/.test(value) && HEX_64.test(digest)) digests.push(digest);
-    else malformed += 1;
+    if (row.kind === 'ancillary') continue;
+    digests.push(canonicalDigest(row.value));
+    // أسماء المخططات الجديدة مش بترقّم التوقيعات، فتحتاج عدّاد معلن واحد صريح.
+    if (!LEGACY_SIGNER_LABEL.test(row.label)) requiresCount = true;
   }
   return { digests, malformed, requiresCount };
 }
@@ -170,9 +245,9 @@ function diagnosticLinesFrom(lines) {
 }
 
 /**
- * أسماء المخططات الجديدة بتحتاج عدّاد واحد صريح `Number of signers: 1`.
- * الصيغة القديمة ممكن تغفل العدّاد، لكن أي عدّاد أو رقم موقّع غير واحد يترفض.
- * القراءة سطر سطر: الـregex الممدود على النص كله كان تربيعي على مخرجات فاضية.
+ * بيتأكد إن `apksigner`.report توقيع واحد بس: عدّاد معلن `Number of signers: 1` أو
+ * ترقيم التوقيعات القديم `Signer #1`. أي عدّاد تاني أو ترقيم أكبر من واحد = رفض.
+ * أسماء المخططات الجديدة محتاجة عدّاد صريح واحد بالظبط، وسطر عدّاد مش مقروء رفض.
  *
  * @param {string[]} lines سطور مخرجات apksigner
  * @param {boolean} requiresCount هل صيغة البصمة بتحتاج عدّاد صريح
@@ -183,13 +258,62 @@ function reportsSingleSigner(lines, requiresCount) {
   const signerNumbers = new Set();
   for (const line of lines) {
     const declared = DECLARED_SIGNER_COUNT.exec(line);
-    if (declared) declaredCounts.push(declared[1].trim());
+    if (declared) declaredCounts.push(declared[1]);
+    else if (DECLARED_SIGNER_COUNT_PREFIX.test(line)) return false;
     const numbered = NUMBERED_SIGNER.exec(line);
     if (numbered) signerNumbers.add(numbered[1]);
   }
   if (requiresCount && declaredCounts.length !== 1) return false;
   if (declaredCounts.some((count) => count !== '1')) return false;
   return [...signerNumbers].every((number) => number === '1');
+}
+
+/**
+ * نتيجة الفشل لما مفيش بصمة توقيع في المخرجات: ناقصة أو سطر تالف.
+ *
+ * @param {number} malformed عدد السطور التالفة
+ * @param {string[]} diagnostic سطور التشخيص
+ * @returns {{ code: number, message: string, diagnostic: string[] }} النتيجة
+ */
+function missingDigestFailure(malformed, diagnostic) {
+  const why = malformed > 0 ? 'an unparsable' : 'a missing';
+  return {
+    code: 1,
+    message: `the apksigner output has ${why} signer certificate SHA-256 digest (apksigner output format or verification problem, not a certificate mismatch)`,
+    diagnostic,
+  };
+}
+
+/**
+ * نتيجة الفشل لما المخرجات فيها أكتر من شهادة، أو فيها سطر تالف جنب شهادة سليمة.
+ *
+ * @param {number} distinctCount عدد الشهادات المختلفة
+ * @param {number} malformed عدد السطور التالفة
+ * @param {string[]} diagnostic سطور التشخيص
+ * @returns {{ code: number, message: string, diagnostic: string[] }} النتيجة
+ */
+function distinctCertificatesFailure(distinctCount, malformed, diagnostic) {
+  return {
+    code: 1,
+    message: `expected exactly one signer certificate, found ${distinctCount} distinct (${malformed} unparsable)`,
+    diagnostic,
+  };
+}
+
+/**
+ * نتيجة الفشل لما الشهادة المعروضة مش هي المعتمدة.
+ *
+ * @param {string} apkDigest بصمة الـAPK
+ * @param {string} expectedDigest بصمة المفتاح المعتمد
+ * @param {string[]} diagnostic سطور التشخيص
+ * @returns {{ code: number, message: string, diagnostic: string[] }} النتيجة
+ */
+function fingerprintMismatchFailure(apkDigest, expectedDigest, diagnostic) {
+  return {
+    code: 1,
+    message: `signer certificate mismatch: apk=${apkDigest} keystore=${expectedDigest}`,
+    diagnostic,
+  };
 }
 
 /**
@@ -214,29 +338,12 @@ export function checkApkSigner(output, expected) {
   if (!reportsSingleSigner(lines, requiresCount)) {
     return { code: 1, message: 'apksigner did not report a single signer', diagnostic };
   }
-  if (digests.length === 0) {
-    const why = malformed > 0 ? 'unparsable' : 'missing';
-    return {
-      code: 1,
-      message: `the apksigner output has a ${why} signer certificate SHA-256 digest (apksigner output format or verification problem, not a certificate mismatch)`,
-      diagnostic,
-    };
-  }
+  if (digests.length === 0) return missingDigestFailure(malformed, diagnostic);
   const distinct = [...new Set(digests)];
   if (distinct.length !== 1 || malformed > 0) {
-    return {
-      code: 1,
-      message: `expected exactly one signer certificate, found ${distinct.length} distinct (${malformed} unparsable)`,
-      diagnostic,
-    };
+    return distinctCertificatesFailure(distinct.length, malformed, diagnostic);
   }
-  if (distinct[0] !== want) {
-    return {
-      code: 1,
-      message: `signer certificate mismatch: apk=${distinct[0]} keystore=${want}`,
-      diagnostic,
-    };
-  }
+  if (distinct[0] !== want) return fingerprintMismatchFailure(distinct[0], want, diagnostic);
   return {
     code: 0,
     apkDigest: distinct[0],
