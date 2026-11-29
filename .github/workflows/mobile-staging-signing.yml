@@ -200,6 +200,19 @@ jobs:
           sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           apksigner="$(printf '%s\n' "$sdk"/build-tools/*/apksigner | sort -V | tail -n 1)"
           aapt2="$(printf '%s\n' "$sdk"/build-tools/*/aapt2 | sort -V | tail -n 1)"
+          if [ ! -x "$apksigner" ]; then
+            echo "::error::no apksigner was found under $sdk/build-tools"
+            exit 1
+          fi
+          # النسخة المختارة من أدوات البناء بتتطبع في اللوج: شكل مخرجات `apksigner` بيختلف
+          # بين الإصدارات (سطر الشهادة بقى `V2 Signer:` من build-tools 37 بدل `Signer #1`)،
+          # فبدون السطر ده مفيش دليل على الأداة اللي اشتغلت فعلاً وقت الفشل.
+          build_tools_dir="$(dirname "$apksigner")"
+          build_tools_version="$(basename "$build_tools_dir")"
+          build_tools_revision="$(sed -n 's/^Pkg\.Revision=//p' "$build_tools_dir/source.properties" 2>/dev/null || true)"
+          echo "build-tools version: $build_tools_version (Pkg.Revision=${build_tools_revision:-unknown})"
+          echo "apksigner path: $apksigner"
+          "$apksigner" version 2>&1 | sed 's/^/apksigner version: /' || true
           shopt -s nullglob
           apks=(apps/business/android/app/build/outputs/apk/*/release/*.apk)
           shopt -u nullglob
@@ -215,11 +228,12 @@ jobs:
             exit 1
           fi
           # مخرجات apksigner بتتحفظ كاملة وتتفحص في سكربت مختبَر: الفحص بيفرّق بين بصمة ناقصة
-          # أو مش مقروءة وبين اختلاف فعلي، وبيطبع السطور العامة بس (مفيش سر في المخرجات).
+          # أو مش مقروءة وبين اختلاف فعلي، وبيطبع كل سطور المخرجات العامة (مفيش سر في المخرجات)
+          # بعد إزالة محارف التحكّم عشان التشخيص يبقى كامل حتى لو الأداة غيّرت شكل سطورها.
           signer_log="$RUNNER_TEMP/apksigner.txt"
           if ! "$apksigner" verify -v --print-certs "$apk" > "$signer_log" 2>&1; then
             echo "::error::apksigner verify failed on $apk"
-            sed -n '1,20p' "$signer_log" | tr -d '\r' | cut -c1-200 | sed 's/^/apksigner: /'
+            node scripts/staging/staging-apk-signer.mjs dump < "$signer_log"
             exit 1
           fi
           apk_sha="$(node scripts/staging/staging-apk-signer.mjs check "${KEYSTORE_SHA:-}" < "$signer_log")" || {

@@ -40,9 +40,17 @@ const isCompletion = (line: Record<string, unknown>, requestId: string): boolean
 
 /** Exclude only the verified metadata values at their expected top-level keys. */
 export function scanLogWindow({ lines, requestId, identityIds, secrets }: LogWindow) {
+  const logs = parseLogs(lines);
+  const leakedLines = findLeaks(logs.records, new Set([requestId]), identityIds, secrets);
+  if (!logs.records.some(({ record }) => isCompletion(record, requestId))) {
+    logs.problems.push('the window has no completion line for the request');
+  }
+  return { leakedLines, problems: logs.problems };
+}
+
+function parseLogs(lines: readonly string[]) {
   const problems: string[] = [];
-  const leakedLines: number[] = [];
-  let completed = false;
+  const records: { line: number; record: Record<string, unknown> }[] = [];
   lines.forEach((line, index) => {
     const parsed = parseLine(line);
     if (parsed === undefined) {
@@ -54,22 +62,71 @@ export function scanLogWindow({ lines, requestId, identityIds, secrets }: LogWin
       problems.push(`log line ${index + 1} contains duplicate fields`);
       return;
     }
-    completed ||= isCompletion(parsed, requestId);
-    const inspectable = Object.fromEntries(
-      Object.entries(parsed).map(([key, value]) => {
-        const trusted =
-          typeof value === 'string' &&
-          (((key === 'reqId' || key === 'request_id') && value === requestId) ||
-            (Object.hasOwn(identityIds, key) && identityIds[key]?.includes(value)));
-        return [key, trusted ? null : value];
-      }),
-    );
-    const text = JSON.stringify(inspectable);
-    if (secrets.some((secret) => text.includes(secret))) leakedLines.push(index + 1);
+    records.push({ line: index + 1, record: parsed });
   });
+  return { problems, records };
+}
 
-  if (!completed) problems.push('the window has no completion line for the request');
-  return { leakedLines, problems };
+function withoutCompletionDuration(
+  record: Record<string, unknown>,
+  requestIds: ReadonlySet<string>,
+): Record<string, unknown> {
+  const id = record['request_id'];
+  if (
+    typeof id !== 'string' ||
+    !requestIds.has(id) ||
+    !isCompletion(record, id) ||
+    (record['reqId'] !== undefined && record['reqId'] !== id)
+  ) {
+    return record;
+  }
+  const http = record['http'];
+  if (typeof http === 'object' && http !== null && 'ms' in http && typeof http.ms === 'number') {
+    return { ...record, http: { ...http, ms: null } };
+  }
+  return record;
+}
+
+function findLeaks(
+  records: ReturnType<typeof parseLogs>['records'],
+  requestIds: ReadonlySet<string>,
+  identityIds: LogWindow['identityIds'],
+  secrets: LogWindow['secrets'],
+) {
+  return records.flatMap(({ line, record }) => {
+    const inspectable = { ...withoutCompletionDuration(record, requestIds) };
+    for (const [key, value] of Object.entries(record)) {
+      if (
+        typeof value === 'string' &&
+        (((key === 'reqId' || key === 'request_id') && requestIds.has(value)) ||
+          (Object.hasOwn(identityIds, key) && identityIds[key]?.includes(value)))
+      ) {
+        inspectable[key] = null;
+      }
+    }
+    const text = JSON.stringify(inspectable);
+    return secrets.some((secret) => text.includes(secret)) ? [line] : [];
+  });
+}
+
+/** Fixture requests use generated UUIDs; completion records identify IDs and numeric durations. */
+export function scanFixtureLogs({ lines, identityIds, secrets }: Omit<LogWindow, 'requestId'>) {
+  const { records, problems } = parseLogs(lines);
+  const requestIds = new Set<string>();
+  for (const { record } of records) {
+    const id = record['request_id'];
+    if (
+      typeof id !== 'string' ||
+      !UUID_V7.test(id) ||
+      !isCompletion(record, id) ||
+      (record['reqId'] !== undefined && record['reqId'] !== id)
+    ) {
+      continue;
+    }
+    requestIds.add(id);
+  }
+  if (requestIds.size === 0) problems.push('the fixture has no request completion line');
+  return { problems, leakedLines: findLeaks(records, requestIds, identityIds, secrets) };
 }
 
 type RequestScan = Omit<LogWindow, 'lines'> & {

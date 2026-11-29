@@ -1,22 +1,67 @@
 // فحص مخرجات توقيع الـAPK على نصوص تركيبية (#1398، O-6) — `node --test`. مفيش مفتاح ولا APK
 // حقيقي: البصمات أدناه قيم وهمية عامة.
+//
+// ملاحظة على الشكل (#1398، O-6): `apksigner` غيّر شكل سطر الشهادة بين إصدارات أدوات
+// البناء. `build-tools 35.0.1` بيطبع `Signer #1 certificate SHA-256 digest: …`، و
+// `build-tools 37.0.0` بيطبع `V2 Signer: certificate SHA-256 digest: …`.
+// أول تسعة أسطر تحت ثابتة verbatim من لوج شغلانة `main` (46279946011 / job 141399607421)،
+// سطر SHA-256 أدناه من `apksigner verify -v --print-certs --max-sdk-version 27 F-Droid.apk`.
+// SHA-256 للـ APK العام: DAC55A0D17B1EDF7E7286B48CFBD70C7C52FBB32A00AF062C68830A437C47959
+// SHA-256 لـ apksigner.jar: 2DEFAD215D7FF52968A409CDE528CDAEF7918B115E276B8E3378CA7A178E4180
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalDigest, checkApkSigner, parseSignerDigests } from './staging-apk-signer.mjs';
+import {
+  canonicalDigest,
+  checkApkSigner,
+  diagnosticLines,
+  parseSignerDigests,
+} from './staging-apk-signer.mjs';
 
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const WORKFLOW = join(
-  resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'),
+  resolve(SCRIPT_DIR, '..', '..'),
   '.github',
   'workflows',
   'mobile-staging-signing.yml',
 );
+const SCRIPT = join(SCRIPT_DIR, 'staging-apk-signer.mjs');
 const KEY = 'AB'.repeat(32);
 const OTHER = 'CD'.repeat(32);
 const lower = (hex) => hex.toLowerCase();
+
+// أول تسعة أسطر من مخرجات `apksigner` 37.0.0 verbatim: خلاصة التحقق بتقول إن النسخة موقّعة
+// بمخطط v2 بس وبتوقيع واحد، ومفيهاش أي سطر شهادة — وده بالظبط اللي شفته الشغلانة.
+const V2_ONLY_SUMMARY = `Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): false
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v3.2 scheme (APK Signature Scheme v3.2): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+`;
+
+test('Build Tools 37 reads the captured public APK certificate digest', () => {
+  const digest = '43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab';
+  const output = `${V2_ONLY_SUMMARY}V2 Signer: certificate SHA-256 digest: ${digest}\n`;
+  assert.equal(checkApkSigner(output, digest).apkDigest, digest.toUpperCase());
+});
+
+// سطور الشهادة بالشكل الحقيقي لأداة 37.0.0: اسم المخطط قبل كل سطر. اسم الـDN والبصمات
+// التانية هنا وهمية (الشكل هو المطلوب في الفحص، مش القيمة).
+const v2SignerLines = (digest) => `V2 Signer: certificate DN: CN=staging test certificate
+V2 Signer: certificate SHA-256 digest: ${digest}
+V2 Signer: certificate SHA-1 digest: ${'EF'.repeat(20)}
+V2 Signer: certificate MD5 digest: ${'CD'.repeat(16)}
+V2 Signer: key algorithm: RSA
+V2 Signer: key size (bits): 2048
+`;
 
 test('plain Signer #1 output matches (lowercase digest, no colons)', () => {
   const out = `Verifies\nVerified using v2 scheme (APK Signature Scheme v2): true\nNumber of signers: 1\nSigner #1 certificate DN: CN=x\nSigner #1 certificate SHA-256 digest: ${lower(KEY)}\n`;
@@ -31,12 +76,79 @@ test('the SDK-range signer label and colon-separated digests are understood', ()
   assert.equal(checkApkSigner(out, lower(KEY)).code, 0);
 });
 
+test('the real build-tools 37 v2-only output is understood', () => {
+  const result = checkApkSigner(V2_ONLY_SUMMARY + v2SignerLines(lower(KEY)), KEY);
+  assert.equal(result.code, 0);
+  assert.equal(result.apkDigest, KEY);
+});
+
+test('the scheme-prefixed signer labels of build-tools 37 are understood', () => {
+  for (const label of [
+    'V2 Signer:',
+    'V3.0 Signer:',
+    'V3.1 Signer:',
+    'V3.2 Hybrid Classical Signer:',
+    'V3.2 Hybrid PQC Signer:',
+  ]) {
+    const out = `${V2_ONLY_SUMMARY}${label} certificate SHA-256 digest: ${lower(KEY)}\n`;
+    assert.equal(checkApkSigner(out, KEY).code, 0, `${label} should be understood`);
+  }
+});
+
+// `apksigner` بيفصل حقول سطر الشهادة بتبويب في بعض الإصدارات، والفحص القديم كان
+// بيسيب السطر التاب مش مقروء خالص: بصمة مغلقة كانت بتعدي من غير ما تتحسب.
+test('a tab-delimited signer certificate row is read as the signer digest', () => {
+  const out = `${V2_ONLY_SUMMARY}V2 Signer:\tcertificate SHA-256 digest:\t${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 0);
+  assert.equal(result.apkDigest, KEY);
+});
+
+test('a tab-delimited conflicting digest is refused next to the approved one', () => {
+  const out = `${V2_ONLY_SUMMARY}V2 Signer:\tcertificate SHA-256 digest:\t${OTHER}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /expected exactly one signer certificate, found 2 distinct/);
+});
+
+test('a large blank apksigner output is refused quickly', () => {
+  const output = '\n'.repeat(80000);
+  const startedAt = process.hrtime.bigint();
+  const result = checkApkSigner(output, KEY);
+  const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+  assert.equal(result.code, 1);
+  assert.match(result.message, /missing signer certificate/);
+  assert.ok(elapsedMs < 5000, `checking 80000 blank lines took ${elapsedMs.toFixed(0)}ms`);
+});
+
+test('the source stamp certificate is not the APK signer', () => {
+  const out = `${V2_ONLY_SUMMARY}Source Stamp Signer: certificate SHA-256 digest: ${OTHER}\n${v2SignerLines(KEY)}`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 0);
+  assert.equal(result.apkDigest, KEY);
+  assert.equal(
+    checkApkSigner(out.replace('Source Stamp Signer:', 'Source Stamp Signer'), KEY).code,
+    0,
+  );
+});
+
+test('scheme-prefixed digests require a known label and one declared signer', () => {
+  const digestLine = `V2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  for (const output of [digestLine, `Number of signers: 2\n${digestLine}`]) {
+    assert.match(checkApkSigner(output, KEY).message, /did not report a single signer/);
+  }
+  const unknown = `Undocumented Signer: certificate SHA-256 digest: ${KEY}\n`;
+  assert.equal(checkApkSigner(V2_ONLY_SUMMARY + digestLine + unknown, KEY).code, 1);
+  const qualified = `V3.2 (SDK 37) Signer: certificate SHA-256 digest: ${OTHER}\n`;
+  assert.equal(checkApkSigner(V2_ONLY_SUMMARY + digestLine + qualified, KEY).code, 1);
+});
+
 test('a missing digest is reported as missing, not as a mismatch', () => {
   const result = checkApkSigner('Verifies\nNumber of signers: 1\nWARNING: x\n', KEY);
   assert.equal(result.code, 1);
   assert.match(result.message, /missing signer certificate SHA-256 digest/);
   assert.doesNotMatch(result.message, /signer certificate mismatch:/);
-  assert.ok(result.echo.some((line) => line.startsWith('WARNING')));
+  assert.ok(result.diagnostic.some((line) => line.startsWith('WARNING')));
 });
 
 test('an unparsable digest is reported as unparsable', () => {
@@ -57,6 +169,14 @@ test('more than one distinct signer fails; repeated identical digests count as o
   assert.match(checkApkSigner(two, KEY).message, /did not report a single signer/);
   const same = `Signer #1 certificate SHA-256 digest: ${KEY}\nSigner (minSdkVersion=24) certificate SHA-256 digest: ${KEY}\n`;
   assert.equal(checkApkSigner(same, KEY).code, 0);
+});
+
+test('two scheme signers with different certificates are refused', () => {
+  const two = `${V2_ONLY_SUMMARY}V2 Signer: certificate SHA-256 digest: ${KEY}\nV3.0 Signer: certificate SHA-256 digest: ${OTHER}\n`;
+  assert.match(
+    checkApkSigner(two, KEY).message,
+    /expected exactly one signer certificate, found 2 distinct/,
+  );
 });
 
 test('an empty or malformed expected keystore fingerprint never matches', () => {
@@ -82,12 +202,73 @@ test('certificate metadata cannot supply a digest line', () => {
   assert.match(checkApkSigner(metadata + digest, KEY).message, /signer certificate mismatch/);
 });
 
+test('the scheme-prefixed certificate metadata cannot supply a digest line either', () => {
+  const metadata = `V2 Signer: certificate DN: CN=certificate SHA-256 digest: ${KEY}\n`;
+  assert.match(checkApkSigner(metadata, KEY).message, /missing signer certificate/);
+});
+
 test('digest normalisation and parsing helpers', () => {
   assert.equal(canonicalDigest(' ab:cd '), 'ABCD');
   assert.deepEqual(parseSignerDigests(`x\nSigner #1 certificate SHA-256 digest: ${KEY}\n`), {
     digests: [KEY],
     malformed: 0,
+    requiresCount: false,
   });
+  assert.deepEqual(parseSignerDigests(`V2 Signer: certificate SHA-256 digest: ${KEY}\n`), {
+    digests: [KEY],
+    malformed: 0,
+    requiresCount: true,
+  });
+});
+
+test('the diagnostic shows every output line, including the scheme-prefixed signer lines', () => {
+  const output = V2_ONLY_SUMMARY + v2SignerLines(KEY);
+  const diagnostic = checkApkSigner(output, OTHER).diagnostic;
+  assert.equal(diagnostic.length, output.split('\n').length - 1);
+  assert.ok(diagnostic.includes('Number of signers: 1'));
+  assert.ok(diagnostic.includes(`V2 Signer: certificate SHA-256 digest: ${KEY}`));
+});
+
+test('the diagnostic neutralises control characters and cuts long lines', () => {
+  const lines = diagnosticLines('a\u001b[31mred\u0007b\n' + 'x'.repeat(500));
+  assert.equal(lines.length, 2);
+  // eslint-disable-next-line no-control-regex -- the assertion is that the control characters are gone
+  assert.ok(!/[\u0000-\u001f]/.test(lines[0]));
+  assert.match(lines[0], /\\x1b/);
+  assert.match(lines[0], /\\x07/);
+  assert.equal(lines[1].length, 200);
+});
+
+test('the diagnostic is bounded in the number of lines and says so', () => {
+  const lines = diagnosticLines(`${'line\n'.repeat(300)}`);
+  assert.equal(lines.length, 201);
+  assert.match(lines[200], /100 more line\(s\) were not shown/);
+});
+
+test('diagnostics escape workflow command markers and C1 control characters', () => {
+  assert.deepEqual(diagnosticLines('WARNING: ::error::message\u009b\n##[warning]message'), [
+    'WARNING: \\x3a:error\\x3a:message\\x9b',
+    '\\x23#[warning]message',
+  ]);
+});
+
+test('the diagnostic handles an empty output and the exact line limit', () => {
+  assert.deepEqual(diagnosticLines(''), []);
+  assert.equal(diagnosticLines('line\n'.repeat(200)).length, 200);
+});
+
+test('the dump mode prints every apksigner output line', () => {
+  const output = `${V2_ONLY_SUMMARY}${v2SignerLines(KEY)}`;
+  const run = spawnSync(process.execPath, [SCRIPT, 'dump'], { input: output, encoding: 'utf8' });
+  assert.equal(run.status, 0);
+  const echoed = run.stderr
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => line.replace(/^ {2}apksigner: /, ''));
+  assert.deepEqual(
+    echoed,
+    output.split('\n').filter((line) => line !== ''),
+  );
 });
 
 test('the workflow requires exactly one APK and delegates the signer check to the script', () => {
@@ -98,4 +279,14 @@ test('the workflow requires exactly one APK and delegates the signer check to th
   assert.match(workflow, /\$\{#apks\[@\]\}" -ne 1/);
   assert.match(workflow, /staging-apk-signer\.mjs check "\$\{KEYSTORE_SHA:-\}"/);
   assert.match(workflow, /apksigner" verify -v --print-certs/);
+});
+
+test('the workflow logs the selected build-tools version and dumps the whole apksigner output', () => {
+  const workflow = readFileSync(WORKFLOW, 'utf8')
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('#'))
+    .join('\n');
+  assert.match(workflow, /build-tools version: \$build_tools_version/);
+  assert.match(workflow, /Pkg\.Revision/);
+  assert.match(workflow, /staging-apk-signer\.mjs dump < "\$signer_log"/);
 });

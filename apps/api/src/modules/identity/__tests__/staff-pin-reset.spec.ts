@@ -10,7 +10,11 @@ import {
   staffAccessFixture,
   type Fixture,
 } from '../../../../test/staff-access.fixture.ts';
-import { requestIdOf, scanRequest } from '../../../../test/staff-access-log-assertions.ts';
+import {
+  requestIdOf,
+  scanFixtureLogs,
+  scanRequest,
+} from '../../../../test/staff-access-log-assertions.ts';
 import { origin, paired } from '../../../../test/staff-otp-harness.ts';
 import { createOtpCrypto } from '../../../../../../packages/auth/src/staff-otp/crypto.ts';
 import { createStaffOtpDatabase } from '../../../../../../packages/db/src/staff-otp-database.ts';
@@ -35,7 +39,12 @@ const keys = {
 const emailIdentity = createEmailIdentity('synthetic'.repeat(8), 'synthetic-h');
 const phoneIdentity = createPhoneIdentity('synthetic'.repeat(8), 'synthetic-h');
 const NEW_PIN = '5678';
+const GRANT_PIN = '1234';
 const jobs: { challengeId: string; attemptId: string }[] = [];
+const fixtureSecrets = new Set([GRANT_PIN, NEW_PIN]);
+const otherCompanyIds: string[] = [];
+const otherBranchIds: string[] = [];
+const otherUserIds: string[] = [];
 
 const ids = systemUuidV7();
 let f: Fixture;
@@ -94,33 +103,65 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await authDb?.close();
-  await f?.db.close();
-  await f?.h.close();
+  try {
+    for (const challengeId of new Set(jobs.map((job) => job.challengeId))) {
+      await codeOf(challengeId);
+    }
+  } finally {
+    await authDb?.close();
+    await f?.db.close();
+    await f?.h.close();
+  }
+  if (f === undefined) return;
+  const scan = scanFixtureLogs({
+    lines: f.logs.since(0),
+    identityIds: {
+      company_id: [...(f.identityIds['company_id'] ?? []), ...otherCompanyIds],
+      branch_id: [...(f.identityIds['branch_id'] ?? []), ...otherBranchIds],
+      user_id: [...(f.identityIds['user_id'] ?? []), ...otherUserIds],
+    },
+    secrets: [...fixtureSecrets],
+  });
+  expect(scan.problems).toEqual([]);
+  expect(scan.leakedLines).toEqual([]);
 });
 
 /** موظفة جديدة بدخول فعّال وإيميل استعادة مسجّل من مسار «إعطاء الدخول» نفسه. */
 async function staffWithEmail(email: string) {
+  fixtureSecrets.add(email);
+  fixtureSecrets.add(email.toLowerCase());
   employeeNumber += 1;
   const employee = await addEmployee(f, `Reset ${employeeNumber}`, f.salmiya, employeeNumber);
   const phone = nextPhone(f);
-  const granted = await grant(f, employee, phone, f.ownerCookie, { recovery_email: email });
+  const granted = await grant(f, employee, phone, f.ownerCookie, {
+    pin: GRANT_PIN,
+    recovery_email: email,
+  });
   expect(granted.status).toBe(200);
   const [record] = await f.h.owner`SELECT user_id FROM employee_staff_access
     WHERE employee_id=${employee}`;
-  return { employee, phone, userId: record?.['user_id'] as string, granted };
+  const userId = record?.['user_id'] as string;
+  otherUserIds.push(userId);
+  return { employee, phone, userId, granted };
 }
 
-const post = (path: string, payload: object) =>
-  f.h.app.inject({
+function post(path: string, payload: Record<string, unknown>, token = device.token) {
+  for (const key of ['pin', 'code']) {
+    const value = payload[key];
+    if (typeof value === 'string') fixtureSecrets.add(value);
+  }
+  return f.h.app.inject({
     method: 'POST',
     url: `/v1/devices/me/staff-pin/${path}`,
-    headers: { authorization: `Device ${device.token}`, origin },
-    payload: payload as Record<string, unknown>,
+    headers: { authorization: `Device ${token}`, origin },
+    payload,
   });
+}
 
-const requestCode = (identifier: string, channel: 'EMAIL' | 'WHATSAPP' = 'EMAIL') =>
-  post('otp/request', { channel, identifier, locale: 'en' });
+function requestCode(identifier: string, channel: 'EMAIL' | 'WHATSAPP' = 'EMAIL') {
+  if (channel === 'EMAIL') fixtureSecrets.add(identifier);
+  return post('otp/request', { channel, identifier, locale: 'en' });
+}
 const resetWith = (challengeId: string, code: string, pin = NEW_PIN) =>
   post('otp/reset', { challenge_id: challengeId, code, pin });
 
@@ -154,7 +195,9 @@ async function assertCleanAuthResponse(
 async function codeOf(challengeId: string): Promise<string> {
   const challenge = await authDb.find(challengeId);
   if (challenge === null) throw new Error('missing challenge');
-  return createOtpCrypto(keys).derive(challenge);
+  const code = createOtpCrypto(keys).derive(challenge);
+  fixtureSecrets.add(code);
+  return code;
 }
 
 describe('recovering the PIN with an email code', () => {
@@ -171,7 +214,9 @@ describe('recovering the PIN with an email code', () => {
     expect(JSON.stringify(audit)).not.toContain('example.test');
     employeeNumber += 1;
     const second = await addEmployee(f, `Dup ${employeeNumber}`, f.salmiya, employeeNumber);
+    fixtureSecrets.add('sara.DUP@example.test');
     const refused = await grant(f, second, nextPhone(f), f.ownerCookie, {
+      pin: GRANT_PIN,
       recovery_email: 'sara.DUP@example.test',
     });
     expect(refused.status).toBe(409);
@@ -257,6 +302,11 @@ async function otherCompanyDevice() {
   const otherCompany = await f.h.onboard(otherCookie, 'Other Company');
   const otherBusiness = ids.newId();
   const otherBranch = ids.newId();
+  const session = await f.h.auth.getSession(new Headers({ cookie: otherCookie }));
+  if (session === null) throw new Error('OTHER_OWNER_SESSION_MISSING');
+  otherCompanyIds.push(otherCompany);
+  otherBranchIds.push(otherBranch);
+  otherUserIds.push(session.userId);
   await f.h.owner`INSERT INTO businesses (company_id,id,name_en,vertical_type)
     VALUES (${otherCompany},${otherBusiness},'Other salon','salon')`;
   await f.h.owner`INSERT INTO branches (company_id,id,business_id,name_en)
@@ -297,12 +347,11 @@ describe('the answer never shows who exists', () => {
     const requested = (await requestCode('bound@example.test')).json() as { challenge_id: string };
     const code = await codeOf(requested.challenge_id);
     const other = await paired(f.h, f.ownerCookie, f.company, f.salmiya);
-    const wrong = await f.h.app.inject({
-      method: 'POST',
-      url: '/v1/devices/me/staff-pin/otp/reset',
-      headers: { authorization: `Device ${other.token}`, origin },
-      payload: { challenge_id: requested.challenge_id, code, pin: NEW_PIN },
-    });
+    const wrong = await post(
+      'otp/reset',
+      { challenge_id: requested.challenge_id, code, pin: NEW_PIN },
+      other.token,
+    );
     expect(wrong.statusCode).toBe(401);
     expect((await requestCode('not-an-email')).statusCode).toBe(400);
   });
@@ -314,6 +363,10 @@ describe('the channels do not depend on each other', () => {
     const whatsapp = await requestCode('+96551234999', 'WHATSAPP');
     expect(whatsapp.statusCode).toBe(503);
     expect((whatsapp.json() as { code: string }).code).toBe('OTP_UNAVAILABLE');
-    expect((await requestCode('channels@example.test')).statusCode).toBe(202);
+    const jobsBefore = jobs.length;
+    const email = await requestCode('channels@example.test');
+    expect(email.statusCode).toBe(202);
+    expect(jobs).toHaveLength(jobsBefore + 1);
+    expect(jobs.at(-1)?.challengeId).toBe((email.json() as { challenge_id: string }).challenge_id);
   });
 });
