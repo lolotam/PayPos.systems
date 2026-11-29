@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { scanLogWindow } from './staff-access-log-assertions.ts';
+import { scanLogWindow } from '../../../../test/staff-access-log-assertions.ts';
 
 const PIN = '8472';
 const REQUEST_ID = '01920000-8472-7000-8000-000000000001';
@@ -50,4 +50,14 @@ it('rejects a malformed line even when the request completion is present', () =>
   expect(scan([completion, 'incomplete JSON']).problems).toEqual([
     'log line 2 is not a JSON object',
   ]);
+});
+
+it('rejects duplicate fields, including metadata that would overwrite an earlier value', () => {
+  const overwritten = `{"reqId":"${PIN}","reqId":"${REQUEST_ID}","note":"quoted \\"key\\": value"}`;
+  const nested = `{"note":{"pin":"${PIN}","pin":"hidden"}}`;
+  expect(scan([completion, overwritten, nested]).problems).toEqual([
+    'log line 2 contains duplicate fields',
+    'log line 3 contains duplicate fields',
+  ]);
+  expect(scan([completion, JSON.stringify({ note: '"key": value' })]).problems).toEqual([]);
 });

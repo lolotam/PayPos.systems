@@ -15,6 +15,7 @@ import {
   staffAccessFixture,
   type Fixture,
 } from '../../../../test/staff-access.fixture.ts';
+import { requestIdOf, scanRequest } from '../../../../test/staff-access-log-assertions.ts';
 
 const SEALING_KEY = 'test-only-envelope-material'.padEnd(36, '0');
 const OWNER_EMAIL = 'staff-access-owner@example.test';
@@ -74,8 +75,6 @@ const assertSealedAndClean = async (f: Fixture, payload: unknown) => {
     .owner`SELECT action, before, after FROM audit_log WHERE company_id = ${f.company}`;
   expect(JSON.stringify(audits)).not.toContain(PIN);
   expect(JSON.stringify(audits)).not.toContain(RECOVERY_EMAIL);
-  expect(f.logs.text()).not.toContain(PIN);
-  expect(f.logs.text()).not.toContain(RECOVERY_EMAIL);
 };
 
 async function grantAndReadRecipients(f: Fixture, employeeId: string) {
@@ -84,6 +83,21 @@ async function grantAndReadRecipients(f: Fixture, employeeId: string) {
     .owner`SELECT payload FROM outbox WHERE event_type = 'StaffWelcomePinNoticeRequested' AND aggregate_id = ${employeeId}`;
   expect(rows).toHaveLength(1);
   return recipientsOf(rows[0]?.payload);
+}
+
+async function grantWithoutLoggedSecrets(f: Fixture, employeeId: string) {
+  const mark = f.logs.mark();
+  const response = await grant(f, employeeId, nextPhone(f));
+  expect(response.status).toBe(200);
+  const scan = await scanRequest({
+    source: f.logs,
+    mark,
+    requestId: requestIdOf(response),
+    identityIds: f.identityIds,
+    secrets: [PIN, RECOVERY_EMAIL],
+  });
+  expect(scan.problems).toEqual([]);
+  expect(scan.leakedLines).toEqual([]);
 }
 
 describe('the staff welcome email with a sealing key', () => {
@@ -99,7 +113,7 @@ describe('the staff welcome email with a sealing key', () => {
   it('writes one sealed notice for the manager and the employee, with no plaintext', async () => {
     const sara = await addEmployee(f, 'Sara', f.salmiya, 1);
     await f.h.owner`UPDATE employees SET recovery_email = ${RECOVERY_EMAIL} WHERE id = ${sara}`;
-    expect((await grant(f, sara, nextPhone(f))).status).toBe(200);
+    await grantWithoutLoggedSecrets(f, sara);
     const events = await noticeEvents(f);
     expect(events).toHaveLength(1);
     await assertSealedAndClean(f, events[0]?.payload);

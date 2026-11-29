@@ -19,7 +19,7 @@ import {
   PERMANENT_PIN,
   phoneChangeHelpers,
 } from './employee-staff-access-phone-change.fixture.ts';
-import { requestIdOf, scanRequest } from './staff-access-log-assertions.ts';
+import { requestIdOf, scanRequest } from '../../../../test/staff-access-log-assertions.ts';
 const ids = systemUuidV7();
 let f: Fixture;
 let gated: Fixture;
@@ -61,6 +61,7 @@ it.each(['inside', 'outside'])(
     expect(scan.problems, 'the request window is a complete record').toEqual([]);
     expect(scan.leakedLines, 'no phone or PIN in the request window').toEqual([]);
     expect(f.logs.text().includes(phone), 'Full phone is absent from logs').toBe(false);
+    expect(f.logs.text().includes(`"${pin}"`), 'PIN is absent from logs').toBe(false);
   },
 );
 

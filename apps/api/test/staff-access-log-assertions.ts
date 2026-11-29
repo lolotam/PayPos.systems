@@ -20,6 +20,21 @@ function parseLine(line: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
+function fieldCount(value: unknown): number {
+  if (Array.isArray(value))
+    return value.reduce<number>((count, item) => count + fieldCount(item), 0);
+  if (typeof value !== 'object' || value === null) return 0;
+  return Object.values(value).reduce<number>((count, item) => count + 1 + fieldCount(item), 0);
+}
+
+// For valid JSON, only an object key is a string token followed by a colon.
+function hasDuplicateFields(line: string, parsed: Record<string, unknown>): boolean {
+  const keyCount = [...line.matchAll(/"(?:[^"\\]|\\.)*"\s*:?/g)].filter(([token]) =>
+    token.endsWith(':'),
+  ).length;
+  return keyCount !== fieldCount(parsed);
+}
+
 const isCompletion = (line: Record<string, unknown>, requestId: string): boolean =>
   line['msg'] === COMPLETION && line['request_id'] === requestId;
 
@@ -35,6 +50,10 @@ export function scanLogWindow({ lines, requestId, identityIds, secrets }: LogWin
       return;
     }
 
+    if (hasDuplicateFields(line, parsed)) {
+      problems.push(`log line ${index + 1} contains duplicate fields`);
+      return;
+    }
     completed ||= isCompletion(parsed, requestId);
     const inspectable = Object.fromEntries(
       Object.entries(parsed).map(([key, value]) => {

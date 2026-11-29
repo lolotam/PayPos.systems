@@ -20,7 +20,7 @@ import {
   PERMANENT_PIN,
   phoneChangeHelpers,
 } from './employee-staff-access-phone-change.fixture.ts';
-import { requestIdOf, scanRequest } from './staff-access-log-assertions.ts';
+import { requestIdOf, scanRequest } from '../../../../test/staff-access-log-assertions.ts';
 
 const ids = systemUuidV7();
 let f: Fixture;
