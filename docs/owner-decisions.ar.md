@@ -3901,3 +3901,5 @@ so much beteer to creat this advisore for the project level so you and the manag
 - مدخلات الـbaseline بتتشال على قد ما كل ملف يتنقل.
 - `mark-statement-paid` مسار فلوس، فالتعديل بيروح للمنفّذ ومعاه اختبارات (PP-10.1، PP-283).
 - لازم يخلص قبل Phase 2 (PP-285).
+
+**تصحيح عدد (2026-11-30 01:40 الكويت):** الملفات اللي برّه الـuse cases في القايمة 15 مش 14: 9 ports، و3 persistence، و2 controllers، و`http/commission-input-errors.ts`. والمجموع 15 + 3 use cases = 18. السؤال قال «14» بالغلط. المجموعة المقصودة هي هي: كل الملفات المسمّاة فوق غير الـ3 use cases. القرار وأثره مااتغيّروش.
