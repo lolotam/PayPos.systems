@@ -164,7 +164,10 @@ it('DP-19 approver is performer sets approver_is_performer true and emits Discou
     expect(row2['approver_is_performer']).toBe(false);
 
     const events = await fetchOutboxEvents(f);
-    const decisionEvent = events.find((e) => (e['payload'] as Record<string, unknown>)?.['decided_by'] === f.performerUserId);
+    const decisionEvent = events.find((event) => {
+      const body = event['payload'] as { decided_by: string; proposals: Array<{ id: string }> };
+      return body.decided_by === f.performerUserId && body.proposals.some((proposal) => proposal.id === p1.id);
+    });
     expect(decisionEvent).toBeDefined();
     const payload = decisionEvent?.['payload'] as { decision_id: string; decided_at: string; proposals: Array<{ id: string }> };
     expect(payload.proposals).toHaveLength(1);
