@@ -8,7 +8,12 @@ import type { Tx } from '../with-tenant.ts';
 /** حجم الدفعة الافتراضي: أقصى عدد صفوف في معاملة واحدة. */
 const DEFAULT_BATCH_SIZE = 500;
 
-/** عدد محاولات الدفعة قبل الاستسلام: تصادم المفتاح الفريد ممكن، والدفعة ما بتتعلّقش للأبد. */
+/**
+ * عدد محاولات الدفعة قبل الاستسلام: تصادم المفتاح الفريد ممكن، والدفعة ما بتتعلّقش للأبد.
+ *
+ * نفس الرقم بيحدّ الجولات المتتالية المعادة جدولةً على مستوى الشركة: جولة ما كتبتش رقم واحد
+ * بتاخد ميزانية الشركة، والجولة اللي كتبت رقماً وتلزمت بتصفّرها.
+ */
 const MAX_BATCH_ATTEMPTS = 3;
 
 /**
@@ -63,8 +68,8 @@ export class EmployeeNumbersBatchAbandonedError extends Error {
 /**
  * عدّادات خطوة الترقيم دون أي اسم أو رقم: الشركات والصفوف المقروءة والمرقّمة والتي لم يتسع لها النطاق.
  *
- * `read` هو عدد الصفوف المختلفة اللي اتقرت، و`assigned` هو اللي رقّمناها. فالعلاقة مغلقة: كل صف اتقرا
- * اترقم أو اتحسم من غيرنا، والصف اللي اتقرا وما زال بلا رقم بيفضل محسوب لحد ما يتحسم.
+ * `read` هو عدد الصفوف المختلفة اللي اتقرت، و`assigned` هو عدد الصفوف اللي رقّمناها. فالعلاقة مغلقة:
+ * كل صف اتقرا اترقم أو اتحسم من غيرنا، والصف اللي اتقرا وما زال بلا رقم بيفضل محسوب لحد ما يتحسم.
  */
 export interface EmployeeNumbersCounts {
   readonly companies: number;
@@ -99,30 +104,36 @@ interface BatchCounts {
   readonly done: boolean;
 }
 
-/** علامة خاصة ترجع بها المحاولة عند سباق على صف سبق ترقيمه، حتى يتراجع الـ savepoint ويعيد قراءة الدفعة. */
-const SKIPPED_ROW_ROLLBACK = Symbol('employeeNumbersSkippedRow');
+/**
+ * علامة خاصة ترجع بها المحاولة عند سقوط مرشّح: إمّا اتحسم بين القراءة والقفل، وإمّا سبقت معاملة
+ * تانية ترقيمه بين التخطيط والتحديث. يتراجع الـ savepoint عند العلامة، فتتحرر أقفال صفوف الموظفين،
+ * وتُعاد قراءة المرشّحين بالترتيب قبل أي إسناد.
+ */
+const CANDIDATE_RESOLVED = Symbol('employeeNumbersCandidateResolved');
 
-/** نتيجة محاولة واحدة: إسناد ناجح، أو صف سبق ترقيمه في الدفعة، أو تصادم مفتاح فريد يستوجب إعادة القراءة والتخطيط. */
+/** نتيجة محاولة واحدة: إسناد ناجح، أو مرشّح سبق ترقيمه في الدفعة، أو تصادم مفتاح فريد يستوجب إعادة القراءة والتخطيط. */
 type BatchAttempt =
   | { readonly kind: 'assigned'; readonly rows: readonly AssignedRow[] }
   | { readonly kind: 'skipped' }
   | { readonly kind: 'conflict'; readonly error: unknown }
   | { readonly kind: 'exhausted'; readonly exhausted: number };
 
-/** نتيجة تخطيط الدفعة: أرقام مخططة، أو دليل أن النطاق امتلأ، أو أن الصف المرشّح اتحسم من غيرنا. */
+/** نتيجة تخطيط الدفعة: أرقام مخططة، أو دليل أن النطاق امتلأ. */
 type PlanResult =
   | { readonly kind: 'plan'; readonly assignments: readonly Assignment[] }
-  | { readonly kind: 'exhausted'; readonly exhausted: number }
-  | { readonly kind: 'resolved' };
+  | { readonly kind: 'exhausted'; readonly exhausted: number };
+
+/** حالة الشركة قبل الرفض القابل لإعادة التشغيل: خلصت، ولا النطاق امتلأ، ولا لسه فيها شغل. */
+type CompanyState = 'done' | 'exhausted' | 'work';
 
 /**
  * يرقّم الموظفين الذين بلا رقم وظيفي داخل كل شركة بالترتيب: تاريخ التعيين ثم وقت الإنشاء ثم المعرف، والمحذوفون
  * منطقياً داخلون (قرارا المالك EN-Q1 وEN-Q7). كل شركة تعمل داخل withTenant على pospay_app، ويقفل صف العدّاد
  * قبل أي إسناد. لا تُعاد كتابة رقم موجود، فالإعادة آمنة. العدّاد لا يتحرك للخلف ولا يتأثر برقم كُتب بالإيد.
  * العدّاد يتحرك من الصفوف التي غُيّرت فعلاً فقط، فصفّ رقمته معاملة أخرى لا يستهلك رقماً من العدّاد، ولا يقطع
- * النطاق قبل أوانه. تصادم المفتاح الفريد بعد قراءة الأرقام المستخدمة يُعاد داخل savepoint، فتُقرأ الأرقام من
- * جديد وتُخطّط الدفعة على الصفوف التي ما زالت بلا رقم. الخطوة مبنية على ADR-0038؛ مالك الترحيل يقرأ معرفات
- * الشركات فقط.
+ * النطاق قبل أوانه. تصادم المفتاح الفريد بعد قراءة الأرقام المستخدمة يُعاد داخل savepoint واحد
+ * بيغطي التخطيط والأقفال والتحديث مع بعض، فتُقرأ الأرقام من جديد وتُخطّط الدفعة على الصفوف التي ما زالت
+ * بلا رقم. الخطوة مبنية على ADR-0038؛ مالك الترحيل يقرأ معرفات الشركات فقط.
  *
  * تتبّع الصفوف المقروءة محدود بسقف: المتتبَّع هو الصف اللي قُرئ وما زال بلا رقم. الصف اللي رُقّم بيخرج
  * من المتتبَّع فوراً، والصف اللي اتحسم من معاملة تانية بيخرج لما الدليل على قاعدة البيانات يثبته. فالذاكرة
@@ -132,8 +143,14 @@ type PlanResult =
  * من معاملة تانية بعد آخر بتر ما بيسببش رفضاً كاذباً.
  *
  * والدفعة اللي ما اتطبقتش لأن صفوفها سبق ترقيمها من معاملة تانية بتُعاد جدولتها على أساس التقدّم
- * الحقيقي: لو الشركة فضلت فيها صفوف بلا رقم بتخلص المعاملة (فبتتبت الأقفال) وتكمّل في دفعة تانية، ولو
- * مفيش صف اتحسم فالخطوة بتتوقف برفض قابل لإعادة التشغيل بدل ما تكرر للأبد.
+ * الحقيقي: لو فضل في الشركة صفوف بلا رقم، تنتهي المعاملة وتتحرر الأقفال قبل الدفعة التالية. بعد
+ * MAX_BATCH_ATTEMPTS دفعات متتالية بلا تخصيص، تفحص الخطوة حالة الشركة. لو اكتملت تنتهي بنجاح،
+ * ولو النطاق امتلأ ترجع خطأ الامتلاء، ولو الشغل باقٍ ترجع رفضاً قابلاً لإعادة التشغيل. أي دفعة
+ * خصّصت أرقاماً واتعمل لها commit بتصفّر العدّاد.
+ *
+ * ولو قفل المرشّحين سقط أي مرشّح (معاملة تانية رقّمته أو مسحته بين قراءتنا وقفلنا)، بتراجع المحاولة
+ * للـ savepoint وبتقرأ المرشّحين كاملين بالترتيب تاني قبل أي إسناد، عشان الأقدم في التعيين ياخد
+ * رقمه قبل الأحدث.
  *
  * @param owner اتصال الترحيل لاكتشاف معرفات الشركات فقط
  * @param app واجهة التطبيق المقيدة بعزل الشركات
@@ -156,6 +173,10 @@ export async function assignEmployeeNumbers(
   for (const { id: companyId } of companies) {
     const tracked = new Set<string>();
     const maxTracked = TRACKED_ROWS_PER_BATCH * batchSize;
+    // ميزانية إعادة الجدولة على مستوى الشركة مش على مستوى الجولة: جولة معادة جدولةً ما كتبتش رقم
+    // واحد بتاخد ميزانية جديدة كل مرة، فكان ممكن السطر يدور على نفسه من غير ما يرجع أبداً. الحدّ
+    // هو MAX_BATCH_ATTEMPTS نفسه، من غير رقم أو إعداد جديد.
+    let rescheduledBatches = 0;
     for (;;) {
       const batch = await app.withTenant(companyId, (tx) =>
         numberOneBatch(tx, companyId, batchSize, tracked, maxTracked),
@@ -164,6 +185,20 @@ export async function assignEmployeeNumbers(
       counts.assigned += batch.assigned;
       counts.exhausted += batch.exhausted;
       if (batch.done || batch.exhausted > 0) break;
+      if (batch.assigned > 0) {
+        // دفعة اتكتبت واتلزمت: ميزانية إعادة الجدولة بتبدأ من جديد.
+        rescheduledBatches = 0;
+        continue;
+      }
+      // دفعة معادة جدولةً وما كتبتش رقم: العدّاد بيزيد، والحدّ هو MAX_BATCH_ATTEMPTS.
+      rescheduledBatches += 1;
+      if (rescheduledBatches < MAX_BATCH_ATTEMPTS) continue;
+      // الحدّ اتبلّغ: قبل الرفض لازم نعرف الشركة خلصت فعلاً ولا النطاق امتلأ، فالرفض القابل
+      // لإعادة التشغيل ما ينفعش يختفي سبب حقيقي.
+      const state = await app.withTenant(companyId, (tx) => inspectCompanyState(tx, companyId));
+      if (state === 'done') break;
+      if (state === 'exhausted') throw new EmployeeNumbersExhaustedError();
+      throw new EmployeeNumbersBatchAbandonedError();
     }
   }
   if (counts.exhausted > 0) throw new EmployeeNumbersExhaustedError();
@@ -176,7 +211,8 @@ export async function assignEmployeeNumbers(
  * والأرقام.
  *
  * ترتيب الأقفال (TD-4): صف العدّاد أولاً، ثم صفوف الموظفين المرشّحة بالترتيب الثابت للترقيم. أي مسار
- * تاني يأخذ العدّاد قبل صفوف الموظفين، والعكس ممنوع.
+ * تاني يأخذ العدّاد قبل صفوف الموظفين، والعكس ممنوع. قفل العدّاد اتقفل قبل الـ savepoint، فتراجع
+ * المحاولة بيسيب أقفال صفوف الموظفين بس ما بيفكّش قفل العدّاد.
  *
  * ترتيب الجمل (دقة العدّ): البتر قبل قراءة المرشّحين. المعاملة في READ COMMITTED، فكل جملة بتشوف لقطة
  * مستقلة: لو القراءة جت قبل البتر، جملة تانية تقدر ترقّم صفاً متتبَّعاً بين الجملتين، فيشيله البتر من
@@ -222,7 +258,8 @@ async function numberOneBatch(
       await pruneTrackedExcept(tx, companyId, tracked, new Set(rows.map((row) => row.id)));
       if (tracked.size + fresh.length > maxTracked) {
         // المتتبَّع ملّ والصفوف الجديدة ما بتدخلش: العدّ الدقيق بقى مستحيل من غير ما نخسر صف ولا نعدّه
-        // مرتين، فالخطوة بتتوقف قبل أي كتابة في الدفعة دي وتبقى قابلة لإعادة التشغيل.
+        // مرتين، فالخطوة بتتوقف قبل أي كتابة في الدفعة دي وتبقى قابلة لإعادة التشغيل. ده مسار السقف
+        // الأول: الحدّ التاني على مستوى الشركة بيقف الجولات المعادة جدولةً (شوف `assignEmployeeNumbers`).
         throw new EmployeeNumbersBatchAbandonedError();
       }
     }
@@ -260,8 +297,12 @@ type SkippedOutcome = 'done' | 'continue';
  * فضل صفوف بلا رقم، ويفضّي المعاملة عشان الأقفال تتبعت بين المعاملات.
  *
  * التخطّي معناه إن صف من المرشّحين اترقم أو اتمسح من معاملة تانية، فده تقدّم حقيقي على الشغل الباقي.
- * لو مفيش أي تقدّم (المرشّحون كلهم لسه بلا رقم) فالتكرار مش هيربح حاجة، فالخطوة بتتوقف برفض قابل
- * لإعادة التشغيل بدل ما تفضل تكرر للأبد. ولو الشركة اترقّمت كلها، الدفعة خلصت.
+ * ولو الشركة اترقّمت كلها، الدفعة خلصت.
+ *
+ * فرع «مفيش تقدّم» (كل المرشّحين لسه بلا رقم) دفاعي ومش ممكن في الكتّابة المدعومة: التخطّي بيحصل
+ * بس لما مرشّح يتحلّ — إما ناقص من قفل المرشّحين أو عدد الصفوف اللي اتغيّرت أقل من الخطة — والمرشّح
+ * ده ما بيرجعش بلا رقم (العمود NOT NULL وما فيش كاتب بيرجّعه NULL)، فالمتبقّي أقل من المرشّحين دايماً.
+ * فالفروع دي مبنية على الدليل مش على افتراض.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
@@ -286,7 +327,31 @@ async function finishSkippedBatch(
 }
 
 /**
- * يحاول الدفعة مرة واحدة: يخطّطها، ويقفل صفوف المرشّحين لو ما اتسعش النطاق، ثم يطبّقها.
+ * يفحص حالة الشركة قبل الرفض القابل لإعادة التشغيل: هل خلصت (ولا صف بلا رقم)، ولا النطاق امتلأ؟
+ *
+ * الفحص بيقفل صف العدّاد وبيرد بنفس قواعد المخطّط، فالقرار بيطلع من نفس القاعدة اللي بتقرر الامتلاء
+ * في المحاولة، مش من تقدير تاني.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @returns حالة الشركة
+ */
+async function inspectCompanyState(tx: Tx, companyId: string): Promise<CompanyState> {
+  await ensureSequence(tx, companyId);
+  const counter = await lockCounter(tx, companyId);
+  if (counter === null) return 'done';
+  const pending = await readNullBatch(tx, companyId, 1);
+  if (pending.length === 0) return 'done';
+  const plan = planAssignments(pending, counter, await readUsed(tx, companyId, counter));
+  return plan.assignments.length === 0 ? 'exhausted' : 'work';
+}
+
+/**
+ * يحاول الدفعة مرة واحدة: يخطّطها ويقفل مرشّحيها ويزرعها جوه savepoint واحد.
+ *
+ * الـ savepoint واحد بيغطي التخطيط والأقفال والزرع مع بعض. فتراجع المحاولة بيرجّع كل حاجة فيها،
+ * وأقفال صفوف الموظفين كمان، والقفل اللي قبله (صف العدّاد) بيفضل مقفول لأنّه اتقفل قبل الـ savepoint.
+ * savepoint جوّه savepoint تاني مش موجود: المحاولة واحدة من أولها لآخرها.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
@@ -300,11 +365,19 @@ async function attemptBatch(
   rows: readonly { id: string }[],
   counter: number,
 ): Promise<BatchAttempt> {
-  const plan = await planBatch(tx, companyId, rows, counter);
-  if (plan.kind === 'exhausted') return { kind: 'exhausted', exhausted: plan.exhausted };
-  // المرشّح اترقم أو اتمسح قبل القفل: الدفعة لازم تتفرّغ وتُقرأ من جديد.
-  if (plan.kind === 'resolved') return { kind: 'skipped' };
-  return applyBatch(tx, companyId, plan.assignments);
+  try {
+    return await tx.transaction(async (attempt): Promise<BatchAttempt> => {
+      const plan = await planBatch(attempt, companyId, rows, counter);
+      if (plan.kind === 'exhausted') return { kind: 'exhausted', exhausted: plan.exhausted };
+      return await applyPlan(attempt, companyId, plan.assignments);
+    });
+  } catch (error) {
+    // مرشّح اتحسم من معاملة تانية: نرجع للقراءة بدل ما نزرع على ترتيب ناقص.
+    if (error === CANDIDATE_RESOLVED) return { kind: 'skipped' };
+    // تصادم المفتاح الفريد: نعيد قراءة الصفوف والأرقام ونخطّط تاني.
+    if (isUniqueViolation(error)) return { kind: 'conflict', error };
+    throw error;
+  }
 }
 
 /**
@@ -312,11 +385,16 @@ async function attemptBatch(
  * المرشّحين اللي لسه بلا رقم بالترتيب الثابت للترقيم وبيعيد قراءة الإشغال تحت القفل، لأن رقماً ممكن
  * يكون اتحرّر بين القراءة والقرار.
  *
+ * لو القفل سقط أي مرشّح، فده معناه إن معاملة تانية رقّمته أو مسحته بين قراءتنا وقفلنا: ترتيب
+ * المرشّحين اللي قرناه بقى ناقص، فالتخطيط على الناقصين هيكسّب الرقم من موظف أقدم بالتعيين
+ * (FR-004). فالمحاولة بتتراجع للـ savepoint (وأقفال صفوف الموظفين كمان بتتسيب) وتُعاد قراءة
+ * المرشّحين كاملين بالترتيب قبل أي إسناد.
+ *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
  * @param rows صفوف بلا رقم
  * @param counter العدّاد المخزّن
- * @returns الخطة أو دليل الامتلاء أو أن الصف المرشّح اتحسم من غيرنا
+ * @returns الخطة أو دليل الامتلاء
  */
 async function planBatch(
   tx: Tx,
@@ -331,7 +409,10 @@ async function planBatch(
   // حسب TD-4) وبنعيد قراءة الإشغال تحت القفل، فالصف اللي اتحرّر رقمه بين القراءة والقرار بيرجع في
   // الخطة الجديدة.
   const locked = await lockCandidates(tx, companyId, rows);
-  if (locked.length === 0) return { kind: 'resolved' };
+  // أي مرشّح ناقص من القفل اتحسم من معاملة تانية، فالترتيب اللي اتقرا بقى ناقص. التخطيط على
+  // الناقصين هيكسّب الرقم من موظف أقدم بالتعيين، فالمحاولة بتتراجع للـ savepoint (وأقفال صفوف
+  // الموظفين كمان بتتسيب) وبتقرأ المرشّحين كاملين بالترتيب تاني قبل أي إسناد.
+  if (locked.length !== rows.length) throw CANDIDATE_RESOLVED;
   const fresh = planAssignments(locked, counter, await readUsed(tx, companyId, counter));
   if (fresh.assignments.length === 0) return { kind: 'exhausted', exhausted: fresh.exhausted };
   return { kind: 'plan', assignments: fresh.assignments };
@@ -413,6 +494,10 @@ async function lockCounter(tx: Tx, companyId: string): Promise<number | null> {
 /**
  * يقفل صفوف المرشّحين اللي لسه بلا رقم، بالترتيب الثابت للترقيم (تاريخ التعيين ثم وقت الإنشاء ثم
  * المعرّف)، فتبقى قراءة الإشغال تحت القفل صالحة: رقم اتحرّر بين القراءة والقرار ما يفلتش.
+ *
+ * القفل ده بيشتغل في مسار الخطة الناقصة بس: لما النطاق يتسع لكل المرشّحين، التحديث المحمي نفسه
+ * بيكفي (هو بيفحص `employee_number IS NULL` وبيقفل الصف اللي بيعدّله). الأقفال دي جوه savepoint
+ * المحاولة، فتراجع المحاولة بيسيبها.
  *
  * ترتيب الأقفال (TD-4): صف العدّاد متقفل قبل صفوف الموظفين، والصفوف نفسها بالترتيب ده فمفيش طريقين
  * معاكسين. القفل يمنع أي كتابة تانية على الصفوف دي حتى نهاية المعاملة.
@@ -536,36 +621,31 @@ function planAssignments(
 }
 
 /**
- * يطبّق خطة الدفعة في جملة واحدة داخل savepoint: تصادم المفتاح الفريد لو حدا بعد قراءة الأرقام المستخدمة
- * يترك المعاملة في حالة 25P02، والرجوع إلى الـ savepoint يرجّعها صالحة لإعادة القراءة.
+ * يطبّق خطة الدفعة في جملة واحدة جوه savepoint المحاولة: تصادم المفتاح الفريد لو حدا بعد قراءة
+ * الأرقام المستخدمة يترك المعاملة في حالة 25P02، والرجوع إلى الـ savepoint يرجّعها صالحة لإعادة
+ * القراءة. ونفس الـ savepoint بيرجّع أقفال المرشّحين لو اتحسم أي منهم.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
  * @param assignments الخطة
- * @returns الإسناد أو التصادم
+ * @returns الإسناد
  */
-async function applyBatch(
+async function applyPlan(
   tx: Tx,
   companyId: string,
   assignments: readonly Assignment[],
 ): Promise<BatchAttempt> {
   if (assignments.length === 0) return { kind: 'assigned', rows: [] };
-  try {
-    const rows = await tx.transaction(async (nested) => {
-      const updated = await nested.execute<AssignedRow>(sql`
-        UPDATE employees e SET employee_number = v.n
-        FROM jsonb_to_recordset(${JSON.stringify(assignments)}::jsonb) AS v(id uuid, n integer)
-        WHERE e.company_id = ${companyId} AND e.id = v.id AND e.employee_number IS NULL
-        RETURNING e.id, e.employee_number`);
-      if (updated.length !== assignments.length) throw SKIPPED_ROW_ROLLBACK;
-      return updated;
-    });
-    return { kind: 'assigned', rows };
-  } catch (error) {
-    if (error === SKIPPED_ROW_ROLLBACK) return { kind: 'skipped' };
-    if (isUniqueViolation(error)) return { kind: 'conflict', error };
-    throw error;
-  }
+  // التحديث جوه savepoint المحاولة: تصادم المفتاح الفريد بيسيب المعاملة في حالة 25P02، والرجوع
+  // للـ savepoint بيرجّعها صالحة لإعادة القراءة.
+  const updated = await tx.execute<AssignedRow>(sql`
+    UPDATE employees e SET employee_number = v.n
+    FROM jsonb_to_recordset(${JSON.stringify(assignments)}::jsonb) AS v(id uuid, n integer)
+    WHERE e.company_id = ${companyId} AND e.id = v.id AND e.employee_number IS NULL
+    RETURNING e.id, e.employee_number`);
+  // عدد الصفوف اللي اتغيّرت أقل من الخطة: مرشّح اتحسم من معاملة تانية بين التخطيط والزرع.
+  if (updated.length !== assignments.length) throw CANDIDATE_RESOLVED;
+  return { kind: 'assigned', rows: updated };
 }
 
 /**

@@ -116,6 +116,12 @@ jobs:
         run: pnpm lint:docs
 
       - name: cycles · module-map
+        env:
+          # خط الأساس المؤقت لصلاحيات ADR-0054 ينكمش ولا يكبر: الفحص بيقارنه بأساس الـGit المختبَر
+          # (أساس الـPR أو تاج main السابق في الـpush).
+          ADR0054_RATCHET_BASE_SHA: >-
+            ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha ||
+            github.event_name == 'push' && github.event.before || '' }}
         run: |
           node --test "scripts/module-map/*.test.mjs" "scripts/roadmap/*.test.mjs" "scripts/test-db/*.test.mjs" "scripts/staging/*.test.mjs"
           pnpm module-map:check

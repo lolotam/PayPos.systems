@@ -34,7 +34,7 @@ export interface EmployeeSeed {
 export type EmployeeTenant = (typeof TENANT)[keyof typeof TENANT];
 
 /**
- * يضيف موظف بلا رقم وظيفي：公司 العقد بيترفع مؤقتاً عشان الصف يدخل، والصفوف الباقية ما بتتأثرش.
+ * يضيف موظف بلا رقم وظيفي: شركة العقد بتتخفّى مؤقتاً عشان الصف يدخل، والصفوف الباقية ما بتتأثرش.
  *
  * @param owner اتصال المالك
  * @param tenant الشركة
@@ -85,7 +85,7 @@ export async function sequenceCounter(
   return row?.next_number;
 }
 
-/** يرفع شرط «الرقم موجود» وعقد NOT NULL مؤقتاً، عشان صف بلا رقم يدخل. */
+/** يشيل شرط «الرقم موجود» وعقد NOT NULL مؤقتاً، عشان صف بلا رقم يدخل. */
 export async function suspendEmployeeNumberContract(owner: postgres.Sql): Promise<void> {
   await owner`ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_employee_number_present`;
   await owner`ALTER TABLE employees ALTER COLUMN employee_number DROP NOT NULL`;
@@ -100,8 +100,8 @@ async function restoreEmployeeNumberContract(owner: postgres.Sql): Promise<void>
 }
 
 /**
- * يصفّر فيxture خطوة الترقيم بين الاختبارات: العدّاد وحالات الحضور وصفوف الموظفين، ويرجّع شرط «الرقم
- * موجود» اللي الاختبار بيرفعه عشان يضيف صف بلا رقم.
+ * يصفّر بيانات الـ fixture بتاع خطوة الترقيم بين الاختبارات: العدّاد وحالات الحضور وصفوف الموظفين، ويرجّع
+ * شرط «الرقم موجود» اللي الاختبار بيشيله عشان يضيف صف بلا رقم.
  *
  * @param owner اتصال المالك
  */
@@ -126,7 +126,7 @@ export interface EmployeeNumbersHarness {
  * @param what اسم ما ينتظره الاختبار، للرسالة
  * @returns نتيجة الوعد
  */
-async function within<T>(promise: Promise<T>, what: string): Promise<T> {
+export async function within<T>(promise: Promise<T>, what: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
     const expired = new Promise<never>((_, reject) => {
@@ -145,7 +145,7 @@ async function within<T>(promise: Promise<T>, what: string): Promise<T> {
  * @param sql الاتصال المراد قفله
  * @param what اسم ما بيقفل، للرسالة
  */
-async function closeWithTimeout(sql: postgres.Sql, what: string): Promise<void> {
+export async function closeWithTimeout(sql: postgres.Sql, what: string): Promise<void> {
   try {
     await within(sql.end({ timeout: 1 }), what);
   } catch {
@@ -162,7 +162,7 @@ async function closeWithTimeout(sql: postgres.Sql, what: string): Promise<void> 
  * @param pid معرّف العملية في Postgres
  * @returns نصّ الجملة المعلّقة
  */
-async function waitForBlockedBackend(owner: postgres.Sql, pid: number): Promise<string> {
+export async function waitForBlockedBackend(owner: postgres.Sql, pid: number): Promise<string> {
   for (let waits = 0; waits < 200; waits++) {
     const [blocked] = await owner<{ n: number; query: string }[]>`
       SELECT count(*)::int AS n, coalesce(max(query), '') AS query
@@ -180,7 +180,7 @@ async function waitForBlockedBackend(owner: postgres.Sql, pid: number): Promise<
  * بوابة تفتح معاملة واحدة في كل مرة: الـ backfill بيستنى التصريح، والـ harness بيفتح البوابة بعد ما
  * يتبني حالته، فالمزامنة مضمونة بالأقفال مش بانتظار زمني.
  */
-class TransactionGate {
+export class TransactionGate {
   private readonly waiting: Array<() => void> = [];
   private open: () => void = () => {};
   private signalled: Promise<void> = new Promise<void>((resolve) => {
@@ -226,7 +226,7 @@ class TransactionGate {
  * @param what اسم الجولة، للرسالة
  * @returns دالة تصدير التصريح
  */
-async function takeGate(
+export async function takeGate(
   gate: TransactionGate,
   settled: Promise<unknown>,
   what: string,
@@ -239,6 +239,9 @@ async function takeGate(
 /**
  * يشغّل الـ backfill أمام قفل محتجَز: المعاملة المحتجَزة بتمسك القفل الأول، والبوابة بتتفتح في كل
  * الأحوال والاتنين بيقفلوا قبل نهاية الاختبار، والوعد المرفوض ليه مراقب من أول لحظة.
+ *
+ * تحرير المعاملة المحتجَزة (وبالتالي الأقفال اللي فيها) مسؤولية الـ harness نفسه: بيحصل بعد ما
+ * الـ backfill يتقفل، وكلا المعاملتين بتتسد قبل ما الـ helper يرجع.
  *
  * @param harness داتابيز الاختبار والاتصالان
  * @param hold الشغل جوه المعاملة المحتجَزة
@@ -465,7 +468,7 @@ export async function runAgainstBlockedWindow(
 
 /**
  * جولة تزاحم واحدة: الكاتب يمسك قفل أول الدفعة، وبيقفل صفها الأول برقم من معاملة تانية، وبيضيف أربعة
- * موظفين بتاريخ تعييد أقدم من كل اللي قبلهم. فالدفعة اللي بعدهم تطلع من أول الدفعة وهي لسه بلا رقم، والصف
+ * موظفين بتاريخ تعيين أقدم من كل اللي قبلهم. فالدفعة اللي بعدهم تطلع من أول الدفعة وهي لسه بلا رقم، والصف
  * المزاح بيفضل متتبَّع لحد ما يرجع.
  *
  * @param tx معاملة الكاتب المحتجَزة
@@ -494,7 +497,7 @@ export async function displaceFirstBatch(
 
 /**
  * سيناريو آخر رقمين في النطاق: مرشّحان بلا رقم، والعدّاد عند 999998، فآخر رقمين في النطاق هما 999998
- * و999999. الرقم الأقل (999998) مشغول في الأول، ومعتقل في اللحظة اللي الـ backfill بيقفل فيها صف
+ * و999999. الرقم الأقل (999998) مشغول في الأول، ومتحرّر في اللحظة اللي الـ backfill بيقفل فيها صف
  * المرشّح، فالمفروض الاتنين ياخدوا الرقمين بالترتيب والعدّاد يوصل 1000000.
  *
  * @param harness داتابيز الاختبار والاتصالان

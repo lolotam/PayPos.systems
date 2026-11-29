@@ -1,6 +1,7 @@
 // node --test "scripts/module-map/*.test.mjs" — #765 (T-6): compare the imports of the 14 ADR-0054 §4.1 files
 // against the exhaustive allowlist without modifying general lint rules.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -713,6 +714,133 @@ describe('ADR-0054 §4.1 exact scoped-import inventory (#765)', () => {
 function staleBaselineFiles(files, baselineFiles) {
   return [...baselineFiles].filter((file) => !files.has(file));
 }
+
+/**
+ * اسم الملف اللي فيه خط الأساس: المسار من جوه المستودع.
+ */
+const BASELINE_PATH = 'scripts/module-map/adr-0054-scoped-imports.test.mjs';
+
+/** يحوّل كل استيراد إلى مفتاح ثابت يجمع الملف والحزمة والرمز ونوع الاستيراد. */
+function allowanceKey(file, pkg, name, typeOnly) {
+  return JSON.stringify([file, pkg, name, typeOnly]);
+}
+
+/** يقرأ خط الأساس السابق كبيانات من شجرة TypeScript، من غير تنفيذ كود من Git. */
+function parseAllowanceBaseline(source) {
+  const ast = ts.createSourceFile(BASELINE_PATH, source, ts.ScriptTarget.Latest, true);
+  assert.equal(ast.parseDiagnostics.length, 0, 'baseline source has syntax errors');
+  const declarations = ast.statements
+    .filter(ts.isVariableStatement)
+    .flatMap((statement) => [...statement.declarationList.declarations])
+    .filter(
+      (entry) => ts.isIdentifier(entry.name) && entry.name.text === 'PRE_EXISTING_FILE_ALLOWANCES',
+    );
+  assert.equal(declarations.length, 1, 'expected one baseline declaration');
+  const init = declarations[0].initializer;
+  assert.ok(
+    init &&
+      ts.isNewExpression(init) &&
+      ts.isIdentifier(init.expression) &&
+      init.expression.text === 'Map' &&
+      init.arguments?.length === 1,
+    'expected the baseline to be a static Map',
+  );
+  const entries = init.arguments[0];
+  assert.ok(ts.isArrayLiteralExpression(entries), 'expected static baseline entries');
+  const keys = new Set();
+  for (const entry of entries.elements) {
+    assert.ok(ts.isArrayLiteralExpression(entry) && entry.elements.length === 2);
+    const [file, imports] = entry.elements;
+    assert.ok(ts.isStringLiteral(file) && ts.isArrayLiteralExpression(imports));
+    for (const call of imports.elements) {
+      assert.ok(
+        ts.isCallExpression(call) &&
+          ts.isIdentifier(call.expression) &&
+          call.expression.text === 'allow' &&
+          call.arguments.length === 3,
+      );
+      const [pkg, names, kind] = call.arguments;
+      assert.ok(
+        ts.isStringLiteral(pkg) &&
+          ts.isArrayLiteralExpression(names) &&
+          (kind.kind === ts.SyntaxKind.TrueKeyword || kind.kind === ts.SyntaxKind.FalseKeyword),
+      );
+      for (const name of names.elements) {
+        assert.ok(ts.isStringLiteral(name), 'expected a static baseline symbol');
+        keys.add(
+          allowanceKey(file.text, pkg.text, name.text, kind.kind === ts.SyntaxKind.TrueKeyword),
+        );
+      }
+    }
+  }
+  return keys;
+}
+
+/** يقرأ خط الأساس الجاري من الخريطة نفسها عشان أي مدخل جديد يدخل المقارنة. */
+function currentBaselineLines() {
+  return [...PRE_EXISTING_FILE_ALLOWANCES].flatMap(([file, imports]) =>
+    imports.flatMap(({ pkg, names, typeOnly }) =>
+      [...names].map((name) => allowanceKey(file, pkg, name, typeOnly)),
+    ),
+  );
+}
+/**
+ * يقرأ خط الأساس من الأساس المختبَر: الملف في الأساس لو موجود، و null لو مفيشش (إدخال أول).
+ *
+ * @param {string} base مرجع الأساس
+ * @returns {string | null} محتوى الملف في الأساس
+ */
+function readBaselineAtBase(base) {
+  assert.match(base, /^[0-9a-f]{40}$/, `the ratchet base is not a commit sha: ${base}`);
+  const git = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', shell: false });
+  git(['cat-file', '-e', `${base}^{commit}`]);
+  const listed = git(['ls-tree', base, '--', BASELINE_PATH]).trim();
+  if (listed === '') return null;
+  return git(['show', `${base}:${BASELINE_PATH}`]);
+}
+
+describe('ADR-0054 §4.1 pre-existing allowance ratchet', () => {
+  it('parses multiline rows and treats an empty static baseline as valid', () => {
+    const parsed = parseAllowanceBaseline(`
+      const PRE_EXISTING_FILE_ALLOWANCES = new Map([
+        [
+          'use-cases/example.usecase.ts',
+          [allow('@pospay/contracts', ['first', 'second'], false)],
+        ],
+      ]);
+    `);
+    assert.deepEqual(
+      [...parsed],
+      [
+        allowanceKey('use-cases/example.usecase.ts', '@pospay/contracts', 'first', false),
+        allowanceKey('use-cases/example.usecase.ts', '@pospay/contracts', 'second', false),
+      ],
+    );
+    assert.equal(
+      parseAllowanceBaseline('const PRE_EXISTING_FILE_ALLOWANCES = new Map([]);').size,
+      0,
+    );
+    assert.throws(() =>
+      parseAllowanceBaseline('const PRE_EXISTING_FILE_ALLOWANCES = new Map(compute());'),
+    );
+  });
+
+  it('never grows: every allowance exists in the tested base with the same package, symbol and kind', () => {
+    const base = (process.env.ADR0054_RATCHET_BASE_SHA ?? '').trim();
+    // بلا أساس (تشغيل محلي) مفيشش خط أساس يقارن بيه، والشرط بيشتغل في CI بس.
+    if (base === '') return;
+    const source = readBaselineAtBase(base);
+    // الأساس مالوش الملف ده: ده إدخال أول للخط الأساس، فمفيشش حاجة تنكمش منها.
+    if (source === null) return;
+    const baseSet = parseAllowanceBaseline(source);
+    for (const line of currentBaselineLines()) {
+      assert.ok(
+        baseSet.has(line),
+        `${line} is not in the tested base allowance (${base}); the baseline may shrink but never grow`,
+      );
+    }
+  });
+});
 
 describe('ADR-0054 §4.1 across the applicable commissions layers', () => {
   const rows = parseAdrScopedTable(readFileSync(ADR_PATH, 'utf8'));

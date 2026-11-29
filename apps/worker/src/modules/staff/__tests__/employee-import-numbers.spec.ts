@@ -26,7 +26,10 @@ afterAll(async () => {
 const EMPTY = TENANT.B;
 
 /** عدد الأرقام في الجولة الحرة الطويلة: أكبر من حد النشر (push) في V8 (نحو 125 ألف معامل). */
-const BEYOND_SPREAD_CAP = 125_000;
+const BEYOND_SPREAD_CAP = 200_000;
+
+/** العدّاد بتاع الجولة الحرة الطويلة: فوق الأرقام المشغولة اللي بتزرعها حالة تانية. */
+const FREE_RUN_START = 1000;
 
 async function setCounterOf(companyId: string, next: number) {
   await f.owner`INSERT INTO employee_number_sequences (company_id, next_number)
@@ -266,14 +269,16 @@ it('succeeds at the exact 999999 boundary and rolls back when a gap pushes the b
 });
 
 it('allocates a free run longer than the V8 spread cap in one batch', async () => {
-  await setCounterOf(EMPTY.company, 1);
+  // العدّاد فوق الأرقام المشغولة اللي حالة تانية بتزرعها، فالجولة الحرة الطويلة نفس الأرقام
+  // سواء الحالة دي اتنفذت قبل ولا بعد: النتيجة مش متعلقة بترتيب الحالات.
+  await setCounterOf(EMPTY.company, FREE_RUN_START);
   const allocated = await f.db.withTenant(EMPTY.company, (tx) =>
     assignEmployeeNumberBatch(tx, EMPTY.company, BEYOND_SPREAD_CAP),
   );
   expect(allocated).toHaveLength(BEYOND_SPREAD_CAP);
-  expect(allocated[0]).toBe(1);
-  expect(allocated[BEYOND_SPREAD_CAP - 1]).toBe(BEYOND_SPREAD_CAP);
-  expect(await readCounterOf(EMPTY.company)).toBe(BEYOND_SPREAD_CAP + 1);
+  expect(allocated[0]).toBe(FREE_RUN_START);
+  expect(allocated[BEYOND_SPREAD_CAP - 1]).toBe(FREE_RUN_START + BEYOND_SPREAD_CAP - 1);
+  expect(await readCounterOf(EMPTY.company)).toBe(FREE_RUN_START + BEYOND_SPREAD_CAP);
 });
 
 it('allocates nothing and leaves the counter alone for a zero count', async () => {
