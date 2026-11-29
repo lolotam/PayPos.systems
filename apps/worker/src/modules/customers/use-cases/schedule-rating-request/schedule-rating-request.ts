@@ -1,16 +1,30 @@
 import type { Tx } from '@pospay/db';
 import { decideRequest, outsideBootstrapWindow } from '../../domain/schedule-decision.ts';
 import { ratingSchedule } from '../../domain/rating-schedule.ts';
-import { requestDayOf } from '../../domain/request-day.ts';
+import {
+  isCoveredByPreviousDayOvernightRequest,
+  isUnresolvedPreCutoverVisit,
+  requestDayOf,
+  SessionRequestDayMismatchError,
+} from '../../domain/request-day.ts';
+import { trustedRecordedCutoff } from '../../domain/late-entry.ts';
 import {
   dayWindow,
+  resolveUnassignedSessions,
   sessionsOfDay,
+  withAssignedRequestDays,
+  withoutRefusedSessions,
+  type ActiveLine,
+  type AssignedRequestDay,
   type BranchSchedule,
   type DaySession,
+  type LegacyOvernightCoverage,
 } from '../../domain/sessions-of-day.ts';
+import { addCivilDays } from '../../domain/zoned-time.ts';
+import { loadLegacyOvernightCoverage } from '../previous-day-coverage.ts';
 import type { BranchScheduleHoursPort } from '../../ports/branch-schedule-hours.port.ts';
 import type { Clock, IdGenerator } from '../../ports/clock.port.ts';
-import type { DaySessionsPort } from '../../ports/day-sessions.port.ts';
+import type { DaySessionsPort, SessionRequestDayState } from '../../ports/day-sessions.port.ts';
 import type {
   RatingRequestKey,
   RatingRequestRepository,
@@ -18,13 +32,16 @@ import type {
 } from '../../ports/rating-request.repository.ts';
 import type { RatingRequestsSwitchPort } from '../../ports/rating-requests-switch.port.ts';
 
+export { SessionRequestDayMismatchError };
+
 export type ScheduleOutcome =
   | 'SWITCH_OFF'
   | 'NOTHING_TO_SCHEDULE'
   | 'LEFT_AS_IS'
   | 'SCHEDULED'
   | 'NO_ACTIVE_LINE'
-  | 'PAST_DEADLINE';
+  | 'PAST_DEADLINE'
+  | 'PRE_CUTOVER_UNRESOLVED';
 
 export interface ScheduleRatingRequestInput {
   readonly companyId: string;
@@ -32,6 +49,9 @@ export interface ScheduleRatingRequestInput {
   readonly customerId: string;
   readonly branchId: string;
   readonly occurredAt: Date;
+  readonly recordedAt?: Date;
+  readonly sessionId?: string;
+  readonly requestDay?: string | null;
   readonly bootstrapCutoff?: Date;
 }
 
@@ -45,6 +65,14 @@ export interface ScheduleRatingRequestPorts {
 interface DayState {
   readonly sessions: readonly DaySession[];
   readonly placeByBranch: ReadonlyMap<string, BranchSchedule>;
+  readonly lines: readonly ActiveLine[];
+}
+
+interface ResolvedUnassignedDay {
+  readonly day: string;
+  readonly computedDay: string;
+  readonly usedLegacyOvernight: boolean;
+  readonly recordedAt?: Date | undefined;
 }
 
 function sameSchedule(
@@ -70,23 +98,42 @@ export class ScheduleRatingRequest {
   async execute(tx: Tx, input: ScheduleRatingRequestInput): Promise<ScheduleOutcome> {
     if (!(await this.ports.switch.enabled(tx, input.companyId, input.businessId)))
       return 'SWITCH_OFF';
+    const visit = await this.readVisitState(tx, input);
+    // زيارة من كوكورت ما قبل القطع بلا يوم مثبَّت: يومها لم يثبُته أي طلب تاريخي، فلا يُشتق
+    // لها يوم من مواعيد الفرع الحالية ولا تُنسب لطلب تقييم ولا تُطلب.
+    if (visit !== null && isUnresolvedPreCutoverVisit(visit)) return 'PRE_CUTOVER_UNRESOLVED';
     const place = await this.ports.hours.hours(tx, input.companyId, input.branchId);
     if (place === null) throw new Error('RATING_BRANCH_NOT_FOUND');
-    const day = requestDayOf(input.occurredAt, place.timeZone, place.openingHours);
+    const dbDay = visit?.requestDay ?? null;
+    const storedDay = dbDay ?? input.requestDay ?? null;
+    const isDayPersisted =
+      dbDay !== null ||
+      (this.ports.daySessions.readRequestDayState === undefined && input.requestDay != null);
+    const resolved =
+      storedDay !== null
+        ? { day: storedDay, computedDay: storedDay, usedLegacyOvernight: false }
+        : await this.resolveUnassignedDay(tx, input, place);
+    const day = resolved.day;
     const key: RatingRequestKey = {
       companyId: input.companyId,
       businessId: input.businessId,
       customerId: input.customerId,
       businessDate: day,
     };
-    const row = await this.lockOrInsert(tx, input, key, place);
+    const storedForAssign = isDayPersisted ? storedDay : null;
+    const row = await this.lockOrInsert(tx, input, key, place, storedForAssign);
+    this.assertLockedLegacyCoverage(input, place, resolved, storedDay, row);
     if (row === null) return 'NOTHING_TO_SCHEDULE';
     if (
       row.status !== 'SCHEDULED' &&
       !(row.status === 'CANCELLED' && row.cancelReason === 'NO_ACTIVE_LINE')
-    )
+    ) {
+      const cutoff = this.triggerRecordedCutoff(input, resolved, row, place, day);
+      await this.persistSingleInputSessionDay(tx, input, storedForAssign, day, cutoff);
       return 'LEFT_AS_IS';
-    const state = await this.dayState(tx, input, day, place);
+    }
+    const extraSessionIdToAssign = storedForAssign === null ? input.sessionId : undefined;
+    const state = await this.loadDayState(tx, input, day, place, true, extraSessionIdToAssign, row);
     const now = this.clock.now();
     const decision = decideRequest(state.sessions, state.placeByBranch, now, input.bootstrapCutoff);
     if (decision.kind === 'OUTSIDE_BOOTSTRAP_WINDOW') return 'LEFT_AS_IS';
@@ -104,22 +151,136 @@ export class ScheduleRatingRequest {
     return 'SCHEDULED';
   }
 
+  /** يقرأ حالة يوم الطلب المحفوظ للزيارة مع علامة كوكورت ما قبل القطع. */
+  private async readVisitState(
+    tx: Tx,
+    input: ScheduleRatingRequestInput,
+  ): Promise<SessionRequestDayState | null> {
+    const read = this.ports.daySessions.readRequestDayState;
+    if (input.sessionId === undefined || read === undefined) return null;
+    return read(tx, input.companyId, input.businessId, input.sessionId);
+  }
+
+  private assertLockedLegacyCoverage(
+    input: ScheduleRatingRequestInput,
+    place: BranchSchedule,
+    resolved: ResolvedUnassignedDay,
+    storedDay: string | null,
+    row: RatingRequestRow | null,
+  ): void {
+    if (storedDay !== null || !resolved.usedLegacyOvernight) return;
+    const visit =
+      resolved.recordedAt === undefined
+        ? { branchId: input.branchId, occurredAt: input.occurredAt }
+        : { branchId: input.branchId, occurredAt: input.occurredAt, recordedAt: resolved.recordedAt };
+    if (
+      row === null ||
+      row.status === 'CANCELLED' ||
+      !isCoveredByPreviousDayOvernightRequest(
+        visit,
+        {
+          businessDate: resolved.day,
+          branchId: row.branchId,
+          dueAt: row.dueAt,
+          sendDeadline: row.sendDeadline,
+          claimedAt: row.claimedAt ?? null,
+        },
+        place.timeZone,
+      )
+    ) {
+      throw new SessionRequestDayMismatchError(
+        input.sessionId ?? '',
+        resolved.day,
+        resolved.computedDay,
+      );
+    }
+  }
+
+  /**
+   * حد التسجيل الموثوق للزيارة المحفِّزة عند تثبيت يومها: الاسترداد التاريخي يثبت الانتماء
+   * بطلب فرع الزيارة نفسه، فموعده النهائي المحفوظ هو حدّها الموثوق؛ وإلا فحدّ فرع الزيارة في
+   * يومها المحسوب، ولا يُشتق حدٌ من لحظة تسجيل الزيارة ولا من فرع آخر.
+   */
+  private triggerRecordedCutoff(
+    input: ScheduleRatingRequestInput,
+    resolved: ResolvedUnassignedDay,
+    row: RatingRequestRow | null,
+    place: BranchSchedule,
+    day: string,
+  ): Date | null {
+    if (resolved.usedLegacyOvernight && row !== null && row.branchId === input.branchId) {
+      return row.sendDeadline;
+    }
+    return trustedRecordedCutoff(day, place.timeZone, place.openingHours);
+  }
+
+  private async resolveUnassignedDay(
+    tx: Tx,
+    input: ScheduleRatingRequestInput,
+    place: BranchSchedule,
+  ): Promise<ResolvedUnassignedDay> {
+    const computedDay = requestDayOf(input.occurredAt, place.timeZone, place.openingHours);
+    if (this.ports.requests.findPreviousDayRequest === undefined) {
+      return { day: computedDay, computedDay, usedLegacyOvernight: false };
+    }
+    const previous = await this.ports.requests.findPreviousDayRequest(tx, {
+      companyId: input.companyId,
+      businessId: input.businessId,
+      customerId: input.customerId,
+      previousDate: addCivilDays(computedDay, -1),
+    });
+    if (previous === null || previous.branchId !== input.branchId) {
+      return { day: computedDay, computedDay, usedLegacyOvernight: false };
+    }
+    const dbRecordedAt =
+      input.sessionId !== undefined && this.ports.daySessions.readRecordedAt !== undefined
+        ? await this.ports.daySessions.readRecordedAt(
+            tx,
+            input.companyId,
+            input.businessId,
+            input.sessionId,
+          )
+        : null;
+    const recordedAt = dbRecordedAt ?? input.recordedAt;
+    const visit =
+      recordedAt === undefined
+        ? { branchId: input.branchId, occurredAt: input.occurredAt }
+        : { branchId: input.branchId, occurredAt: input.occurredAt, recordedAt };
+    const covered = isCoveredByPreviousDayOvernightRequest(visit, previous, place.timeZone);
+    return {
+      day: covered ? previous.businessDate : computedDay,
+      computedDay,
+      usedLegacyOvernight: covered,
+      ...(recordedAt === undefined ? {} : { recordedAt }),
+    };
+  }
+
   private async lockOrInsert(
     tx: Tx,
     input: ScheduleRatingRequestInput,
     key: RatingRequestKey,
     place: BranchSchedule,
+    storedDay: string | null,
   ): Promise<RatingRequestRow | null> {
     const existing = await this.ports.requests.lock(tx, key);
     if (existing !== null) return existing;
-    const initial = await this.dayState(tx, input, key.businessDate, place);
+    const initial = await this.loadDayState(tx, input, key.businessDate, place, false);
     const latest = initial.sessions.at(-1);
-    if (latest === undefined) return null;
+    if (latest === undefined) {
+      // PP-286 T-3: أول يوم محسوب للزيارة المحفِّزة يُثبَّت حتى لو لم تكن مؤهلة للجدولة (تأخرت
+      // أو بلا بنود نشطة)، فإمكان تأخر الجدولة لا ينقل الزيارة إلى يوم آخر.
+      const cutoff = trustedRecordedCutoff(key.businessDate, place.timeZone, place.openingHours);
+      await this.persistSingleInputSessionDay(tx, input, storedDay, key.businessDate, cutoff);
+      return null;
+    }
     const latestPlace = initial.placeByBranch.get(latest.branchId);
     if (latestPlace === undefined) throw new RangeError('BRANCH_SCHEDULE_MISSING');
     const schedule = ratingSchedule(latest, latestPlace.openingHours, latestPlace.timeZone);
-    if (outsideBootstrapWindow(latest.occurredAt, schedule.sendDeadline, input.bootstrapCutoff))
+    if (outsideBootstrapWindow(latest.occurredAt, schedule.sendDeadline, input.bootstrapCutoff)) {
+      const cutoff = trustedRecordedCutoff(key.businessDate, place.timeZone, place.openingHours);
+      await this.persistSingleInputSessionDay(tx, input, storedDay, key.businessDate, cutoff);
       return null;
+    }
     await this.ports.requests.insertIfAbsent(tx, key, {
       id: this.ids.newId(),
       branchId: latest.branchId,
@@ -130,29 +291,141 @@ export class ScheduleRatingRequest {
     return inserted;
   }
 
-  private async dayState(
+  private async persistSingleInputSessionDay(
+    tx: Tx,
+    input: ScheduleRatingRequestInput,
+    storedDay: string | null,
+    day: string,
+    recordedCutoff: Date | null,
+  ): Promise<void> {
+    if (
+      storedDay !== null ||
+      input.sessionId === undefined ||
+      this.ports.daySessions.assignRequestDay === undefined
+    )
+      return;
+    const persisted = await this.ports.daySessions.assignRequestDay(
+      tx,
+      input.companyId,
+      input.businessId,
+      input.sessionId,
+      day,
+      recordedCutoff,
+    );
+    // الزيارة من كوكورت ما قبل القطع لا تُثبَّت لها يوم، فتبقى بلا يوم ولا طلب تقييم.
+    if (persisted === null) return;
+    if (persisted.requestDay !== day)
+      throw new SessionRequestDayMismatchError(input.sessionId, day, persisted.requestDay);
+  }
+
+  private async loadDayState(
     tx: Tx,
     input: ScheduleRatingRequestInput,
     day: string,
     place: BranchSchedule,
+    assignMissingDays: boolean,
+    extraSessionIdToAssign?: string,
+    requestRow?: RatingRequestRow,
   ): Promise<DayState> {
     const window = dayWindow(day);
     const lines = await this.ports.daySessions.activeLines(
-      tx,
-      input.companyId,
-      input.businessId,
-      input.customerId,
-      window.from,
-      window.to,
+      tx, input.companyId, input.businessId, input.customerId, window.from, window.to,
     );
+    if (input.sessionId !== undefined) {
+      const assigned = lines.find((l) => l.sessionId === input.sessionId && l.requestDay != null);
+      if (assigned?.requestDay != null && assigned.requestDay !== day) {
+        throw new SessionRequestDayMismatchError(input.sessionId, day, assigned.requestDay);
+      }
+    }
+    const placeByBranch = await this.loadBranchSchedules(tx, input, place, lines);
+    const legacyOvernight = await loadLegacyOvernightCoverage(tx, {
+      companyId: input.companyId,
+      businessId: input.businessId,
+      customerId: input.customerId,
+      day,
+      hasUnassignedLines: lines.some((line) => line.requestDay == null),
+      ...(requestRow === undefined ? {} : { currentRequest: requestRow }),
+      placeByBranch,
+      hours: this.ports.hours,
+      findPreviousDayRequest: this.ports.requests.findPreviousDayRequest,
+    });
+    const resolvedLines = assignMissingDays
+      ? await this.assignPendingSessionDays(
+          tx, input, day, lines, placeByBranch, extraSessionIdToAssign, legacyOvernight,
+        )
+      : lines;
+    const cutoff =
+      requestRow === undefined
+        ? undefined
+        : {
+            branchId: requestRow.branchId,
+            sendDeadline: requestRow.sendDeadline,
+            dueAt: requestRow.dueAt,
+          };
+    return {
+      sessions: sessionsOfDay(resolvedLines, placeByBranch, day, cutoff, legacyOvernight),
+      placeByBranch,
+      lines: resolvedLines,
+    };
+  }
+
+  private async loadBranchSchedules(
+    tx: Tx,
+    input: ScheduleRatingRequestInput,
+    place: BranchSchedule,
+    lines: readonly ActiveLine[],
+  ): Promise<Map<string, BranchSchedule>> {
     const placeByBranch = new Map<string, BranchSchedule>([[input.branchId, place]]);
-    const branchIds = new Set(lines.map((line) => line.branchId));
-    for (const branchId of branchIds) {
+    for (const branchId of new Set(lines.map((line) => line.branchId))) {
       if (placeByBranch.has(branchId)) continue;
       const branch = await this.ports.hours.hours(tx, input.companyId, branchId);
       if (branch === null) throw new Error('RATING_BRANCH_NOT_FOUND');
       placeByBranch.set(branchId, branch);
     }
-    return { sessions: sessionsOfDay(lines, placeByBranch, day), placeByBranch };
+    return placeByBranch;
+  }
+
+  private async assignPendingSessionDays(
+    tx: Tx,
+    input: ScheduleRatingRequestInput,
+    day: string,
+    lines: readonly ActiveLine[],
+    placeByBranch: ReadonlyMap<string, BranchSchedule>,
+    extraSessionIdToAssign?: string,
+    legacyOvernight?: LegacyOvernightCoverage,
+  ): Promise<readonly ActiveLine[]> {
+    const assign = this.ports.daySessions.assignRequestDay;
+    if (assign === undefined) return lines;
+    const pendingSessions = resolveUnassignedSessions(
+      lines,
+      placeByBranch,
+      day,
+      extraSessionIdToAssign,
+      legacyOvernight,
+      input.branchId,
+    );
+    if (pendingSessions.length === 0) return lines;
+    const assignedBySessionId = new Map<string, AssignedRequestDay>();
+    const refused = new Set<string>();
+    for (const pending of pendingSessions) {
+      const persisted = await assign(
+        tx,
+        input.companyId,
+        input.businessId,
+        pending.sessionId,
+        day,
+        pending.recordedCutoff,
+      );
+      // زيارة من كوكورت ما قبل القطع لا تُثبَّت لها يوم، فتبقى خارج يوم الطلب بلا نسبة.
+      if (persisted === null) {
+        refused.add(pending.sessionId);
+        continue;
+      }
+      if (pending.sessionId === input.sessionId && persisted.requestDay !== day) {
+        throw new SessionRequestDayMismatchError(pending.sessionId, day, persisted.requestDay);
+      }
+      assignedBySessionId.set(pending.sessionId, persisted);
+    }
+    return withAssignedRequestDays(withoutRefusedSessions(lines, refused), assignedBySessionId);
   }
 }

@@ -2,16 +2,8 @@ import { COMMISSION_COVERAGE_FUNCTIONS } from './commission-coverage-function-in
 import { REMINDER_RECOVERY_FUNCTIONS } from './reminder-recovery-function-inventory.ts';
 
 export const FUNCTION_INVENTORY = [
-  {
-    proname: 'package_import_preview_partition_guard',
-    prosecdef: false,
-    proconfig: ['search_path=pg_catalog, public, pg_temp'],
-  },
-  {
-    proname: 'package_import_preview_update_guard',
-    prosecdef: false,
-    proconfig: ['search_path=pg_catalog, public, pg_temp'],
-  },
+  { proname: 'package_import_preview_partition_guard', prosecdef: false, proconfig: ['search_path=pg_catalog, public, pg_temp'] },
+  { proname: 'package_import_preview_update_guard', prosecdef: false, proconfig: ['search_path=pg_catalog, public, pg_temp'] },
   {
     proname: 'package_redemptions_write_guard',
     prosecdef: false,
@@ -73,6 +65,9 @@ export const FUNCTION_INVENTORY = [
     prosecdef: false,
     proconfig: ['search_path=pg_catalog, pg_temp'],
   },
+  { proname: 'enforce_service_session_rating_pre_cutover_immutable', prosecdef: false, proconfig: ['search_path=pg_catalog, pg_temp'] },
+  { proname: 'enforce_service_session_rating_recorded_cutoff_set_once', prosecdef: false, proconfig: ['search_path=pg_catalog, pg_temp'] },
+  { proname: 'enforce_service_session_rating_request_day_set_once', prosecdef: false, proconfig: ['search_path=pg_catalog, pg_temp'] },
   {
     proname: 'enforce_staff_otp_attempt',
     prosecdef: false,
