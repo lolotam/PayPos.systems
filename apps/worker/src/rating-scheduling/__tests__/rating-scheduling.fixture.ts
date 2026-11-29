@@ -5,7 +5,7 @@ import { systemUuidV7 } from '@pospay/ids';
 import { createLogger } from '@pospay/observability';
 import { createTestDatabase } from '../../../../../packages/db/test/test-database.ts';
 import { seedTwoTenants, TENANT } from '../../../../../packages/db/test/tenancy-fixtures.ts';
-import { seedOrders } from '../../../../../packages/db/test/orders-fixture.ts';
+import { ORDER_IDS, seedOrders } from '../../../../../packages/db/test/orders-fixture.ts';
 import { createDeliverer } from '../../outbox/deliver.ts';
 import { daySessionsReader } from '../../modules/orders/index.ts';
 import {
@@ -23,11 +23,35 @@ export interface SwitchFake extends RatingRequestsSwitchPort {
   on: boolean;
 }
 
+/**
+ * لحظة الزيارة البذرة: ثابتة في الماضي، أقدم من كل يوم اختبار في المجموعة دي
+ * وبعيدة عن كل cutoff بتاع الـ bootstrap.
+ */
+export const SEEDED_SESSION_AT = '2026-05-01T00:00:00.000Z';
+
+/** يوم الزيارة البذرة بالحساب المحلي (Asia/Kuwait) لنفس اللحظة. */
+export const SEEDED_SESSION_DAY = '2026-05-01';
+
+/**
+ * يثبّت وقت الزيارة البذرة على لحظة ثابتة.
+ * بذرة الطلبات بتزرع الزيارة بساعة القاعدة (now())، واختبارات الـ bootstrap بتمر على نوافذ زمنية
+ * ثابتة (من 2026-12-01 فما بعد)، فلو الوقت الحقيقي دخل النافذة كان العدّ المتوقع بيطلع زائد
+ * والاختبار بيقع حسب تاريخ التشغيل مش حسب الكود. التثبيت بيخلي النتيجة واحدة مهما كان اليوم.
+ *
+ * @param owner اتصال المالك: التثبيت على بذرة المخزن مش على بيانات المستأجر
+ */
+async function pinSeededSession(owner: postgres.Sql): Promise<void> {
+  await owner`UPDATE service_sessions SET occurred_at=${SEEDED_SESSION_AT}::timestamptz,
+      recorded_at=${SEEDED_SESSION_AT}::timestamptz, business_date=${SEEDED_SESSION_DAY}::date
+    WHERE id=${ORDER_IDS.session}`;
+}
+
 export async function ratingSchedulingFixture() {
   const testDb = await createTestDatabase();
   await seedTwoTenants(testDb.ownerUrl);
   const owner = postgres(testDb.ownerUrl, { max: 4, onnotice: () => undefined });
   await seedOrders(owner);
+  await pinSeededSession(owner);
   const ids = systemUuidV7();
   const db = createDatabase({ url: testDb.appUrl, ids, maxConnections: 6 });
   const clock = {
