@@ -164,11 +164,60 @@ it('DP-19 approver is performer sets approver_is_performer true and emits Discou
     expect(row2['approver_is_performer']).toBe(false);
 
     const events = await fetchOutboxEvents(f);
-    const decisionEvent = events.find((e) => (e['payload'] as Record<string, unknown>)?.['decided_by'] === f.performerUserId);
+    const decisionEvent = events.find((event) => {
+      const body = event['payload'] as { decided_by: string; proposals: Array<{ id: string }> };
+      return body.decided_by === f.performerUserId && body.proposals.some((proposal) => proposal.id === p1.id);
+    });
     expect(decisionEvent).toBeDefined();
-    const payload = decisionEvent?.['payload'] as { proposals: Array<{ id: string }> };
+    const payload = decisionEvent?.['payload'] as { decision_id: string; decided_at: string; proposals: Array<{ id: string }> };
     expect(payload.proposals).toHaveLength(1);
     expect(payload.proposals[0]?.id).toBe(p1.id);
+    // مفتاح القرار هو الاقتراح الموسوم، ووقته هو وقت القرار المحفوظ في نفس المعاملة.
+    expect(payload.decision_id).toBe(p1.id);
+    expect(payload.decided_at).toBe(new Date(row1['decided_at'] as string).toISOString());
+    // معرّف الـ aggregate هو مفتاح القرار نفسه، ومعرّف الصف يبقى UUID جديداً.
+    expect(decisionEvent?.['aggregate_id']).toBe(payload.decision_id);
+    expect(decisionEvent?.['aggregate_type']).toBe('discount_approval_decision');
+    expect(decisionEvent?.['id']).not.toBe(payload.decision_id);
+  } finally {
+    await endMembership(f, roleMem);
+  }
+});
+
+it('DP-19c the decision key is the first flagged proposal in the database order, whatever order the request lists', async () => {
+  const roleMem = await grantPerformerApprovalRole(f, 'branch_manager', 3000);
+  try {
+    const proposals = await requestBatchProposals(f, [
+      { employeeIndex: 1, discount: '5.000' },
+      { employeeIndex: 1, discount: '5.000' },
+    ]);
+    const p1 = must(proposals[0]);
+    const p2 = must(proposals[1]);
+    // الترتيب القانوني هو ترتيب القاعدة `ORDER BY id` نفسه الذي يقفل به `lockDiscountDecisions`.
+    const canonical = await f.h.owner`SELECT id FROM discount_proposals
+      WHERE company_id=${f.company} AND id = ANY(${[p1.id, p2.id]}::uuid[]) ORDER BY id`;
+    const canonicalIds = canonical.map((row) => row['id'] as string);
+    expect(canonicalIds).toHaveLength(2);
+    const reversed = [...canonicalIds].reverse();
+    const termsHashOf = (id: string) => (id === p1.id ? p1.terms_hash : p2.terms_hash);
+
+    await decide.execute({
+      ...decideContext(f, f.performerUserId),
+      decision: 'APPROVE',
+      input: { proposal_ids: reversed, terms_hashes: reversed.map(termsHashOf) },
+    });
+
+    const events = await fetchOutboxEvents(f);
+    const decisionEvent = events.find((event) => {
+      const body = event['payload'] as { proposals: Array<{ id: string }> };
+      return body.proposals.length === 2 && body.proposals.some((proposal) => proposal.id === p1.id);
+    });
+    expect(decisionEvent).toBeDefined();
+    const payload = decisionEvent?.['payload'] as { decision_id: string; proposals: Array<{ id: string }> };
+    expect(payload.decision_id).toBe(canonicalIds[0]);
+    expect(payload.decision_id).not.toBe(reversed[0]);
+    expect(payload.proposals.map((proposal) => proposal.id).sort()).toEqual([...canonicalIds].sort());
+    expect(decisionEvent?.['aggregate_id']).toBe(canonicalIds[0]);
   } finally {
     await endMembership(f, roleMem);
   }
