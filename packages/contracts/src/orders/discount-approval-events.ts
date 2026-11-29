@@ -63,11 +63,15 @@ const decisionFields = {
 /**
  * DA-Q3 (وليد، 2026-10-21؛ spec 057 D-19): حدث واحد لكل معاملة موافقة فيها مقترح واحد على الأقل approver_is_performer
  * (لقطة وقت الطلب ∪ الربط الحالي)؛ proposals هي المقترحات الموسومة فقط. الرفض والموافقة بلا وسم لا يُصدرانه.
- * عقد الكتابة: الشكل القديم وحده، حتى لا يتغيّر ما ينشره الـ API في هذه المرحلة.
+ * عقد الكتابة (مرحلة الكاتب): `decision_id` هو مفتاح القرار الثابت — معرّف أول اقتراح موسوم بترتيب `uuid` القانوني،
+ * أي ترتيب `ORDER BY id` في القاعدة — و`decided_at` هو وقت القرار المحفوظ في نفس المعاملة؛ بهما للـ outbox
+ * مفتاح قرار ثابت بدل الاعتماد على معرّف الصف (issue #481).
  */
 export const discountApprovedByPerformer = z.strictObject({
   schema_version: z.literal(1),
+  decision_id: id,
   ...decisionFields,
+  decided_at: timestamp,
   proposals: z.array(approvedProposal).min(1).max(20),
 }).refine((event) => new Set(event.proposals.map((proposal) => proposal.id)).size === event.proposals.length)
   .meta({ id: 'DiscountApprovedByPerformer' });

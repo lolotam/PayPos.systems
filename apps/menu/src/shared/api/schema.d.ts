@@ -9336,6 +9336,8 @@ export interface components {
             /** @enum {number} */
             schema_version: 1;
             /** Format: uuid */
+            decision_id: string;
+            /** Format: uuid */
             business_id: string;
             /** Format: uuid */
             branch_id: string;
@@ -9345,6 +9347,8 @@ export interface components {
             decider_label_ar: string;
             /** @enum {string} */
             decided_via: "PIN" | "REMOTE";
+            /** Format: date-time */
+            decided_at: string;
             proposals: {
                 /** Format: uuid */
                 id: string;

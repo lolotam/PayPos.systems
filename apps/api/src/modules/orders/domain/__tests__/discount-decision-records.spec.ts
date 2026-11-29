@@ -14,6 +14,10 @@ import type {
 
 const NOW = new Date('2026-10-15T10:00:00.000Z');
 const EXPIRES_AT = new Date('2026-10-16T10:00:00.000Z');
+// معرّفات uuid مرتّبة: EARLIEST غير موسوم، وEARLIER هو أول اقتراح *موسوم*، وLATER هو الثاني.
+const EARLIEST = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2a';
+const EARLIER = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b';
+const LATER = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c';
 
 const REMOTE_CHANNEL: DiscountDecisionChannel = { decided_via: 'REMOTE', decided_device_id: null };
 
@@ -160,12 +164,14 @@ describe('discountApprovedByPerformerEvent', () => {
     const event = discountApprovedByPerformerEvent(plan, locked, EVENT_CONTEXT);
     expect(event).toEqual({
       schema_version: 1,
+      decision_id: 'prop-1',
       business_id: 'biz-1',
       branch_id: 'branch-1',
       decided_by: 'user-approver',
       decider_label_en: 'Layla (Branch Manager)',
       decider_label_ar: 'ليلى (مديرة فرع)',
       decided_via: 'REMOTE',
+      decided_at: NOW.toISOString(),
       proposals: [
         {
           id: 'prop-1',
@@ -176,6 +182,32 @@ describe('discountApprovedByPerformerEvent', () => {
         },
       ],
     });
+  });
+});
+
+describe('discountApprovedByPerformerEvent decision key', () => {
+  it('names the decision by the first flagged proposal in the uuid order, whatever the request order is', () => {
+    const plan: DiscountDecisionPlan = {
+      decision: 'APPROVE',
+      decided_by: 'user-approver',
+      decided_by_membership_id: 'mem-approver',
+      decided_at: NOW,
+      has_performer_flag: true,
+      proposals: [
+        sampleDecision(LATER, { approver_is_performer: true }),
+        sampleDecision(EARLIER, { approver_is_performer: true }),
+        sampleDecision(EARLIEST, { approver_is_performer: false }),
+      ],
+    };
+    const locked = [
+      sampleLocked(LATER),
+      sampleLocked(EARLIER),
+      sampleLocked(EARLIEST),
+    ];
+    const event = discountApprovedByPerformerEvent(plan, locked, EVENT_CONTEXT);
+    // الاقتراح غير الموسوم هو الأصغر في ترتيب القاعدة، ومع ذلك المفتاح هو أول *موسوم*.
+    expect(event?.decision_id).toBe(EARLIER);
+    expect(event?.proposals.map((proposal) => proposal.id)).toEqual([LATER, EARLIER]);
   });
 });
 
