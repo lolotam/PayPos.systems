@@ -122,7 +122,27 @@ describe('the app-association documents on the POS host', () => {
       expect(document.applinks.details[0].appIDs).toEqual([
         'ABCDE12345.systems.pospay.business.staging',
       ]);
-      expect(document.applinks.details[0].paths).toEqual(['/personal', '/personal/*']);
+      // الشكل الحديث: `appIDs` مع `components`. الشكل القديم (`appID` + `paths`) مالوش
+      // مكان جنب `appIDs`، فالمزيج بين الاتنين مستند مش صحيح.
+      expect(document.applinks.details[0].components).toEqual([
+        { '/': '/personal' },
+        { '/': '/personal/*' },
+      ]);
+      expect(document.applinks.details[0].paths).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  test('a flavour field inside the config cannot redirect the published document', () => {
+    const dir = configDir({
+      staging: { flavour: 'production', sha256CertFingerprints: [FINGERPRINT] },
+    });
+    const out = outputDir();
+    try {
+      expect(readConfig(dir, 'staging').flavour).toBe('staging');
+      expect(renderAll(dir, out)).toEqual(['.well-known/assetlinks.staging.json']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(out, { recursive: true, force: true });
@@ -198,5 +218,18 @@ describe('the application id stays the same across the shell and the configs', (
     const committed = join(REPO_ROOT, 'apps/pos/assetlinks');
     expect(readConfig(committed, 'staging').packageName).toBe(EXPECTED_PACKAGE_NAMES.staging);
     expect(readConfig(committed, 'production').packageName).toBe(EXPECTED_PACKAGE_NAMES.production);
+  });
+
+  test('the committed configs hold the approved staging fingerprint and no production one', () => {
+    const committed = join(REPO_ROOT, 'apps/pos/assetlinks');
+    const staging = readConfig(committed, 'staging');
+    const production = readConfig(committed, 'production');
+    // البصمة المعتمدة على staging، وبس: البصمة دي بتتوقّع نسخة واحدة، والـhost بيقدّمها
+    // على الـhost بتاع staging. Production فاضية لحد ما Play App Signing يتعتمد.
+    expect(staging.fingerprints).toHaveLength(1);
+    expect(production.fingerprints).toEqual([]);
+    // مستند Apple لسه غايب: مفيش Team ID (APP-Q3)، فالـhost بيرد 404 عليه.
+    expect(staging.appleTeamId).toBe('');
+    expect(production.appleTeamId).toBe('');
   });
 });

@@ -16,6 +16,9 @@ and Abu Salem picked the same option the same day (final).
 **Scope.** The shell, its start screen, offline cold start, the checks of the auth spike (M-1c), and what is hidden on
 native. Out of scope: signed builds and store uploads (M-2), the cashier selling screens (MOB-18, not built yet in the
 PWA either), native push (MOB-19), the minimum-version check (M-1f, its own spec), the customer app (MOB-16).
+**One exception, recorded by ADR-0055 addendum (g) (#1398, O-6):** the **staging** Android build is signed
+with one staging key, so the owner can test the App Links flow on a real device. Android production, the iOS
+association and every store upload stay out of scope and deferred to M-2.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -332,6 +335,14 @@ matching association files (`/.well-known/apple-app-site-association`, `/.well-k
 O-6, an operations step of its own. Those files need the Apple Team ID and the Play App Signing certificate
 fingerprint, which exist only once the company's accounts and signing keys do (O-2, O-3), so a tapped link opens the
 app only from M-2 on; until then the employee connects through the «عندي لينك» paste.
+**The staging exception (#1398, ADR-0055 addendum (g)).** On **staging** only, the Android half of this is already
+live: the POS host serves `/.well-known/assetlinks.json` as `application/json` with the approved staging certificate
+fingerprint (`apps/pos/assetlinks/staging.json`, a public build config, not a secret), and the staging build is
+signed with the matching key by a `main`-only workflow (the `mobile-staging` environment). A tapped link therefore
+opens the app on staging from this change on, while **production** still answers 404 until the Play App Signing
+certificate is approved and the **Apple** document stays absent (404) on every host until the Team ID (APP-Q3, M-2).
+The fingerprint in the public config and the certificate that signed the installed build must be the same one: a
+mismatch is exactly the failure #1398 reports (the link opens the web page instead of the app).
 
 ### Permissions
 
@@ -398,6 +409,15 @@ None published, none consumed.
   `dataExtractionRules` and `fullBackupContent` all present); the Android project carries the
   verified `intent-filter` (link verification itself is O-6, in M-2). **Build checks** (M-1b): the iOS project
   carries the Associated Domains entitlement in its entitlements file (an unsigned simulator build cannot embed it).
+- **Link checks** (O-6, #1398, staging only, ADR-0055 addendum (g)): the POS image that CI publishes serves
+  `/.well-known/assetlinks.json` on the staging host as `application/json` with the approved fingerprint, answers
+  404 for the Apple document, for production and for every other well-known path, and still answers the app shell
+  on `/` and `/personal` (checked against the real image by `scripts/staging/pos-assetlinks-image-smoke.mjs`). The
+  signing workflow refuses to sign when the approved fingerprint list is empty, and fails when the certificate that
+  signed the APK is not the approved one. **Device checks** (the owner's, on a real Android phone, staging): the
+  signed staging APK installs (on a clean device or profile, or after a manual uninstall of the debug build — the
+  same application id refuses an update signed with another certificate), the manager's `/personal` link opens the
+  app and not the web page, and the fingerprint of the installed build is the approved one.
 - **Device checks** (M-1c, recorded in [plan.md](plan.md)): (a) pairing, (b) staff PIN session, (c) personal OTP
   session, each surviving a restart; (d) the camera, split by PP-58.5 into (d1) the camera opens and reads a QR through the connect-screen scan and
   (d2) attendance by camera; (e) passkey behaviour. Android on a real phone; iOS

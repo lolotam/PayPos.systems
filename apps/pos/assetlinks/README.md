@@ -15,8 +15,9 @@
 
 - `sha256CertFingerprints` غير فاضية ← `/.well-known/assetlinks.<flavour>.json` (JSON).
 - `appleTeamId` مش فاضي ← `/.well-known/apple-app-site-association.<flavour>.json` (JSON).
-- **قائمة فاضية = مفيش مستند = 404.** وده هو الوضع الحالي: الـhost بيرد 404 لحد ما المالك
-  يوافق على بصمة.
+- **قائمة فاضية = مفيش مستند = 404.** وده وضع `production.json` دلوقتي: مفيش بصمة معتمدة
+  لسه، فالـhost بيرد 404 لحد ما المالك يوافق على بصمة Play App Signing. ملف `staging.json`
+  فيه البصمة المعتمدة، فالـhost بتاع staging بيقدّم المستند (200 `application/json`).
 
 ## وش الـowner بيحطه في `staging.json`
 
@@ -30,10 +31,17 @@
 
 من غير كولون كمان مقبول، والاثنين بيتحولوا لنفس الشكل وقت البناء.
 
+البصمة المعتمدة على `staging` دلوقتي:
+
+```
+76:64:91:01:7E:36:19:B9:C9:8D:35:02:78:88:80:DB:32:6D:13:C4:81:58:AE:BB:8A:08:A3:14:64:A1:FC:AA
+```
+
 ### من فين تجيب البصمة
 
 1. **من الـCI:** شغلانة `android staging (signed)` في workflow «Mobile staging signing» بتطبع
-   سطر `SHA256:` من الشهادة اللي وقّعت البناء — وده نفس الملف بالظبط.
+   سطر `signing certificate SHA-256: ...` من الشهادة اللي وقّعت البناء — وده نفس الملف بالظبط.
+   الشغلانة نفسها بتصدّر الشهادة DER وبتحسب الـdigest عليها، فمفيش تحليل لنص keytool.
 2. **من جهاز المالك:** `keytool -list -v -keystore <الملف> -alias <الاسم>` وخد سطر `SHA256:`.
 
 ### شرط القبول (cert-match)
@@ -56,6 +64,8 @@ production لازم يتوقّع بشهادة واحدة، مش بالمفتاح
 
 فاضي لحد ما الـTeam ID يتكوّن (APP-Q3، خطوة O-6 في M-2). ساعتها الملف بينتج
 `apple-app-site-association.<flavour>.json` اللي بيقيّد Universal Links على `/personal` بس.
+المستند بالشكل الحديث بتاع Apple: `appIDs` مع `components`، وكل مسار في `applePaths` بيتكتب
+`{"/": <المسار>}` — والشكل القديم (`appID` + `paths`) مالوش مكان جنب `appIDs`.
 
 ## مين بيغيّر الملفات دي
 

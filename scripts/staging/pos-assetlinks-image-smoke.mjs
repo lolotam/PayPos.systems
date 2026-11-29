@@ -1,33 +1,77 @@
 #!/usr/bin/env node
 // pos-assetlinks-image-smoke — فحص صورة الـPOS لملفات ارتباط التطبيق (#1398، O-6).
-// السكربت بيبني `deploy/pos-nginx.conf` الحقيقي في صورة nginx الحقيقية مع fixture
-// اصطناعية (بصمة محدش وافق عليها وقشرة تطبيق وهمية)،Fixture دي بتعدّي على الـrenderer
-// الحقيقي عشان الفحص يغطّي السلسلة كلها: من الإعداد العام، لحد الرد اللي بيرجع من الـhost.
+// السكربت بيبني `deploy/Dockerfile.pos` الحقيقي — نفس الصورة اللي CI بينشرها على الـPOS
+// host — فالبناء جواها بيشغّل نسخة الـPOS وبيشغّل الـrenderer الحقيقي، فالفحص بيغطّي
+// السلسلة كلها: من الإعداد العام المراجَع، لحد الرد اللي بيرجع من الـhost. لو الـrenderer
+// بطّل ينشر المستند، أو الـDockerfile بطّل ينسخه، الفحص بيفشل.
 // وبعدين بيسأل الحاوية اللي شغالة نفس الأسئلة اللي بيسألها الـverifier بتاع Apple و Android:
-//   - الـhost بتاع staging بيرد المستند كـJSON من غير redirect؛
-//   - host مالوش مستند معتمد بيرد 404، وكمان كل مسار تاني في `/.well-known/`؛
-//   - `/personal` لسه بيرجع لصفحة التطبيق.
-// الـfixture اصطناعي عن قصد: البصمة المعتمدة بتاعة المالك، والفحص ما ينشرش بصمة حقيقية ولا
-// بصمة شفناها من بناء مؤقت.
+//   - الـhost بتاع staging بيرد المستند كـJSON من غير redirect، بالبصمة المعتمدة في
+//     `apps/pos/assetlinks/staging.json`؛
+//   - مستند Apple غايب (مفيش Team ID لسه)، فبيرد 404 على المضيفين كلهم؛
+//   - production مفيش له بصمة معتمدة، فبيرد 404؛
+//   - كل مسار تاني في `/.well-known/` — و`/.well-known` من غير شرطة كمان — بيرد 404؛
+//   - `/` و`/personal` لسه بيرجعوا لصفحة التطبيق.
+// البصمة اللي بيتأكد منها هي البصمة العامة المعتمدة في المستودع، وهي عامة بطبيعتها —
+// بتتبعت جوه كل APK متوقّع — فمفيش سر بيتنشر في الفحص ولا في الصورة.
 
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { renderAll } from '../../apps/pos/scripts/render-assetlinks.mjs';
+import { AssetlinksConfigError, normalizeFingerprint } from '../../apps/pos/scripts/render-assetlinks.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const NGINX_IMAGE = 'nginxinc/nginx-unprivileged:1.30.5-alpine';
 const STAGING_HOST = 'pos.staging.pospay.systems';
 const PRODUCTION_HOST = 'pos.pospay.systems';
 const UNKNOWN_HOST = 'pos.example.invalid';
-const SHELL_MARKER = 'pospay-smoke-shell';
-// بصمة مش شهادة ومش ممكن تكون شهادة: هدفها بس تثبت إن الملف اللي المالك يوافق عليه هو
-// الملف اللي الـhost بيقدّمه.
-const SYNTHETIC_FINGERPRINT = Array.from({ length: 32 }, () => '5A').join(':');
+const STAGING_PACKAGE = 'systems.pospay.business.staging';
+const STAGING_API_URL = 'https://api.staging.pospay.systems';
+// مهلة الطلب: الحاوية اللي مش بترد بتوقّع الفحص، مش تعلّقه.
+const REQUEST_TIMEOUT_MS = 10000;
+
+/**
+ * البصمة المعتمدة في الإعداد العام المراجَع. الفحص بيبني على البصمة دي بالظبط، فما ينفع
+ * البصمة تتغيّر من غير ما الاستنظار في CI يغيّر معاها.
+ */
+function approvedStagingFingerprint() {
+  const config = JSON.parse(
+    readFileSync(join(REPO_ROOT, 'apps', 'pos', 'assetlinks', 'staging.json'), 'utf8'),
+  );
+  const fingerprints = config.sha256CertFingerprints ?? [];
+  if (fingerprints.length === 0) {
+    throw new AssetlinksConfigError('the committed staging config has no approved fingerprint');
+  }
+  return normalizeFingerprint(fingerprints[0]);
+}
+
+/**
+ * الأسئلة بتاخد مسار وhost نصّين: أي قيمة تانية (مسار مش موجود في الإعداد مثلاً) بتترفض
+ * بخطأ مُصنَّف قبل ما الحاوية تتفتح، مش بخطأ غامض جوه الطلب.
+ */
+function validateChecks(checks) {
+  for (const entry of checks) {
+    if (typeof entry.name !== 'string' || entry.name === '') {
+      throw new AssetlinksConfigError('every check needs a name');
+    }
+    if (typeof entry.host !== 'string' || entry.host === '') {
+      throw new AssetlinksConfigError(`the check ${entry.name} has no host`);
+    }
+    if (typeof entry.path !== 'string' || !entry.path.startsWith('/')) {
+      throw new AssetlinksConfigError(`the check ${entry.name} has no absolute path`);
+    }
+  }
+}
+
+/** بيقرا رد الـhost كـJSON، أو بيرجّع null لو الرد مش JSON أصلاً. */
+function parseDocument(body) {
+  try {
+    return JSON.parse(body);
+  } catch {
+    return null;
+  }
+}
 
 /** الأسئلة اللي الـverifier هيسألها، وكل واحد باسمه وشكل الرد المتوقّع. */
 const CHECKS = [
@@ -39,20 +83,22 @@ const CHECKS = [
       status: 200,
       contentType: 'application/json',
       noRedirect: true,
-      bodyMatches: (body) =>
-        body.includes(SYNTHETIC_FINGERPRINT) && body.includes('systems.pospay.business.staging'),
+      bodyMatches: (body, fingerprint) => {
+        const document = parseDocument(body);
+        const target = document?.[0]?.target;
+        return (
+          target?.package_name === STAGING_PACKAGE &&
+          Array.isArray(target.sha256_cert_fingerprints) &&
+          target.sha256_cert_fingerprints.includes(fingerprint)
+        );
+      },
     },
   },
   {
-    name: 'the staging host answers the Apple association document',
+    name: 'the staging host answers 404 for the Apple document',
     host: STAGING_HOST,
     path: '/.well-known/apple-app-site-association',
-    expect: {
-      status: 200,
-      contentType: 'application/json',
-      noRedirect: true,
-      bodyIncludes: 'applinks',
-    },
+    expect: { status: 404 },
   },
   {
     name: 'the production host answers 404 until Play App Signing',
@@ -79,10 +125,16 @@ const CHECKS = [
     expect: { status: 404 },
   },
   {
+    name: 'the bare well-known path answers 404',
+    host: STAGING_HOST,
+    path: '/.well-known',
+    expect: { status: 404 },
+  },
+  {
     name: '/personal still falls back to the app shell',
     host: STAGING_HOST,
     path: '/personal',
-    expect: { status: 200, contentType: 'text/html', bodyIncludes: SHELL_MARKER },
+    expect: { status: 200, contentType: 'text/html' },
   },
   {
     name: 'the root answers the app shell',
@@ -102,61 +154,8 @@ export function dockerAvailable() {
   return docker(['version', '--format', '{{.Server.Version}}']).status === 0;
 }
 
-/**
- * الإعداد الاصطناعي: بصمة مش شهادة ومش ممكن تكون شهادة، وTeam ID وهمي. هدفها تثبت إن
- * الملف اللي المالك يوافق عليه هو الملف اللي الـhost بيقدّمه، من غير ما تبانش شهادة
- * حقيقية في أي build.
- */
-function writeSyntheticConfig(dir) {
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, 'staging.json'),
-    JSON.stringify({
-      packageName: 'systems.pospay.business.staging',
-      bundleId: 'systems.pospay.business.staging',
-      sha256CertFingerprints: [SYNTHETIC_FINGERPRINT],
-      appleTeamId: 'ABCDE12345',
-      applePaths: ['/personal', '/personal/*'],
-    }),
-  );
-  writeFileSync(
-    join(dir, 'production.json'),
-    JSON.stringify({
-      packageName: 'systems.pospay.business',
-      bundleId: 'systems.pospay.business',
-      sha256CertFingerprints: [],
-      appleTeamId: '',
-      applePaths: ['/personal', '/personal/*'],
-    }),
-  );
-}
-
-/**
- * الـfixture: إعداد nginx الحقيقي، وقشرة وهمية، والمستندات اللي بيولّدها الـrenderer
- * الحقيقي من الإعداد الاصطناعي. السكربت بيمرّ على الـrenderer عشان الفحص يغطّي السلسلة
- * كلها: من الإعداد العام، لحد الرد اللي بيرجع من الـhost.
- */
-function writeFixture(dir) {
-  const html = join(dir, 'html');
-  mkdirSync(html, { recursive: true });
-  writeFileSync(join(html, 'index.html'), `<!doctype html><title>${SHELL_MARKER}</title>\n`);
-  writeSyntheticConfig(join(dir, 'config'));
-  renderAll(join(dir, 'config'), html);
-  mkdirSync(join(dir, 'conf'), { recursive: true });
-  copyFileSync(join(REPO_ROOT, 'deploy', 'pos-nginx.conf'), join(dir, 'conf', 'default.conf'));
-  writeFileSync(
-    join(dir, 'Dockerfile'),
-    [
-      `FROM ${NGINX_IMAGE}`,
-      'COPY conf/default.conf /etc/nginx/conf.d/default.conf',
-      'COPY --chown=nginx:nginx html/ /usr/share/nginx/html/',
-      '',
-    ].join('\n'),
-  );
-}
-
 /** GET واحد على الحاوية، بالـhost اللي الـverifier هيسأل بيه. */
-function get(port, host, path) {
+function get(port, host, path, timeoutMs = REQUEST_TIMEOUT_MS) {
   return new Promise((resolvePromise, rejectPromise) => {
     const call = request(
       { host: '127.0.0.1', port, path, method: 'GET', headers: { host } },
@@ -172,6 +171,10 @@ function get(port, host, path) {
         );
       },
     );
+    // الطلب مربوط بمهلة: حاوية مش بترد بتوقّع الفحص بدل ما تعلّقه للأبد.
+    call.setTimeout(timeoutMs, () => {
+      call.destroy(new Error(`no answer within ${timeoutMs} ms: ${host}${path}`));
+    });
     call.on('error', rejectPromise);
     call.end();
   });
@@ -181,7 +184,7 @@ function get(port, host, path) {
 async function waitForPort(port, attempts = 40) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
-      const response = await get(port, STAGING_HOST, '/');
+      const response = await get(port, STAGING_HOST, '/', 2000);
       if (response.status > 0) return true;
     } catch {
       // السيرفر لسه مش بيسمع
@@ -192,7 +195,7 @@ async function waitForPort(port, attempts = 40) {
 }
 
 /** توقّع واحد على رد واحد؛ رسالة الفشل بتقول المتوقّع واللي جه. */
-function evaluateResponse(name, response, expect) {
+function evaluateResponse(name, response, expect, fingerprint) {
   const problems = [];
   if (expect.status !== undefined && response.status !== expect.status) {
     problems.push(`status ${response.status}, expected ${expect.status}`);
@@ -203,10 +206,7 @@ function evaluateResponse(name, response, expect) {
       problems.push(`content-type ${JSON.stringify(contentType)}, expected ${expect.contentType}`);
     }
   }
-  if (expect.bodyIncludes !== undefined && !response.body.includes(expect.bodyIncludes)) {
-    problems.push(`the body does not contain ${JSON.stringify(expect.bodyIncludes)}`);
-  }
-  if (expect.bodyMatches !== undefined && !expect.bodyMatches(response.body)) {
+  if (expect.bodyMatches !== undefined && !expect.bodyMatches(response.body, fingerprint)) {
     problems.push('the body does not match the expected document');
   }
   if (expect.noRedirect === true) {
@@ -220,11 +220,21 @@ function evaluateResponse(name, response, expect) {
   return { name, ok: problems.length === 0, detail: problems.join('; ') };
 }
 
-/** بيبني الصورة من الـfixture ويرفعها. */
-function buildFixtureImage(dir, tag) {
-  const build = docker(['build', '--quiet', '-t', tag, dir]);
+/** بيبني صورة الـPOS الحقيقية من `deploy/Dockerfile.pos` ويرفعها. */
+function buildPosImage(tag) {
+  const build = docker([
+    'build',
+    '--quiet',
+    '--file',
+    join('deploy', 'Dockerfile.pos'),
+    '--build-arg',
+    `VITE_API_URL=${STAGING_API_URL}`,
+    '--tag',
+    tag,
+    REPO_ROOT,
+  ]);
   if (build.status !== 0) {
-    throw new Error(`the image build failed: ${build.stderr.trim() || build.stdout.trim()}`);
+    throw new Error(`the POS image build failed: ${build.stderr.trim() || build.stdout.trim()}`);
   }
 }
 
@@ -244,17 +254,17 @@ function startContainer(tag) {
 }
 
 /**
- * بيبني الصورة، بيشغّلها، ويسأل كل سؤال. بيرجّع الأسئلة اللي اتسألت، عشان المتصل يطبعها
- * من غير ما يشغّل الحاوية تاني.
+ * بيبني صورة الـPOS الحقيقية، بيشغّلها، ويسأل كل سؤال. بيرجّع الأسئلة اللي اتسألت، عشان
+ * المتصل يطبعها من غير ما يشغّل الحاوية تاني.
  */
 export async function runSmoke({ keep = false } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'pos-assetlinks-smoke-'));
+  const fingerprint = approvedStagingFingerprint();
+  validateChecks(CHECKS);
   const tag = `pospay-pos-assetlinks-smoke:${process.pid.toString(36)}`;
   let container = '';
   const checks = [];
   try {
-    writeFixture(dir);
-    buildFixtureImage(dir, tag);
+    buildPosImage(tag);
     const started = startContainer(tag);
     container = started.container;
     if (!(await waitForPort(started.port))) {
@@ -262,7 +272,7 @@ export async function runSmoke({ keep = false } = {}) {
     }
     for (const entry of CHECKS) {
       const response = await get(started.port, entry.host, entry.path);
-      checks.push(evaluateResponse(entry.name, response, entry.expect));
+      checks.push(evaluateResponse(entry.name, response, entry.expect, fingerprint));
     }
   } finally {
     if (container !== '' && !keep) {
@@ -270,7 +280,6 @@ export async function runSmoke({ keep = false } = {}) {
     }
     if (!keep) {
       docker(['image', 'rm', '--force', tag]);
-      rmSync(dir, { recursive: true, force: true });
     }
   }
   return { ok: checks.every((entry) => entry.ok), checks };

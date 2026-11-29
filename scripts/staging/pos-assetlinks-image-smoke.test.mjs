@@ -1,7 +1,7 @@
 // فحص صورة الـPOS لملفات ارتباط التطبيق (#1398، O-6) — بيشتغل مع `node --test`.
-// الفحص بيبني `deploy/pos-nginx.conf` الحقيقي في صورة nginx الحقيقية ويسأل الحاوية نفس
-// الأسئلة اللي الـAndroid و iOS هيسألوها. الـfixture اصطناعي، فمفيش بصمة معتمدة ولا
-// شهادة حقيقية بتنشره.
+// الفحص بيبني `deploy/Dockerfile.pos` الحقيقي (نفس صورة الـPOS اللي CI بينشرها) ويسأل
+// الحاوية نفس الأسئلة اللي الـAndroid و iOS هيسألوها، بالبصمة المعتمدة في
+// `apps/pos/assetlinks/staging.json`. البصمة دي عامة بطبيعتها، فمفيش سر بيتنشر.
 // جهاز من غير docker daemon بيخطّي الفحص بدل ما يفشله؛ الـCI بيشغّله على الـubuntu runners.
 
 import test from 'node:test';
@@ -14,10 +14,12 @@ const available = dockerAvailable();
 /** الأسئلة اللي لازم الفحص يسألها، فلو واحدة اتشالت الفحص بيبقى ناقص. */
 const REQUIRED_SCENARIOS = [
   'the staging host answers the association document',
-  'the staging host answers the Apple association document',
+  'the staging host answers 404 for the Apple document',
   'the production host answers 404 until Play App Signing',
+  'the production host answers 404 for the Apple document',
   'an unknown host answers 404',
   'any other well-known path answers 404',
+  'the bare well-known path answers 404',
   '/personal still falls back to the app shell',
 ];
 

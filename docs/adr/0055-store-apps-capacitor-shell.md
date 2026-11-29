@@ -641,7 +641,9 @@ waits for the Team ID (APP-Q3, the O-6 part of M-2).
    `apple-app-site-association.<flavour>.json`), an exact-match location for
    `/.well-known/assetlinks.json` and one for `/.well-known/apple-app-site-association` that
    answer `application/json` without a redirect, and a `location ^~ /.well-known/` that answers
-   404 for every other well-known path. The `/personal` SPA fallback is unchanged, and a missing
+   404 for every other well-known path. The bare `/.well-known` path has its own exact-match
+   404, because without it the path would fall into the SPA location and answer the app shell.
+   The `/personal` SPA fallback is unchanged, and a missing
    document answers 404 instead of the app shell. The document's media type is set explicitly,
    because the verifier that fetches it does not follow a redirect and must receive the document
    itself.
@@ -669,10 +671,29 @@ waits for the Team ID (APP-Q3, the O-6 part of M-2).
    the runner's temporary directory, outside the repository, with mode 600, and a step that always
    runs removes it; it is never printed and never uploaded as an artifact. The ordinary debug
    builds of `mobile.yml` are untouched, keep their own trigger, and never see a secret.
+   Every action the workflow runs is pinned to a full commit SHA, because a mutable tag that
+   moves is code that runs in the same job as the signing secrets. The secrets themselves never
+   reach a command line: Gradle reads the injected signing properties from the environment
+   (`ORG_GRADLE_PROJECT_*`, Gradle's own mechanism for project properties), and `keytool` reads
+   the keystore password from its prompt on stdin (JDK 21 has no `-storepass:env`). Only the
+   keystore path, which is not a secret, is passed as a `-P` argument. The workflow runs on a
+   push to `main` that touches the app's own inputs (`apps/business/**`, `apps/pos/**`,
+   `packages/**`, the workspace manifests and the workflow file), so a documentation-only merge
+   does not spend runner minutes on a signed build. Its concurrency group is
+   `mobile-staging-signing-<ref>`: separate from the release group `mobile-staging-release` of
+   decision 6 and from the debug builds of `mobile.yml`, because it is a different artifact with
+   different secrets, while keeping the same rule - a newer merge supersedes a build waiting in
+   the queue, never one that is running. The workflow builds the APK only; the AAB belongs to the
+   store upload of M-2. Before any secret is materialised, the job reads the synced flavour -
+   the app id, the host and the API origin inside the bundle that goes into the APK - so a
+   mis-synced flavour stops the run before a key is touched.
 6. **The environment is the owner's configuration.** `mobile-staging` restricts its deployment
    branches to `main`, which is the second half of the gate: even if the workflow changed, no
    other branch could open the secrets. The four secret values are entered by the account holder
-   on their own machine. No agent creates, reads or stores the key.
+   on their own machine. No agent creates, reads or stores the key. The branch rule is the
+   branch name and nothing else: the literal text `main branch` does not match the `main`
+   branch, so the environment would stay open to every branch. The rule has to read `main`
+   exactly, and until the owner confirms that correction the signed build stays on `HOLD`.
 7. **The certificate match is the acceptance rule.** The workflow compares the SHA-256 of the
    certificate that signed the APK with the SHA-256 of the keystore certificate and fails when
    they differ; the owner copies that same fingerprint into
@@ -680,32 +701,46 @@ waits for the Team ID (APP-Q3, the O-6 part of M-2).
    build makes the link open the web page, which is exactly the failure the issue reports.
    The fingerprint therefore belongs to the key, not to a run: one staging key keeps every
    staging build verifiable, and a key rotation updates the public config in the same change.
-8. **The check is a real image check.** `scripts/staging/pos-assetlinks-image-smoke.mjs` builds
-   the repository's own `deploy/pos-nginx.conf` into `nginxinc/nginx-unprivileged:1.30.5-alpine`
-   with a synthetic fixture - the fixture goes through the same renderer, so the check covers the
-   whole chain from the public config to the answer the host gives - and then asks the running
-   container what the Android and iOS verifiers ask: the staging host answers the document as
-   JSON without a redirect, a host with no approved document answers 404, every other well-known
-   path answers 404, and `/personal` still falls back to the app shell. The fixture is synthetic on
-   purpose, so neither an approved fingerprint nor one observed from a throwaway build is ever
-   published by a test. The script runs in CI through the existing `node --test` glob of
-   `scripts/staging/`, so no shared CI workflow changes.
+   The fingerprint is computed from the exported certificate itself (the DER export digested with
+   SHA-256, which is the definition of the certificate fingerprint) rather than by parsing
+   `keytool`'s human-readable output, whose shape and indentation differ between JDK releases.
+   An empty approved-fingerprint list refuses the signing run: a build that no host can verify
+   must not be published as a verified one.
+8. **The check is a real image check.** `scripts/staging/pos-assetlinks-image-smoke.mjs` builds the
+   repository's own `deploy/Dockerfile.pos` - the same image CI publishes - so the real build runs
+   the real renderer and the real copy step, and then asks the running container what the Android
+   and iOS verifiers ask: the staging host answers the document as JSON without a redirect and
+   with the approved fingerprint, the Apple document answers 404 on every host, production answers
+   404, every other well-known path answers 404 (the bare `/.well-known` included), and `/` and
+   `/personal` still fall back to the app shell. The check uses the committed public config, so a
+   renderer that stops publishing the document, or a Dockerfile that stops copying it, fails the
+   check instead of passing it. The fingerprint is public by nature, so publishing it in a test
+   image exposes nothing that the production image does not expose already. The script runs in CI
+   through the existing `node --test` glob of `scripts/staging/`, so no shared CI workflow
+   changes.
 9. **Nothing is deployed before the owner approves the nginx diff.** The change to
    `deploy/pos-nginx.conf` and the rollout of the new POS image are an operations change of
    decision 3, and they wait for Waleed's decision. The O-6 question stays open until then.
 
 **Consequences.**
 
-- The staging host answers 404 for `/.well-known/assetlinks.json` until the owner pastes an
-  approved fingerprint into `apps/pos/assetlinks/staging.json`. That is the intended state: the
-  file's absence is the 404, and the file appears only with an approved value in it.
+- The staging host answers 200 `application/json` for `/.well-known/assetlinks.json` with the
+  approved fingerprint in `apps/pos/assetlinks/staging.json`; production answers 404 until the
+  Play App Signing certificate is approved, and the Apple document answers 404 everywhere until
+  the Team ID. The file's absence is still what makes a host answer 404, so withdrawing the
+  fingerprint from the config puts the host back to 404.
 - The build of `apps/pos` gains one step, so the association documents are part of the same
   artifact as the rest of the PWA; a document that is no longer approved stops being served,
   because the renderer empties the directory before it writes.
 - The signing workflow spends ubuntu minutes on every push to `main`. The repository is public,
   so the runners are free, and no store account is touched.
+- The image check builds the whole POS image inside the `check` job, so that job spends a few
+  more minutes than it did; no shared CI workflow changed to make room for it.
 - iOS stays on the web until the Team ID and the AASA exist; this addendum unblocks the Android
   path on staging only, and it does not decide the production association.
 - The owner setup steps, the exact path of the public config, the certificate-match acceptance
-  rule and the deployment approval are written in `apps/business/README.md` and
-  `apps/pos/assetlinks/README.md`.
+  rule, the manual step from the debug build to the signed one and the deployment approval are
+  written in `apps/business/README.md` and `apps/pos/assetlinks/README.md`.
+- The signed build stays on `HOLD` until the owner confirms that the `mobile-staging` branch rule
+  reads `main` and not the literal text `main branch`; the four secret names are already in the
+  environment.

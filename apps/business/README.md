@@ -88,6 +88,9 @@ ignore pattern يقدر يخمّن اسم الملف ده.
 | `IOS_DISTRIBUTION_CERTIFICATE_PASSWORD` | |
 | `IOS_PROVISIONING_PROFILE_STAGING` | |
 | `IOS_PROVISIONING_PROFILE_PRODUCTION` | |
+| `ANDROID_UPLOAD_KEYSTORE_BASE64` | |
+| `ANDROID_UPLOAD_KEYSTORE_PASSWORD` | |
+| `ANDROID_UPLOAD_KEY_ALIAS` | |
 | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_STAGING` | |
 | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_PRODUCTION` | |
 
@@ -104,7 +107,8 @@ ignore pattern يقدر يخمّن اسم الملف ده.
 
 1. **Settings → Environments → New environment**، الاسم `mobile-staging`.
 2. **Deployment branches → Selected branches**، ضيف `main` بس. (ده اللي بيمنع أي شغلانة على
-   فرع تاني تفتح السر، حتى لو الـworkflow اتغيّر.)
+   فرع تاني تفتح السر، حتى لو الـworkflow اتغيّر.) **الاسم لازم يكون `main` بالحرف** —
+   أي نص تاني (زي `main branch`) مش بيطابق الـbranch، فبيسيب البيئة مفتوحة على أي فرع.
 3. **مفيش required reviewer** على البيئة دي (قرار ADR-0055 5) — الحماية هي حصر الفروع.
 4. **Environment secrets** — الأسماء الأربعة دي بالظبط، وقيمها من جهاز المالك:
 
@@ -120,16 +124,29 @@ ignore pattern يقدر يخمّن اسم الملف ده.
 اللي بتستهلكه: بينزل في مجلد مؤقت على الـrunner بره المستودع، بصلاحيات 600، وبيتشال قبل
 أي artifact. ما بينكتبش في log أبدًا.
 
+**الحالة دلوقتي (استلام المدير على `main`):** أسماء الأسرار الأربعة **موجودة** في البيئة.
+بس قاعدة الفروع مكتوبة بالنص الحرفي `main branch`، وده **غلط** — لازم تبقى `main` بالحرف.
+التشغيل الموقّع بيفضل `HOLD` لحد ما المدير يأكد تصحيح القاعدة دي.
+
 ### 2. البصمة المعتمدة في الإعداد العام
 
 الملف: **`apps/pos/assetlinks/staging.json`** → `sha256CertFingerprints`.
 
+البصمة المعتمدة دلوقتي (قيمة عامة — البصمة بتبقى جوه كل APK متوقّع، فمفيش سر هنا):
+
+```
+76:64:91:01:7E:36:19:B9:C9:8D:35:02:78:88:80:DB:32:6D:13:C4:81:58:AE:BB:8A:08:A3:14:64:A1:FC:AA
+```
+
 - **من فين البصمة:** من الـCI — شغلانة `android staging (signed)` في workflow «Mobile staging
-  signing» بتطبع سطر `signing certificate SHA-256: ...` — أو من جهاز المالك:
-  `keytool -list -v -keystore <الملف> -alias <الاسم>`، سطر `SHA256:`.
+  signing» بتطبع سطر `signing certificate SHA-256: ...`، وده المصدر المعتمد — أو من جهاز المالك:
+  `keytool -list -v -keystore <الملف> -alias <الاسم>`، سطر `SHA256:`. الشغلانة نفسها مش بتقرا
+  نص keytool: بتصدّر الشهادة DER وبتحسب الـdigest عليها، فمفيش تحليل نصوص ولا اختلاف شكل
+  بين إصدارات الـJDK.
 - **شرط القبول (cert-match):** البصمة في الملف لازم **تطابق** شهادة البناء اللي اتثبّت على
   الجهاز. لو اختلفت، الرابط هيفتح صفحة الويب مش التطبيق. عشان كده الفحص في الـCI بيقارن
-  بصمة الشهادة اللي وقّعت النسخة ببصمة المفتاح وبيفشل لو اختلفوا.
+  بصمة الشهادة اللي وقّعت النسخة ببصمة المفتاح وبيفشل لو اختلفوا، وبي رفض يوقّع أصلاً
+  لو قائمة البصمات المعتمدة فاضية.
 - **الفرق بين تشغيلين** (زي `46083272276` و`46196685018`) = البصمة القديمة ما بتغطّي البناء
   الجديد. لازم نفس المفتاح يتوقّع كل مرة، والبصمة في الملف تتحدّث معاه.
 - **`production.json`:** شهادة **Play App Signing** بس. ممنوع بصمة مفتاح debug أو أي مفتاح
@@ -142,10 +159,27 @@ ignore pattern يقدر يخمّن اسم الملف ده.
 
 ### 4. الفحص
 
-`node scripts/staging/pos-assetlinks-image-smoke.mjs` بيبني `deploy/pos-nginx.conf` في صورة
-nginx حقيقية بــfixture اصطناعية، وبيسأل نفس الأسئلة اللي Android وiOS بيسألوها: JSON من
-غير redirect، 404 لكل المسارات الغايمة في `/.well-known/`، و`/personal` لسه بيرجع لصفحة
-التطبيق. الفحص ده بيشتغل في CI كـ`node --test`.
+`node scripts/staging/pos-assetlinks-image-smoke.mjs` بيبني **صورة الـPOS الحقيقية**
+(`deploy/Dockerfile.pos` — نفس الصورة اللي CI بينشرها) فجواها بتبني نسخة الـPOS والـrenderer
+الحقيقي بيشتغل، وبيسأل الحاوية نفس الأسئلة اللي Android وiOS بيسألوها: JSON من غير redirect
+بالبصمة المعتمدة في `apps/pos/assetlinks/staging.json`، 404 لمستند Apple، 404 لـproduction، 404
+لكل مسار تاني في `/.well-known/` (و`/.well-known` من غير شرطة كمان)، و`/` و`/personal` لسه
+بيرجعوا لصفحة التطبيق. الفحص ده بيشتغل في CI كـ`node --test`.
+
+### 5. الانتقال من نسخة الـdebug إلى النسخة الموقّعة
+
+النسخة الموقّعة على staging **مش بتتحدّث فوق** نسخة الـdebug المثبّتة على نفس الجهاز: الـ
+application id واحد (`systems.pospay.business.staging`)، وأندرويد بي رفض التحديث اللي توقيعه
+بشهادة مختلفة، فالجهاز بيفضل على النسخة القديمة أو بيدي خطأ في التثبيت.
+
+الحل قرار من المختبِر نفسه، مش خطوة آلية:
+
+- **الأفضل:** جهاز نضيف أو بروفايل Android جديد (من غير النسخة القديمة)، فمفيش بيانات
+  بتضيع.
+- **أو:** uninstall **يدوي** للنسخة القديمة قبل تثبيت النسخة الموقّعة. المسح ده بيمسح pairing
+  الجهاز والـworkspace المت 연결 بيه — فالمختبِر لازم يعيد الاقتران بالكوود من غيره.
+
+مفيش أي سكربت بيعمل الـuninstall أو بيمسح بيانات الجهاز من غير قرار صريح من المختبِر.
 
 ## الأيقونات وشاشة الفتح (M-1e)
 

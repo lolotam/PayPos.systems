@@ -112,6 +112,9 @@ function validateAppleValues(raw, flavour) {
 /**
  * يقرأ إعداد نسخة ويفحص كل قاعدة ممكن تخلّي الملف يسمّح لتطبيق غلط: الـid، وشكل البصمات،
  * وشكل قيم Apple. قائمة بصمات فاضية مش خطأ — دي الحالة اللي ما بتنشرش حاجة.
+ *
+ * النتيجة بتتبني من الحقول المفحوصة بس: أي حقل تاني في JSON (زي `flavour` مدسوس) بيتشال
+ * ومينفعش يغيّر اسم الملف اللي بيتنشر أو هوية التطبيق.
  */
 export function readConfig(configDir, flavour) {
   const expected = EXPECTED_PACKAGE_NAMES[flavour];
@@ -122,7 +125,14 @@ export function readConfig(configDir, flavour) {
   validateIdentity(raw, flavour, expected);
   const fingerprints = validateFingerprints(raw, flavour);
   validateAppleValues(raw, flavour);
-  return { flavour, ...raw, fingerprints };
+  return {
+    flavour,
+    packageName: raw.packageName,
+    bundleId: raw.bundleId,
+    fingerprints,
+    appleTeamId: raw.appleTeamId,
+    applePaths: [...raw.applePaths],
+  };
 }
 
 /** مستند Digital Asset Links اللي الـAndroid verifier بيقراه. */
@@ -139,14 +149,19 @@ function renderAssetlinks(config) {
   ];
 }
 
-/** مستند Apple association، ومساراته بتخلي الـUniversal Links على شاشات الموظفة بس. */
+/**
+ * مستند Apple association، ومساراته بتخلي الـUniversal Links على شاشات الموظفة بس.
+ *
+ * الشكل الحديث بتاع Apple: `appIDs` مع `components`. الشكل القديم (`appID` + `paths`) مالوش
+ * مكان جنب `appIDs`، فالمزيج بين الاتنين مستند مش صحيح.
+ */
 function renderAppleAssociation(config) {
   return {
     applinks: {
       details: [
         {
           appIDs: [`${config.appleTeamId}.${config.bundleId}`],
-          paths: config.applePaths,
+          components: config.applePaths.map((path) => ({ '/': path })),
         },
       ],
     },
