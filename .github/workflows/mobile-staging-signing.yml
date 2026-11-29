@@ -198,21 +198,32 @@ jobs:
           sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           apksigner="$(printf '%s\n' "$sdk"/build-tools/*/apksigner | sort -V | tail -n 1)"
           aapt2="$(printf '%s\n' "$sdk"/build-tools/*/aapt2 | sort -V | tail -n 1)"
-          apk="$(printf '%s\n' apps/business/android/app/build/outputs/apk/*/release/*.apk | sed -n '1p')"
+          shopt -s nullglob
+          apks=(apps/business/android/app/build/outputs/apk/*/release/*.apk)
+          shopt -u nullglob
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one release APK, found ${#apks[@]}: ${apks[*]:-none}"
+            exit 1
+          fi
+          apk="${apks[0]}"
           application_id="$("$aapt2" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
           echo "applicationId=$application_id"
           if [ "$application_id" != "systems.pospay.business.staging" ]; then
             echo "::error::the application id is $application_id, expected systems.pospay.business.staging"
             exit 1
           fi
-          # البصمة من الـAPK من غير نقطتين وبحروف كبيرة، فالنقطتين والحالة بتتوحّد قبل المقارنة.
-          apk_sha="$("$apksigner" verify --print-certs "$apk" \
-            | sed -n 's/^[[:space:]]*Signer #1 certificate SHA-256 digest: //p' \
-            | head -n 1 | tr -d '[:space:]:' | tr '[:lower:]' '[:upper:]')"
-          if [ -z "${KEYSTORE_SHA:-}" ] || [ -z "$apk_sha" ] || [ "$KEYSTORE_SHA" != "$apk_sha" ]; then
-            echo "::error::the APK was not signed with the approved staging keystore certificate"
+          # مخرجات apksigner بتتحفظ كاملة وتتفحص في سكربت مختبَر: الفحص بيفرّق بين بصمة ناقصة
+          # أو مش مقروءة وبين اختلاف فعلي، وبيطبع السطور العامة بس (مفيش سر في المخرجات).
+          signer_log="$RUNNER_TEMP/apksigner.txt"
+          if ! "$apksigner" verify -v --print-certs "$apk" > "$signer_log" 2>&1; then
+            echo "::error::apksigner verify failed on $apk"
+            { grep -E '^(ERROR|WARNING|DOES NOT VERIFY)' "$signer_log" | head -n 20; } || true
             exit 1
           fi
+          apk_sha="$(node scripts/staging/staging-apk-signer.mjs check "${KEYSTORE_SHA:-}" < "$signer_log")" || {
+            echo "::error::the APK was not signed with the approved staging keystore certificate"
+            exit 1
+          }
           if ! node scripts/staging/staging-fingerprint-gate.mjs contains "$apk_sha"; then
             echo "::error::the APK certificate does not match the approved staging App Links fingerprint"
             exit 1
