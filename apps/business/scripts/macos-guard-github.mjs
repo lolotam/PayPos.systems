@@ -6,12 +6,22 @@
 export const SLOT_REF_PREFIX = 'refs/mobile-guard/slot-';
 export const SLOT_PATH_PREFIX = 'mobile-guard/slot-';
 export const DEFAULT_MAX_REQUESTS = 60;
-export const HISTORY_REQUESTS_PER_RUN = 2;
-export const MAX_HISTORY_REQUESTS = 400;
+// السقف المطلق لقراءات تاريخ الشهر. القياس على المستودع (2026-11-29) لقي نافذة ADR (شهر
+// الجري + 30 يوم قبله) = 2144 تشغيل = 22 صفحة تشغيلات + 2144 صفحة شغلانات، فالسقف ده
+// بيعدّي القياس. الحد اللي بيوقف القراءة فعليًا هو الوقت (DEADLINE) مش عدد الطلبات.
+export const MAX_HISTORY_REQUESTS = 2500;
+// أقصى عدد صفحات تشغيلات مقروءة في القراءة الواحدة. كل صفحة 100 تشغيل، فـ60 صفحة =
+// 6000 تشغيل = أكتر من 100 يوم بمعدل المستودع المقاس.
+export const MAX_RUN_PAGES = 60;
+// أقصى عدد صفحات شغلانات لكل تشغيل. تشغيل واحد عنده 1000 شغلانة-entry مش واقعي (أعلى
+// مقاس متقاس: 24 شغلانة لتلات محاولات).
+export const MAX_JOB_PAGES = 10;
+// ميزانية وقت القراءة: شغلانة القبول نفسها عندها مهلة 10 دقايق، فبندي 6 دقايق
+// للقراءة والباقي للحجز والكتابة. القراءة اللي ما بتخلصش في الوقت بتترفض (fail closed).
+export const DEFAULT_HISTORY_DEADLINE_MS = 360_000;
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
-const MAX_PAGES = 10;
 const RE_RUN_WINDOW_DAYS = 30;
 // الطوابع الزمنية اللي GitHub بتبعتها بتاعة UTC بصيغة `YYYY-MM-DDTHH:MM:SS[.sss]Z` بس.
 // `Date.parse` بيقبل كمان تاريخ من غير وقت، وبيحرّف تاريخ مش موجود (مثل 30 فبراير)
@@ -73,13 +83,14 @@ async function bodyOf(response) {
  * تشغيل من غير `updated_at` مش بيتعرف تاريخ آخر تحديث ليه، فبنرفضه بدل ما نخمّن تاريخ الإنشاء
  * ونضيّع شغلاناته جوه الدورة (fail closed).
  */
-async function listRecentRuns({ request, owner, repo }, { now = Date.now() } = {}) {
+async function listRecentRuns(context, { now = Date.now() } = {}) {
   const cycleStart = cycleStartMs(now);
   const bound = cycleStart - RE_RUN_WINDOW_DAYS * DAY_MS;
   const runs = [];
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
-    const response = await request(
-      `/repos/${owner}/${repo}/actions/workflows/mobile.yml/runs?per_page=100&page=${page}`,
+  for (let page = 1; page <= MAX_RUN_PAGES; page += 1) {
+    const response = await context.request(
+      `/repos/${context.owner}/${context.repo}/actions/workflows/mobile.yml/runs?per_page=100&page=${page}`,
+      { budget: 'history' },
     );
     if (!response.ok) throw new Error(`the run history answered ${response.status}`);
     const data = await response.json();
@@ -92,67 +103,76 @@ async function listRecentRuns({ request, owner, repo }, { now = Date.now() } = {
     const last = data.workflow_runs[data.workflow_runs.length - 1];
     if (parseTimestamp(last.created_at, 'run.created_at') < bound) return runs;
   }
-  throw new Error('the run history is too long to read');
+  // السقف اتقابل قبل ما النافذة تخلص: القراءة ناقصة، فبتترفض بدل ما تتقرّص (fail closed).
+  throw new Error(
+    `the run history is too long to read (${MAX_RUN_PAGES} pages of 100 runs, the cap is ${MAX_RUN_PAGES})`,
+  );
 }
 
-async function listRunJobs({ request, owner, repo }, run) {
+/**
+ * سجل الشغلانة كما العدّ بيحتاجه: المحاولة بتاعت الشغلانة نفسها، ومعرّف يميزها عن
+ * غيرها في نفس القراءة.
+ *
+ * @param {object} run التشغيل بتاع الشغلانة
+ * @param {object} job الشغلانة كما جابها GitHub
+ * @param {number} index ترتيب الشغلانة في الصفحة
+ * @returns {object} سجل الشغلانة
+ */
+function jobRecord(run, job, index) {
+  // الطابع الزمني بتاع الشغلانة نفسه بس: شغلانة معادة جدولة من غير `created_at` بتاخد
+  // تاريخ التشغيل الأصلي، فبتبان قديمة وبتتشال من العدّ وهي لسه مستنية (fail closed).
+  const createdAt =
+    job.created_at === null || job.created_at === undefined
+      ? null
+      : parseTimestamp(job.created_at, 'job.created_at');
+  const startedAt =
+    job.started_at === null || job.started_at === undefined
+      ? null
+      : parseTimestamp(job.started_at, 'job.started_at');
+  const completedAt =
+    job.completed_at === null || job.completed_at === undefined
+      ? null
+      : parseTimestamp(job.completed_at, 'job.completed_at');
+  return {
+    runId: String(run.id),
+    // `run_attempt` بتاع الشغلانة نفسها هو المرجع: `run_attempt` بتاع التشغيل بيقول
+    // رقم آخر محاولة بس، والشغلانات الباقية بتاعت المحاولات القديمة بتترجع بخليط من
+    // أوقاتها. من غير رقم المحاولة بتاع الشغلانة نفسها مش بنعرف الشغلانة دي تخص
+    // أي محاولة، فبنتحسب مرتين أو بإيراد غلط.
+    runAttempt: String(job.run_attempt ?? run.run_attempt ?? 1),
+    jobId: String(job.id ?? `${run.id}-${index}`),
+    labels: job.labels ?? [],
+    conclusion: job.conclusion ?? null,
+    createdAt,
+    startedAt,
+    completedAt,
+  };
+}
+
+async function listRunJobs(context, run) {
   const jobs = [];
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
+  for (let page = 1; page <= MAX_JOB_PAGES; page += 1) {
     // filter=all: محاولات الـ run القديمة ساعاتها بتتحسب زي ما هي (Re-run all jobs).
-    const response = await request(
-      `/repos/${owner}/${repo}/actions/runs/${run.id}/jobs?filter=all&per_page=100&page=${page}`,
+    const response = await context.request(
+      `/repos/${context.owner}/${context.repo}/actions/runs/${run.id}/jobs?filter=all&per_page=100&page=${page}`,
+      { budget: 'history' },
     );
     if (!response.ok) throw new Error(`the job history answered ${response.status}`);
     const data = await response.json();
-    for (const job of data.jobs) {
-      // الطابع الزمني بتاع الشغلانة نفسه بس: شغلانة معادة جدولة من غير `created_at` بتاخد
-      // تاريخ التشغيل الأصلي، فبتبان قديمة وبتتشال من العدّ وهي لسه مستنية (fail closed).
-      const createdAt =
-        job.created_at === null || job.created_at === undefined
-          ? null
-          : parseTimestamp(job.created_at, 'job.created_at');
-      const startedAt =
-        job.started_at === null || job.started_at === undefined
-          ? null
-          : parseTimestamp(job.started_at, 'job.started_at');
-      const completedAt =
-        job.completed_at === null || job.completed_at === undefined
-          ? null
-          : parseTimestamp(job.completed_at, 'job.completed_at');
-      if (startedAt !== null && completedAt !== null && completedAt < startedAt) {
-        throw new Error('job completedAt precedes startedAt');
-      }
-      jobs.push({
-        runId: String(run.id),
-        runAttempt: String(run.run_attempt ?? 1),
-        labels: job.labels ?? [],
-        conclusion: job.conclusion ?? null,
-        createdAt,
-        startedAt,
-        completedAt,
-      });
-    }
-    if (data.jobs.length < 100) break;
-    if (page === MAX_PAGES) throw new Error(`the job history of the run ${run.id} is too long`);
+    data.jobs.forEach((job, index) => jobs.push(jobRecord(run, job, index)));
+    if (data.jobs.length < 100) return jobs;
   }
-  return jobs;
+  throw new Error(`the job history of the run ${run.id} is too long`);
 }
 
 /**
  * تاريخ الشهر: صفحة تشغيلات لكل صفحة، وصفحة واحدة من شغلانات لكل تشغيل.
- * عدد الطلبات بيكبر مع عدد التشغيلات جوه الشهر، فالسقف الثابت كان بيقفل الحجز قبل أي حجز
- * مع إن التاريخ مفيش فيه macOS خالص (P2 على #1395). فالسقف بيتحسب من حجم التاريخ اللي لازم
- * يتقرأ كامل، وبسقف مطلق فوقه: تاريخ أكبر من كده بيرفض (fail closed) بدل ما يتقرّص أو يتخطّى.
+ * كل قراءة من التاريخ بتاخد من ميزانية التاريخ هي (مش من ميزانية الحجز)، والميزانية
+ * بتتحسب بالظبط: صفحة تشغيلات لكل صفحة تشغيلات، وصفحة شغلانات لكل تشغيل. أي زيادة
+ * بتترفض (fail closed) بدل ما تترقص.
  */
 async function listMacosJobs(context, options) {
   const runs = await listRecentRuns(context, options);
-  const needed = runs.length * HISTORY_REQUESTS_PER_RUN;
-  if (needed > MAX_HISTORY_REQUESTS) {
-    throw new Error(
-      `the monthly history is too large to read (${needed} > ${MAX_HISTORY_REQUESTS})`,
-    );
-  }
-  context.grantHistoryRequests(needed);
   const jobs = [];
   for (const run of runs) jobs.push(...(await listRunJobs(context, run)));
   return jobs;
@@ -243,31 +263,63 @@ async function moveSlot({ request, owner, repo }, index, sha) {
 }
 
 /**
- * io الحقيقي: كل نداء لـ GitHub بيعدي من هنا، بسقف واضح لعدد الطلبات في المحاولة الواحدة (#618).
+ * io الحقيقي: كل نداء لـ GitHub بيعدي من هنا، بميزانيتين منفصلتين: ميزانية الحجز
+ * (القراءة والكتابة بتاعت الخانات) وميزانية تاريخ الشهر (كل قراءات التاريخ).
+ * ميزانية الحجز سقفها صغير وثابت (60) لأن شغلانة الحجز بتعمل شوية طلبات بس؛
+ * وميزانية التاريخ سقفها كبير بس ليها مهلة وقت، لأن حجمها بيكبر مع عدد تشغيلات الشهر.
+ * أي تجاوز في الميزانية أو في الوقت بيرفض القراءة (fail closed) بدل ما يكمّل بنقص.
  *
- * @param {{ token?: string, repository?: string, headSha?: string, maxRequests?: number, fetch?: typeof fetch }} parts
- * @returns {{ listMacosJobs: (options?: { now?: number }) => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void>, getRequestCount: () => number }}
+ * @param {{ token?: string, repository?: string, headSha?: string, maxRequests?: number, maxHistoryRequests?: number, historyDeadlineMs?: number, now?: () => number, fetch?: typeof fetch }} parts
+ * @returns {{ listMacosJobs: (options?: { now?: number }) => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void>, getRequestCount: () => number, getHistoryRequestCount: () => number }}
  */
 export function createGithubIo({
   token,
   repository,
   headSha,
   maxRequests = DEFAULT_MAX_REQUESTS,
+  maxHistoryRequests = MAX_HISTORY_REQUESTS,
+  historyDeadlineMs = DEFAULT_HISTORY_DEADLINE_MS,
+  now = Date.now,
   fetch: fetchImpl = globalThis.fetch,
 }) {
   const [owner, repo] = String(repository ?? '').split('/');
   let requestCount = 0;
-  let historyAllowance = 0;
+  let historyRequests = 0;
+  const historyStartedAt = now();
+  const historyDeadline = historyStartedAt + historyDeadlineMs;
 
-  const request = async (path, { method = 'GET', body } = {}) => {
-    if (!owner || !repo) throw new Error('GITHUB_REPOSITORY is missing');
-    const ceiling = maxRequests + historyAllowance;
-    if (requestCount >= ceiling) {
+  /**
+   * chargeBudget: بيكسر الطلب لو تجاوز ميزانيته. ميزانية الحجز (60) لطلبات الخانات
+   * والـ commits، وميزانية التاريخ للقراءات بس.
+   */
+  const chargeBudget = (budget) => {
+    if (budget === 'history') {
+      // مهلة الوقت بتوقف القراءة قبل ما شغلانة القبول تتقتل من غير رفض صريح:
+      // القراءة الناقصة معناها عدّ ناقص، والعدّ الناقص معناه إن ممكن السقف يتعدّى.
+      if (now() > historyDeadline) {
+        throw new Error(
+          `the monthly history did not fit in the time budget (${historyRequests} requests in ${now() - historyStartedAt} ms, the budget is ${historyDeadlineMs} ms)`,
+        );
+      }
+      if (historyRequests >= maxHistoryRequests) {
+        throw new Error(
+          `the monthly history is too large to read (${historyRequests} requests, the cap is ${maxHistoryRequests})`,
+        );
+      }
+      historyRequests += 1;
+      return;
+    }
+    if (requestCount >= maxRequests) {
       throw new Error(
-        `the request budget for this admission is exhausted (${requestCount}/${ceiling})`,
+        `the request budget for this admission is exhausted (${requestCount}/${maxRequests})`,
       );
     }
     requestCount += 1;
+  };
+
+  const request = async (path, { method = 'GET', body, budget = 'admission' } = {}) => {
+    if (!owner || !repo) throw new Error('GITHUB_REPOSITORY is missing');
+    chargeBudget(budget);
     return fetchImpl(`https://api.github.com${path}`, {
       method,
       headers: {
@@ -285,12 +337,6 @@ export function createGithubIo({
     owner,
     repo,
     headSha,
-    // السقف الأساسي (60) بيغطي طلبات الحجز نفسها: قراءة الخانات والـ commit والـ ref.
-    // والقراءة بتاعة تاريخ الشهر ليها allowance بيتحسب من حجم التاريخ، عشان تشغيلات Linux
-    // اللي مالهاش macOS ما تاخدش من ميزانية الحجز.
-    grantHistoryRequests: (count) => {
-      historyAllowance += count;
-    },
   };
 
   return {
@@ -299,6 +345,7 @@ export function createGithubIo({
     createCommit: (payload, parentSha) => createCommit(context, payload, parentSha),
     createSlot: (index, sha) => createSlot(context, index, sha),
     moveSlot: (index, sha) => moveSlot(context, index, sha),
-    getRequestCount: () => requestCount,
+    getRequestCount: () => requestCount + historyRequests,
+    getHistoryRequestCount: () => historyRequests,
   };
 }

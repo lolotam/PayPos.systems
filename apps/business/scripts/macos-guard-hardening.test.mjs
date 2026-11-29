@@ -124,13 +124,14 @@ describe('timestamp validation fail-closed behavior (#617)', () => {
     assert.match(result.reason ?? '', /non-finite timestamp/);
   });
 
-  it('refuses admit when a concluded job has no completion time', async () => {
+  it('charges the job timeout when a concluded job has no completion time', async () => {
     const io = {
       readSlot: async () => null,
       listMacosJobs: async () => [
         {
           runId: '9',
           runAttempt: '1',
+          jobId: 'job-1',
           labels: ['macos-latest'],
           conclusion: 'success',
           createdAt: NOW - 10 * 60_000,
@@ -139,9 +140,14 @@ describe('timestamp validation fail-closed behavior (#617)', () => {
         },
       ],
     };
-    const result = await createGuard({ io, config: config() }).admit();
+    // الدقائق الحقيقية مش معروفة، بس الشغلانة ما تقدرش تستهلك أكتر من مهلتها (45 دقيقة)،
+    // فالمهلة هي الحد الأعلى المضمون: العدّ ما بيقلّش أبداً والقبول بيتقيّد بالميزانية.
+    const result = await createGuard({
+      io,
+      config: config({ slots: 1, allowanceMinutes: 80 }),
+    }).admit();
+    assert.equal(result.count, 45);
     assert.equal(result.admitted, false);
-    assert.match(result.reason ?? '', /no completion time/);
   });
 
   it('charges a queued job that has no timestamp of its own', async () => {
@@ -170,20 +176,31 @@ describe('timestamp validation fail-closed behavior (#617)', () => {
 
 describe('the month rollover accounting (#540)', () => {
   const cycleStart = Date.UTC(2026, 9, 1);
+  const TIMEOUT = 45;
 
   it('counts only the minutes a job spent inside the current month', () => {
     const job = { startedAt: cycleStart - 20 * 60_000, completedAt: cycleStart + 10 * 60_000 };
-    assert.equal(finishedJobMinutes(job, cycleStart), 10);
+    assert.equal(finishedJobMinutes(job, cycleStart, TIMEOUT), 10);
   });
 
   it('counts a job that started and ended inside the month in full', () => {
     const job = { startedAt: cycleStart + 5 * 60_000, completedAt: cycleStart + 12 * 60_000 };
-    assert.equal(finishedJobMinutes(job, cycleStart), 7);
+    assert.equal(finishedJobMinutes(job, cycleStart, TIMEOUT), 7);
   });
 
   it('counts a job that ended before the month started as nothing', () => {
     const job = { startedAt: cycleStart - 30 * 60_000, completedAt: cycleStart - 20 * 60_000 };
-    assert.equal(finishedJobMinutes(job, cycleStart), 0);
+    assert.equal(finishedJobMinutes(job, cycleStart, TIMEOUT), 0);
+  });
+
+  it('charges the timeout when a job has no completion time', () => {
+    const job = { startedAt: cycleStart + 5 * 60_000, completedAt: null };
+    assert.equal(finishedJobMinutes(job, cycleStart, TIMEOUT), TIMEOUT);
+  });
+
+  it('charges the timeout when the completion time precedes the start (a re-run)', () => {
+    const job = { startedAt: cycleStart + 30 * 60_000, completedAt: cycleStart + 5 * 60_000 };
+    assert.equal(finishedJobMinutes(job, cycleStart, TIMEOUT), TIMEOUT);
   });
 });
 

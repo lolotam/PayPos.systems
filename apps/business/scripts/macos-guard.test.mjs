@@ -367,6 +367,7 @@ describe('the guard environment', () => {
     assert.equal(config.timeoutMinutes, 45);
     assert.equal(config.leaseMinutes, 120);
     assert.equal(config.allowanceMinutes, 180);
+    assert.equal(config.historyDeadlineMs, 360_000);
   });
 
   it('never guesses the mode: anything but public is enforce', () => {

@@ -117,7 +117,7 @@ jobs:
 
       # قواعد الحارس الست لازم تتثبت على كل تشغيل للـ workflow ده، مش بس بإيد واحدة.
       - name: macOS guard tests
-        run: node --test apps/business/scripts/macos-guard.test.mjs apps/business/scripts/macos-guard-github.test.mjs apps/business/scripts/macos-guard-hardening.test.mjs apps/business/scripts/macos-guard-workflow.test.mjs apps/business/scripts/native-flavour.test.mjs
+        run: node --test apps/business/scripts/macos-guard.test.mjs apps/business/scripts/macos-guard-github.test.mjs apps/business/scripts/macos-guard-hardening.test.mjs apps/business/scripts/macos-guard-history.test.mjs apps/business/scripts/macos-guard-workflow.test.mjs apps/business/scripts/native-flavour.test.mjs
 
   android:
     name: android ${{ matrix.flavour }}
@@ -432,10 +432,14 @@ jobs:
 
   # تحرير الخانة شغلانة لوحدها، عشان شغلانة الـ iOS ما تمسكش حق الكتابة على المستودع وهي
   # بتثبّت وتبني كود تالت. بتشتغل بعد الـ iOS على طول (نجحت أو فشلت)، وبتعمل حاجة واحدة.
+  # بتشتغل في حالة الـ PR كمان: الـ admission بتاع الـ PR بياخد المفتاح بتاع الموظف نفسه
+  # (نفس الـ run id والـ attempt والـ flavour)، فبلا التحرير الخانة بتفضل محجوزة لحد ما
+  # الإيجار يخلص، والخانة المحجوزة دي بتتحسب كلها على ميزانية الشهر. شغلانة التحرير
+  # دي واحدة من شغلانتين بس عندهم توكن الكتابة (ADR-0055 قرار 6)، فمفيش توكن كتابة جديد.
   macos-release:
     name: release the macOS slot ${{ matrix.flavour }}
-    needs: [macos-preflight, ios]
-    if: always() && github.event_name != 'pull_request' && needs.macos-preflight.result != 'skipped'
+    needs: [macos-preflight, macos-preflight-pr, ios]
+    if: always() && (needs.macos-preflight.result != 'skipped' || needs.macos-preflight-pr.result != 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

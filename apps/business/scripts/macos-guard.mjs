@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { countMacosMinutes } from './macos-guard-accounting.mjs';
 import {
   createGithubIo,
+  DEFAULT_HISTORY_DEADLINE_MS,
   DEFAULT_MAX_REQUESTS,
   parseTimestamp,
   SLOT_REF_PREFIX,
@@ -306,6 +307,10 @@ export function configFromEnv(env) {
     leaseMinutes: numberFromEnv(env.MACOS_GUARD_LEASE_MINUTES, DEFAULT_LEASE_MINUTES),
     allowanceMinutes: numberFromEnv(env.MACOS_GUARD_ALLOWANCE_MINUTES, DEFAULT_ALLOWANCE_MINUTES),
     maxRequests: numberFromEnv(env.MACOS_GUARD_MAX_REQUESTS, DEFAULT_MAX_REQUESTS),
+    historyDeadlineMs: numberFromEnv(
+      env.MACOS_GUARD_HISTORY_DEADLINE_MS,
+      DEFAULT_HISTORY_DEADLINE_MS,
+    ),
     now: () => Date.now(),
   };
 }
@@ -329,6 +334,8 @@ async function main(command, arg) {
     repository: process.env.GITHUB_REPOSITORY,
     headSha: process.env.GITHUB_SHA,
     maxRequests: config.maxRequests,
+    historyDeadlineMs: config.historyDeadlineMs,
+    now: config.now,
   });
   const guard = createGuard({ io, config });
   if (command === 'admit') {

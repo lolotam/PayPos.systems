@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createGithubIo, parseTimestamp } from './macos-guard-github.mjs';
+import { createGithubIo, MAX_RUN_PAGES, parseTimestamp } from './macos-guard-github.mjs';
 
 const API = 'https://api.github.com';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -302,7 +302,7 @@ describe('reading the macOS jobs', () => {
     assert.ok(jobs.some((job) => job.runId === '199'));
   });
 
-  it('refuses when ten pages are read and the bound is never reached', async () => {
+  it('refuses when the page cap is reached and the window never ends', async () => {
     const bound = creationBound();
     const { impl, calls } = fakeFetch((call) => {
       if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
@@ -315,7 +315,7 @@ describe('reading the macOS jobs', () => {
     });
     const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
     await assert.rejects(() => io.listMacosJobs(), /too long to read/);
-    assert.equal(calls.length, 10);
+    assert.equal(calls.length, MAX_RUN_PAGES);
   });
 
   it('refuses a run without updated_at instead of guessing how old it is', async () => {
@@ -400,7 +400,13 @@ describe('the monthly history and the request budget (#618)', () => {
         return pagedRuns(call, 201, createdAt);
       return { status: 200, body: { jobs: [] } };
     });
-    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+    const io = createGithubIo({
+      token: 't',
+      repository: 'o/r',
+      headSha: 'head-1',
+      fetch: impl,
+      maxHistoryRequests: 100,
+    });
     await assert.rejects(() => io.listMacosJobs(), /too large to read/);
   });
 });

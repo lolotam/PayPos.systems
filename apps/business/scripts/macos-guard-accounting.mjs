@@ -12,26 +12,40 @@ function isMacosJob(job) {
 }
 
 /**
+ * هل الشغلانة ما اشتغلتش أصلاً؟ شغلانة متخطّاة (skipped) ما اختش runner ولا دقيقة،
+ * فمفيش اللي تاخد منها حاجة.
+ *
+ * @param {{ conclusion: string | null }} job الشغلانة
+ * @returns {boolean}
+ */
+function neverRan(job) {
+  return job.conclusion === 'skipped';
+}
+
+/**
  * الدقائق الفعلية لشغلانة خلصت، جوه دورة الشهر الحالية بس.
+ *
  * شغلانة مبدأت في الشهر اللي فات وخلصت في الشهر ده معرفتش تاريخ بدايتها، فبنحسب بس
- * الجزء اللي جوه الدورة (الـ rollover ما بيضيّعش دقايق قابلة للفوترة). وشغلانة خلصت
- * من غير وقت انتهاء (ناقص البيانات) بتترفض، مش بتتحسب صفر (fail closed).
+ * الجزء اللي جوه الدورة (الـ rollover ما بيضيّعش دقايق قابلة للفوترة).
+ *
+ * الطوابع اللي GitHub بيرجّعها لعندة إعادة تشغيل بتتخلط بين المحاولات: المحاولة
+ * الجديدة بتاخد تاريخ بداية المحاولة القديمة وتاريخ نهاية قديمة كمان، فبتلاقي
+ * `completed_at` قبل `started_at`. الدقائق الحقيقية مش معروفة في الحالة دي، بس
+ * الشغلانة ما تقدرش تستهلك أكتر من مهلة الشغلانة نفسها — GitHub بيقتلها عندها —
+ * فبنحسب المهلة كلها. ده حدّ أعلى مضمون، مش تقدير: العدّ ما بيقلّش أبداً.
  *
  * @param {{ startedAt: number | null, completedAt: number | null }} job أوقات الشغلانة
  * @param {number} cycleStart بداية دورة الشهر الحالي بمللي ثانية
+ * @param {number} timeoutMinutes مهلة الشغلانة: أقصى دقايق تقدر تستهلكها شغانة واحدة
  * @returns {number} الدقائق جوه الدورة، مقرّبة لفوق
  */
-export function finishedJobMinutes(job, cycleStart) {
+export function finishedJobMinutes(job, cycleStart, timeoutMinutes) {
   // شغلانة معروفة إنها مبدأتش: ما استهلكتش دقيقة macOS واحدة.
   if (job.startedAt === null) return 0;
-  if (job.completedAt === null) {
-    throw new Error('the job has a conclusion but no completion time');
-  }
-  if (!Number.isFinite(job.startedAt) || !Number.isFinite(job.completedAt)) {
-    throw new Error('the job has a non-finite timestamp');
-  }
-  const duration = job.completedAt - job.startedAt;
-  if (!Number.isFinite(duration) || duration < 0) throw new Error('the job duration is invalid');
+  if (!Number.isFinite(job.startedAt)) throw new Error('the job has a non-finite timestamp');
+  if (job.completedAt === null) return timeoutMinutes;
+  if (!Number.isFinite(job.completedAt)) throw new Error('the job has a non-finite timestamp');
+  if (job.completedAt < job.startedAt) return timeoutMinutes;
   const from = Math.max(job.startedAt, cycleStart);
   if (job.completedAt <= from) return 0;
   return Math.ceil((job.completedAt - from) / MINUTE_MS);
@@ -57,11 +71,18 @@ export function countMacosMinutes(jobs, { slots, timeoutMinutes, leaseMinutes, n
     if (owners.has(slot.owner)) continue;
     total += timeoutMinutes;
   }
-  for (const job of jobs) {
+  const counted = new Set();
+  for (const [index, job] of jobs.entries()) {
     if (!isMacosJob(job)) continue;
+    // الشغلانة الواحدة بتتقصّ مرة واحدة بس، حتى لو ظهرت أكتر من مرة في نفس القراءة.
+    const key = `${job.runId}/${job.runAttempt}/${job.jobId ?? index}`;
+    if (counted.has(key)) continue;
+    counted.add(key);
+    // شغلانة متخطّاة ما اختش runner: صفر دقايق.
+    if (neverRan(job)) continue;
     const finished = job.conclusion !== null && job.conclusion !== undefined;
     if (finished) {
-      total += finishedJobMinutes(job, cycleStart);
+      total += finishedJobMinutes(job, cycleStart, timeoutMinutes);
       continue;
     }
     const jobRun = `${job.runId}/${job.runAttempt}`;
