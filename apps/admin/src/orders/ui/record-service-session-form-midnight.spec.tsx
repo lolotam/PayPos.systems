@@ -121,6 +121,7 @@ it('uses branch_timezone rather than business_timezone to compute the package vi
 });
 
 it('clamps tolerated future draft time to server now before checking package expiry and sale time', async () => {
+  vi.spyOn(performance, 'now').mockReturnValue(0);
   const soldInToleranceWindow = {
     ...packageItem,
     id: id(42),

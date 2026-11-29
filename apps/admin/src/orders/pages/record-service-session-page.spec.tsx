@@ -1,16 +1,16 @@
 import { formatInstant, t } from '@pospay/i18n';
-import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { expect, it, vi } from 'vitest';
+import {
+  choosePerformer, chooseService, context, contextReads, fillVisit, gate, performer, performerInstant, queryOf,
+  renderPage, savedCustomer, service, setOnline, state, visitAt,
+} from './record-service-session-page.fixture';
 import { SESSION_ATTEMPT_RETRY_WINDOW_MS } from '../model/session-attempt';
 import { createSessionAttemptJournal } from '../model/session-attempt-journal';
 import { sessionLocalTime } from '../model/session-local-time';
 import { id, inputLine, instant, response, scope } from '../model/session-recording-result.fixture';
-import type { SessionServiceScope } from '../api/use-session-services';
-import { RecordServiceSessionPage } from './record-service-session-page';
 
-const state = vi.hoisted(() => ({ locale: 'en' as 'ar' | 'en', get: vi.fn(), post: vi.fn() }));
-vi.mock('@/shared/api/client', () => ({ apiClient: () => ({ GET: state.get, POST: state.post }) }));
 vi.mock('../api/use-session-customer-profile', () => ({
   useSessionCustomerProfile: () => ({
     data: undefined,
@@ -19,75 +19,18 @@ vi.mock('../api/use-session-customer-profile', () => ({
     refetch: vi.fn(),
   }),
 }));
-vi.mock('@/shared/locale/locale-context', () => ({ useLocale: () => state.locale }));
 
-const service = { id: id(5), name_ar: null, name_en: 'Synthetic service', price: '7.125', revision: 1 };
-const performer = { id: id(6), name_ar: null, name_en: 'Synthetic performer', employee_number: 7, not_clocked_in_warning: false, approved_leave_warning: false };
-const context = {
-  generated_at: instant, business_timezone: 'Asia/Kuwait', recorder_membership_ids: [id(8)],
-  recorder_membership_id: id(8), discount_limit: { source: 'PERSON' as const, bps: 1000 },
-};
-const savedCustomer = { id: id(7), name: 'Synthetic customer', locale: 'en' as const, opted_out: false, phone: '***001' };
-const visitAt = '2026-10-12T21:30:00.000Z';
 const copyKeys = ['serviceSessions.save', 'serviceSessions.title', 'serviceSessions.offline'] as const;
 
 function installReads() {
   state.get.mockImplementation((path: string) => Promise.resolve({ data: String(path).endsWith('/recording-context') ? context
     : { items: String(path).endsWith('/performer-options') ? [performer] : [service], next_cursor: null } }));
 }
-function setOnline(online: boolean) {
-  Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => online });
-  window.dispatchEvent(new Event(online ? 'online' : 'offline'));
-}
-function renderPage(user: SessionServiceScope = scope, client?: QueryClient) {
-  const owner = client ?? new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  const ui = (next: SessionServiceScope = user) => (
-    <QueryClientProvider client={owner}><RecordServiceSessionPage key={next.userId} scope={next} /></QueryClientProvider>
-  );
-  return { ...render(ui()), ui };
-}
 function price() { return screen.getByLabelText(t('en', 'serviceSessions.price')) as HTMLInputElement; }
-async function chooseService() {
-  await waitFor(() => expect(screen.getAllByLabelText(t('en', 'serviceSessions.service')).some((node) => node.querySelector(`option[value="${id(5)}"]`))).toBe(true));
-  const select = screen.getAllByLabelText(t('en', 'serviceSessions.service')).find((node) => node.querySelector(`option[value="${id(5)}"]`));
-  if (!(select instanceof HTMLSelectElement)) throw new Error('Missing service');
-  fireEvent.change(select, { target: { value: id(5) } });
-}
-async function choosePerformer() {
-  const label = t('en', 'serviceSessions.performerNumber').replace('{n}', '1');
-  await screen.findByRole('option', { name: 'Synthetic performer (7)' });
-  fireEvent.change(screen.getByLabelText(label), { target: { value: id(6) } });
-}
-function contextReads() {
-  return state.get.mock.calls.filter((call) => String(call[0]).endsWith('/recording-context')).length;
-}
-async function fillVisit() {
-  await screen.findByLabelText(t('en', 'serviceSessions.name'));
-  for (const [key, value] of [['name', 'Synthetic customer'], ['callingCode', '999'], ['phone', '00000001']] as const) {
-    fireEvent.change(screen.getByLabelText(t('en', `serviceSessions.${key}`)), { target: { value } });
-  }
-  fireEvent.click(screen.getByRole('button', { name: t('en', 'serviceSessions.findOrCreate') }));
-  expect(await screen.findByText('***001')).toBeTruthy();
-  await chooseService();
-  await choosePerformer();
-  await waitFor(() => expect((screen.getByLabelText(t('en', 'serviceSessions.recorderMembership')) as HTMLSelectElement).value).toBe(id(8)));
-}
 function recordKeys() {
   return state.post.mock.calls.flatMap((call) => String(call[0]).endsWith('/service-sessions')
     ? [(call[1] as { params: { header: Record<string, string> } }).params.header['Idempotency-Key']] : []);
 }
-beforeEach(() => { state.locale = 'en'; setOnline(true); });
-afterEach(() => {
-  const cleaner = createSessionAttemptJournal(scope, { now: () => Date.now(), newId: () => id(90) });
-  cleaner.changeScope(null);
-  cleaner.dispose();
-  sessionStorage.clear();
-  state.get.mockReset();
-  state.post.mockReset();
-  Reflect.deleteProperty(navigator, 'onLine');
-  // TanStack بيسمع حدث الاتصال بس وهو عنده مشتركين؛ اختبار انتهى أوفلاين ممكن يسيبه فاكر إنه مقطوع للاختبار اللي بعده.
-  onlineManager.setOnline(true);
-});
 
 it('shows a permission refusal in both locales and hides the editor', async () => {
   state.get.mockResolvedValue({ error: { message_ar: 'Refusal AR', message_en: 'Refusal EN' }, response: { status: 403 } });
@@ -162,10 +105,6 @@ it('keeps an interrupted save unresolved and replays the same attempt while onli
 function recordBody(pathSuffix: string) {
   const call = state.post.mock.calls.find((entry) => String(entry[0]).endsWith(pathSuffix));
   return (call?.[1] as { body?: { occurred_at?: string } } | undefined)?.body;
-}
-function performerInstant() {
-  const reads = state.get.mock.calls.filter((entry) => String(entry[0]).endsWith('/performer-options'));
-  return (reads.at(-1)?.[1] as { params?: { query?: { occurred_at?: string } } } | undefined)?.params?.query?.occurred_at;
 }
 
 it('shows a recovered attempt when the context read fails and the form after it recovers', async () => {
@@ -332,6 +271,38 @@ it('uses the saved visit time for the display and a later append', async () => {
   await waitFor(() => expect(recordBody('/lines')).toBeTruthy());
   expect(recordBody('/lines')?.occurred_at).toBeUndefined();
   expect(performerInstant()).toBe(visitAt);
+});
+
+it('anchors the performers on the editor context and reads the recording context only for the editor and the recorder', async () => {
+  let contextCalls = 0;
+  const performers = gate(), recorder = gate(), started: string[] = [];
+  state.get.mockImplementation((path: string, init: unknown) => {
+    if (String(path).endsWith('/recording-context')) {
+      if (queryOf(init).recorder_membership_id) { started.push('recorder'); return recorder.promise; }
+      contextCalls += 1;
+      // كل قراءة بعد الأولى بترجع لحظة تانية، فلو المؤدون قروا سيقهم لحالهم كانت مرساهم هتختلف عن لحظة المحرر.
+      return Promise.resolve({ data: contextCalls === 1 ? context : { ...context, generated_at: '2026-10-13T09:00:00.000Z' } });
+    }
+    if (String(path).endsWith('/performer-options')) { started.push('performers'); return performers.promise; }
+    return Promise.resolve({ data: { items: [service], next_cursor: null } });
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } } });
+  renderPage(scope, client);
+  // الطلبين لازم يطلعوا في نفس الوقت: الاستجابة بتتأجل لحد ما كل طلب يبدأ فعلاً.
+  await waitFor(() => expect(started).toEqual(expect.arrayContaining(['performers', 'recorder'])));
+  performers.open({ data: { items: [performer], next_cursor: null } });
+  recorder.open({ data: { ...context, generated_at: '2026-10-13T09:00:00.000Z' } });
+  await choosePerformer();
+  await waitFor(() => expect((screen.getByLabelText(t('en', 'serviceSessions.recorderMembership')) as HTMLSelectElement).value).toBe(id(8)));
+  // المؤدّي ظاهر ومختار، ومرساته لحظة المحرر نفسها.
+  expect((screen.getByLabelText(t('en', 'serviceSessions.performerNumber').replace('{n}', '1')) as HTMLSelectElement).value).toBe(id(6));
+  expect(performerInstant()).toBe(instant);
+  // مفيش قراءة سياق للمؤدين: سيق واحد للمحرر وواحد للمسجّل بس، ومفيش تكرار في قراءة المؤدين.
+  expect(contextReads()).toBe(2);
+  expect(state.get.mock.calls.filter((call) => String(call[0]).endsWith('/recording-context'))
+    .map((call) => (call[1] as { params: { query?: { recorder_membership_id?: string } } }).params.query?.recorder_membership_id))
+    .toEqual([undefined, id(8)]);
+  expect(state.get.mock.calls.filter((call) => String(call[0]).endsWith('/performer-options'))).toHaveLength(1);
 });
 
 it('shows only the active locale for save, title and offline', async () => {

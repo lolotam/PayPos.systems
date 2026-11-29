@@ -22,11 +22,12 @@ export function RecordServiceSessionPage({ scope }: { scope: SessionServiceScope
   const locale = useLocale();
   const connectivity = useBrowserConnectivity();
   const online = connectivity === true;
-  useSessionQueryLifecycle(scope, connectivity);
   const recording = useSessionRecording(scope);
   const revoke = useRevokeOwnRecording();
   const reading = online && !sessionResultFrozen(recording.result);
   const context = useRecordingContext(scope, null, reading);
+  // رجوع الاتصال الحقيقي بيبطّل قراءات الشاشة؛ الاستجابة الجديدة هي اللي ترسّي مرساة الزيارة من جديد.
+  const lifecycle = useSessionQueryLifecycle(scope, connectivity, context.data?.generated_at);
   const permission = useRecordPermission(scope, reading);
   const forbidden = isForbidden(context.error) || permission.refused;
   const refusal = context.error ?? permission.refusal;
@@ -45,7 +46,8 @@ export function RecordServiceSessionPage({ scope }: { scope: SessionServiceScope
     {contextRetry ? <Button type="button" variant="outline" onClick={() => { void context.refetch(); }}>{t(locale, 'serviceSessions.retryContext')}</Button> : null}
   </>;
   if (editor) return <RecordServiceSessionForm scope={scope} context={editor} online={online} recording={recording} top={top}
-    onRefreshScope={() => { void context.refetch(); }} />;
+    freshContextEpoch={lifecycle.freshContextEpoch}
+    onRefreshScope={() => { lifecycle.requestFreshContext(); void context.refetch(); }} />;
   return <PageShell layout="form">
     {top}
     {forbidden && !expiredConfirm ? null : <SessionWriteFeedback result={recording.result}
