@@ -135,10 +135,13 @@ an allowance for every file in that directory. Waleed approved these uses in
 These rows do not expand `domain/` dependencies, allow SQL or I/O in use cases, add a cross-module import arrow,
 or relax lint rules. All other matrix restrictions remain in force.
 
-**Enforcement limit for this addendum:** the supplemental file-and-import restrictions are **not CI-enforced**
-by the current lint configuration. They require code review against ADR-0054 §4.1's exhaustive list; passing
-CI does not authorize an import outside that list. The existing lint gates remain unchanged, and the automatic
-enforcement statement above does not claim coverage of these supplemental restrictions.
+**Commissions scoped imports under PP-288 (2026-11-30).** PP-288 applies to the exact file, package,
+symbols and import kind (type-only or value) recorded for each use in
+[ADR-0054 ?4.1](docs/adr/0054-commissions-engine-package-recovery-flags-and-read-path.md#41-scoped-layer-imports-for-48-249-1-pp-1081).
+The PP-108.1 table above applies to the 48-2/49-1 plan-version and service-override paths.
+
+The module-map CI test (`scripts/module-map/adr-0054-scoped-imports.test.mjs`, in the `check` job)
+enforces the exact ADR list for both decisions. ESLint enforces the general layer rules in ?3.1.
 
 `packages/commissions-engine` counts as the `commissions` module's own `domain/` in this table: only that module's
 `use-cases/`, `ports/` and `persistence/` may import it. The one other importer is `apps/admin/src/commissions/`, and

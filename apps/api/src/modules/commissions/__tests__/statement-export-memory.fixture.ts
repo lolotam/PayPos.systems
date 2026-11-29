@@ -1,10 +1,7 @@
-import {
-  COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND,
-  documentKindNeedsRenderer,
-  type DocumentRenderState,
-} from '@pospay/contracts';
+import type { DocumentRenderState } from '@pospay/contracts';
 
 import type { RateLimiter } from '../../../shared/ports/rate-limiter.port.ts';
+import { bindStatementExportTransport } from '../persistence/statement-export-transactions.ts';
 import type {
   StatementExportDocumentStore,
   StatementExportJob,
@@ -37,9 +34,8 @@ function memoryTransport(
   queued: StatementExportJob[],
   state: MemoryState,
 ): StatementExportTransport {
-  return {
-    kind: COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND,
-    needsRenderer: documentKindNeedsRenderer(COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND),
+  // الربط نفسه اللي في الإنتاج: نوع المستند وسياسته في الرندرر جايين من العقد، مش من الـ fixture.
+  return bindStatementExportTransport({
     rendererAlive: async () => {
       state.rendererChecks += 1;
       return state.rendererAlive;
@@ -55,7 +51,7 @@ function memoryTransport(
       });
     },
     markFailed: async () => true,
-  };
+  });
 }
 
 function memoryStore(documents: Documents): StatementExportDocumentStore {

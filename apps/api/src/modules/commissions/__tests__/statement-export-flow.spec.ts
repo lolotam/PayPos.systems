@@ -2,7 +2,10 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 
 import { statementExportReaders } from '../../../../test/statement-export-readers.ts';
 import { StatementExportError } from '../use-cases/statement-export-error.ts';
-import { createStatementExportTransactions } from '../persistence/statement-export-transactions.ts';
+import {
+  bindStatementExportTransport,
+  createStatementExportTransactions,
+} from '../persistence/statement-export-transactions.ts';
 import { CollectStatementExportUseCase } from '../use-cases/collect-statement-export/collect-statement-export.usecase.ts';
 import { RequestStatementExportUseCase } from '../use-cases/request-statement-export/request-statement-export.usecase.ts';
 import { customRoleMember, ids, permissionOverride } from './commission-estimate.fixture.ts';
@@ -272,4 +275,27 @@ it('P2-2: refuses request with FEATURE_DISABLED and refuses READY collect with F
     await f.h
       .owner`DELETE FROM company_feature_overrides WHERE company_id=${f.company} AND flag='commissions'`;
   }
+});
+
+it('the export transport binding keeps the general transport shutdown hooks, so the queue closes on stop', async () => {
+  const calls: string[] = [];
+  const base = {
+    rendererAlive: async () => true,
+    queue: async () => undefined,
+    markFailed: async () => false,
+    close: async () => {
+      calls.push('close');
+    },
+    onModuleDestroy: async () => {
+      calls.push('onModuleDestroy');
+    },
+  };
+  const bound = bindStatementExportTransport(base);
+  // الخطافان لازم يفضلوا نفس عمليات النقل العام على النقل المربوط، عشان Nest ينادي `onModuleDestroy`
+  // على المزوّد المسجّل بـ `useValue` ويقفل طابور BullMQ واتصاله وقت إيقاف التطبيق (مراجعة #1430).
+  expect(bound.close).toBe(base.close);
+  expect(bound.onModuleDestroy).toBe(base.onModuleDestroy);
+  await bound.close?.();
+  await bound.onModuleDestroy?.();
+  expect(calls).toEqual(['close', 'onModuleDestroy']);
 });

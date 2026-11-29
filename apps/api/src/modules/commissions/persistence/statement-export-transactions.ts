@@ -58,6 +58,22 @@ interface ExportRow extends Record<string, unknown> {
 }
 
 /**
+ * خطافا الإغلاق: `close` بيقفل الطابور واتصاله، و`onModuleDestroy` هو اللي Nest بيناديه على المزوّد
+ * المسجّل بـ `useValue` وقت إيقاف التطبيق. النقل العام بيقدّمهم، والربط لازم يحافظ عليهم.
+ */
+export interface StatementExportTransportLifecycle {
+  readonly close?: () => Promise<void>;
+  readonly onModuleDestroy?: () => Promise<void>;
+}
+
+/** النقل العام المربوط في جذر التطبيق من غير نوع المستند ولا سياسته. */
+export type StatementExportTransportBase = Omit<
+  StatementExportTransport,
+  'kind' | 'needsRenderer'
+> &
+  StatementExportTransportLifecycle;
+
+/**
  * معاملات طلب التصدير وتحميله: كل واحدة معاملة مستأجر واحدة بالمستخدم، وكل القراءات والكتابة بتتشارك فيها.
  *
  * @param database واجهات الداتابيز اللي بتفتح معاملة المستأجر
@@ -87,18 +103,20 @@ export function createStatementExportTransactions(
  * (نوع الـ bytes مش بيحتاج Chromium). القيم دي قيم تشغيل من `@pospay/contracts`، وPP-288 بيقول إن قيم
  * التشغيل تعيش في `http/` أو `persistence/`، فالمزوّد بيسمّي الربط بس من غير ما يستورد قيم.
  *
+ * الربط بيحافظ على كل خصائص النقل العام كما هي وبيضيف نوع المستند وسياسته بس. ده شرط لخطافي الإغلاق:
+ * `close` و`onModuleDestroy` لازم يفضلوا موجودين على النقل المربوط، عشان Nest ينادي `onModuleDestroy` على
+ * المزوّد المسجّل بـ `useValue` ويقفل طابور BullMQ واتصاله وقت إيقاف التطبيق.
+ *
  * @param base النقل العام المربوط في جذر التطبيق
  * @returns النقل مربوطاً بنوع المستند وسياسته
  */
 export function bindStatementExportTransport(
-  base: Omit<StatementExportTransport, 'kind' | 'needsRenderer'>,
-): StatementExportTransport {
+  base: StatementExportTransportBase,
+): StatementExportTransport & StatementExportTransportLifecycle {
   return {
+    ...base,
     kind: COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND,
     needsRenderer: documentKindNeedsRenderer(COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND),
-    rendererAlive: () => base.rendererAlive(),
-    queue: (job) => base.queue(job),
-    markFailed: (companyId, renderId) => base.markFailed(companyId, renderId),
   };
 }
 
