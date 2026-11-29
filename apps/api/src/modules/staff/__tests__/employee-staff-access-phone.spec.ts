@@ -6,7 +6,6 @@ import {
   hashStaffPin,
   grant,
   nextPhone,
-  capturedLogs,
   readState,
   systemRoleId,
   staffAccessFixture,
@@ -20,6 +19,7 @@ import {
   PERMANENT_PIN,
   phoneChangeHelpers,
 } from './employee-staff-access-phone-change.fixture.ts';
+import { requestIdOf, scanRequest } from './staff-access-log-assertions.ts';
 const ids = systemUuidV7();
 let f: Fixture;
 let gated: Fixture;
@@ -35,6 +35,9 @@ afterAll(async () => {
   await gated?.db.close();
   await gated?.h.close();
 });
+/** يفحص نافذة الطلب بعد الاستجابة: ما فيش سرّ في أي حقل، وسطر إتمام الطلب موجود. */
+const scanOf = async (mark: number, requestId: string, secrets: readonly string[]) =>
+  scanRequest({ source: f.logs, mark, requestId, identityIds: f.identityIds, secrets });
 it.each(['inside', 'outside'])(
   'P1-11 phone owned %s the company leaves that user PIN and sessions unchanged and logs no secrets',
   async (where) => {
@@ -48,12 +51,16 @@ it.each(['inside', 'outside'])(
       where === 'inside' ? 401 : 402,
     );
     const pin = '8472';
+    const mark = f.logs.mark();
     const response = await grant(f, employee, phone, f.ownerCookie, { pin });
     expect(response).toMatchObject({ status: 409, body: { code: 'STAFF_ACCESS_PHONE_TAKEN' } });
     expect(JSON.stringify(response.body)).not.toContain(userId);
     expect(await holderState(userId)).toEqual(before);
-    expect(capturedLogs().includes(phone), 'Full phone is absent from logs').toBe(false);
-    expect(capturedLogs().includes(pin), 'PIN is absent from logs').toBe(false);
+    const requestId = requestIdOf(response);
+    const scan = await scanOf(mark, requestId, [phone, pin]);
+    expect(scan.problems, 'the request window is a complete record').toEqual([]);
+    expect(scan.leakedLines, 'no phone or PIN in the request window').toEqual([]);
+    expect(f.logs.text().includes(phone), 'Full phone is absent from logs').toBe(false);
   },
 );
 
@@ -127,7 +134,9 @@ it('F3-1 changes the phone, ends both staff sessions and leaves one temporary PI
 it('F3-1 writes audit and one event without any phone or PIN in them', async () => {
   const staff = await h.activeStaff();
   const newPhone = nextPhone(f);
-  expect((await h.changePhone(staff.employee, newPhone)).status).toBe(200);
+  const mark = f.logs.mark();
+  const changed = await h.changePhone(staff.employee, newPhone);
+  expect(changed.status).toBe(200);
   const record = await h.recordOf(staff.employee);
   const events = await f.h.owner`SELECT payload FROM outbox
     WHERE event_type='StaffPinSetByOther' AND aggregate_id=${staff.employee}`;
@@ -155,8 +164,13 @@ it('F3-1 writes audit and one event without any phone or PIN in them', async () 
   const written = JSON.stringify([events, audits, platform]);
   for (const secret of [newPhone, staff.phone, NEW_PIN, PERMANENT_PIN])
     expect(written.includes(secret), 'secret absent from audit and events').toBe(false);
-  expect(capturedLogs().includes(newPhone), 'Full phone is absent from logs').toBe(false);
-  expect(capturedLogs().includes(`"${NEW_PIN}"`), 'PIN is absent from logs').toBe(false);
+  const requestId = requestIdOf(changed);
+  const secrets = [newPhone, staff.phone, NEW_PIN, PERMANENT_PIN];
+  const scan = await scanOf(mark, requestId, secrets);
+  expect(scan.problems, 'the request window is a complete record').toEqual([]);
+  expect(scan.leakedLines, 'no phone or PIN in the request window').toEqual([]);
+  expect(f.logs.text().includes(newPhone), 'Full phone is absent from logs').toBe(false);
+  expect(f.logs.text().includes(`"${NEW_PIN}"`), 'PIN is absent from logs').toBe(false);
 });
 
 it('F3-1 an interruption after step one blocks the old PIN, session and eligibility, and the repeat finishes', async () => {
@@ -228,11 +242,16 @@ it.each(['inside', 'outside'])(
     const taken = nextPhone(f);
     const holder = await phoneHolder(where, taken, '-change');
     const holderBefore = await holderState(holder);
+    const mark = f.logs.mark();
     const response = await h.changePhone(staff.employee, taken);
     expect(response).toMatchObject({ status: 409, body: { code: 'STAFF_ACCESS_PHONE_TAKEN' } });
     expect(JSON.stringify(response.body)).not.toContain(holder);
     expect(await holderState(holder)).toEqual(holderBefore);
     expect(await h.phoneOf(staff.userId)).toMatchObject({ phone_number: staff.phone });
+    const requestId = requestIdOf(response);
+    const scan = await scanOf(mark, requestId, [taken]);
+    expect(scan.problems, 'the request window is a complete record').toEqual([]);
+    expect(scan.leakedLines, 'no full phone in the request window').toEqual([]);
     // الحالة المبلّغة تبقى PHONE_CHANGING فيقدر المانح يكمّل التغيير برقم متاح بعد إغلاق أو إعادة تحميل.
     expect((await readState(f, staff.employee)).body).toMatchObject({
       state: 'PHONE_CHANGING',
@@ -244,7 +263,7 @@ it.each(['inside', 'outside'])(
       body: { state: 'ACTIVE', phone_last3: freePhone.slice(-3) },
     });
     expect(await h.phoneOf(staff.userId)).toMatchObject({ phone_number: freePhone });
-    expect(capturedLogs().includes(taken), 'Full phone is absent from logs').toBe(false);
+    expect(f.logs.text().includes(taken), 'Full phone is absent from logs').toBe(false);
   },
 );
 

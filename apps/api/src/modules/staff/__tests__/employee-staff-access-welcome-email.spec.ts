@@ -10,7 +10,6 @@ import {
 
 import {
   addEmployee,
-  capturedLogs,
   grant,
   nextPhone,
   staffAccessFixture,
@@ -75,8 +74,8 @@ const assertSealedAndClean = async (f: Fixture, payload: unknown) => {
     .owner`SELECT action, before, after FROM audit_log WHERE company_id = ${f.company}`;
   expect(JSON.stringify(audits)).not.toContain(PIN);
   expect(JSON.stringify(audits)).not.toContain(RECOVERY_EMAIL);
-  expect(capturedLogs()).not.toContain(PIN);
-  expect(capturedLogs()).not.toContain(RECOVERY_EMAIL);
+  expect(f.logs.text()).not.toContain(PIN);
+  expect(f.logs.text()).not.toContain(RECOVERY_EMAIL);
 };
 
 async function grantAndReadRecipients(f: Fixture, employeeId: string) {

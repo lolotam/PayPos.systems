@@ -5,7 +5,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   addEmployee,
-  capturedLogs,
   grant,
   nextPhone,
   staffAccessFixture,
@@ -194,7 +193,7 @@ describe('what the recovery leaves behind', () => {
     const [platform] = await f.h.owner`SELECT action FROM platform_audit_log
       WHERE target_user_id=${staff.userId} AND action='staffpin.reset_completed'`;
     expect(platform?.['action']).toBe('staffpin.reset_completed');
-    const everything = JSON.stringify([events, audit, capturedLogs()]);
+    const everything = JSON.stringify([events, audit, f.logs.text()]);
     for (const secret of [NEW_PIN, code, 'quiet@example.test'])
       expect(everything).not.toContain(secret);
   });
