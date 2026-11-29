@@ -25,6 +25,22 @@ it('accepts a digit collision in the verified request and company metadata', () 
   expect(scan([completion])).toEqual({ leakedLines: [], problems: [] });
 });
 
+it('excludes only the numeric duration of the verified request completion', () => {
+  const record = JSON.parse(completion) as Record<string, unknown>;
+  const lines = [
+    JSON.stringify({ ...record, http: { ms: Number(PIN) } }),
+    JSON.stringify({ ...record, http: { ms: Number(PIN), note: `pin-${PIN}` } }),
+    JSON.stringify({ ...record, http: { ms: PIN } }),
+    JSON.stringify({ ...record, msg: 'other record', http: { ms: Number(PIN) } }),
+    JSON.stringify({
+      ...record,
+      reqId: '01920000-0000-7000-8000-000000000009',
+      http: { ms: Number(PIN) },
+    }),
+  ];
+  expect(scan(lines)).toEqual({ leakedLines: [2, 3, 4, 5], problems: [] });
+});
+
 it.each([
   ['a standalone string', { pin: PIN }],
   ['a standalone number', { pin: Number(PIN) }],

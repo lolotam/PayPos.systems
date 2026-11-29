@@ -363,6 +363,10 @@ describe('the channels do not depend on each other', () => {
     const whatsapp = await requestCode('+96551234999', 'WHATSAPP');
     expect(whatsapp.statusCode).toBe(503);
     expect((whatsapp.json() as { code: string }).code).toBe('OTP_UNAVAILABLE');
-    expect((await requestCode('channels@example.test')).statusCode).toBe(202);
+    const jobsBefore = jobs.length;
+    const email = await requestCode('channels@example.test');
+    expect(email.statusCode).toBe(202);
+    expect(jobs).toHaveLength(jobsBefore + 1);
+    expect(jobs.at(-1)?.challengeId).toBe((email.json() as { challenge_id: string }).challenge_id);
   });
 });

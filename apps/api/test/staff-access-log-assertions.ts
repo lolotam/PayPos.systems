@@ -67,6 +67,26 @@ function parseLogs(lines: readonly string[]) {
   return { problems, records };
 }
 
+function withoutCompletionDuration(
+  record: Record<string, unknown>,
+  requestIds: ReadonlySet<string>,
+): Record<string, unknown> {
+  const id = record['request_id'];
+  if (
+    typeof id !== 'string' ||
+    !requestIds.has(id) ||
+    !isCompletion(record, id) ||
+    (record['reqId'] !== undefined && record['reqId'] !== id)
+  ) {
+    return record;
+  }
+  const http = record['http'];
+  if (typeof http === 'object' && http !== null && 'ms' in http && typeof http.ms === 'number') {
+    return { ...record, http: { ...http, ms: null } };
+  }
+  return record;
+}
+
 function findLeaks(
   records: ReturnType<typeof parseLogs>['records'],
   requestIds: ReadonlySet<string>,
@@ -74,7 +94,7 @@ function findLeaks(
   secrets: LogWindow['secrets'],
 ) {
   return records.flatMap(({ line, record }) => {
-    const inspectable = { ...record };
+    const inspectable = { ...withoutCompletionDuration(record, requestIds) };
     for (const [key, value] of Object.entries(record)) {
       if (
         typeof value === 'string' &&
@@ -104,10 +124,6 @@ export function scanFixtureLogs({ lines, identityIds, secrets }: Omit<LogWindow,
       continue;
     }
     requestIds.add(id);
-    const http = record['http'];
-    if (typeof http === 'object' && http !== null && 'ms' in http && typeof http.ms === 'number') {
-      record['http'] = { ...http, ms: null };
-    }
   }
   if (requestIds.size === 0) problems.push('the fixture has no request completion line');
   return { problems, leakedLines: findLeaks(records, requestIds, identityIds, secrets) };
