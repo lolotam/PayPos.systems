@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { scanLogWindow } from '../../../../test/staff-access-log-assertions.ts';
+import { scanFixtureLogs, scanLogWindow } from '../../../../test/staff-access-log-assertions.ts';
 
 const PIN = '8472';
 const REQUEST_ID = '01920000-8472-7000-8000-000000000001';
@@ -60,4 +60,29 @@ it('rejects duplicate fields, including metadata that would overwrite an earlier
     'log line 3 contains duplicate fields',
   ]);
   expect(scan([completion, JSON.stringify({ note: '"key": value' })]).problems).toEqual([]);
+});
+
+it('scans the fixture beyond the request window and ignores only its expected metadata', () => {
+  const lines = [
+    JSON.stringify({ request_id: REQUEST_ID, company_id: COMPANY_ID }),
+    JSON.stringify({ ...JSON.parse(completion), http: { ms: Number(PIN) } }),
+    JSON.stringify({ msg: `PIN_${PIN}-submitted`, request_id: REQUEST_ID }),
+    JSON.stringify({ note: COMPANY_ID }),
+    JSON.stringify({ http: { ms: Number(PIN) } }),
+    JSON.stringify({ reqId: OTHER_ID }),
+  ];
+  expect(
+    scanFixtureLogs({ lines, identityIds: { company_id: [COMPANY_ID] }, secrets: [PIN] }),
+  ).toEqual({ problems: [], leakedLines: [3, 4, 5, 6] });
+});
+
+it('requires a fixture completion and reports duplicate records by line number', () => {
+  const lines = [`{"pin":"${PIN}","pin":"hidden"}`];
+  expect(scanFixtureLogs({ lines, identityIds: {}, secrets: [PIN] })).toEqual({
+    problems: [
+      'log line 1 contains duplicate fields',
+      'the fixture has no request completion line',
+    ],
+    leakedLines: [],
+  });
 });

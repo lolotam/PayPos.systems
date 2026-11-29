@@ -10,7 +10,11 @@ import {
   staffAccessFixture,
   type Fixture,
 } from '../../../../test/staff-access.fixture.ts';
-import { requestIdOf, scanRequest } from '../../../../test/staff-access-log-assertions.ts';
+import {
+  requestIdOf,
+  scanFixtureLogs,
+  scanRequest,
+} from '../../../../test/staff-access-log-assertions.ts';
 import { origin, paired } from '../../../../test/staff-otp-harness.ts';
 import { createOtpCrypto } from '../../../../../../packages/auth/src/staff-otp/crypto.ts';
 import { createStaffOtpDatabase } from '../../../../../../packages/db/src/staff-otp-database.ts';
@@ -36,6 +40,10 @@ const emailIdentity = createEmailIdentity('synthetic'.repeat(8), 'synthetic-h');
 const phoneIdentity = createPhoneIdentity('synthetic'.repeat(8), 'synthetic-h');
 const NEW_PIN = '5678';
 const jobs: { challengeId: string; attemptId: string }[] = [];
+const fixtureSecrets = new Set([NEW_PIN]);
+const otherCompanyIds: string[] = [];
+const otherBranchIds: string[] = [];
+const otherUserIds: string[] = [];
 
 const ids = systemUuidV7();
 let f: Fixture;
@@ -97,10 +105,24 @@ afterAll(async () => {
   await authDb?.close();
   await f?.db.close();
   await f?.h.close();
+  if (f === undefined) return;
+  const scan = scanFixtureLogs({
+    lines: f.logs.since(0),
+    identityIds: {
+      company_id: [...(f.identityIds['company_id'] ?? []), ...otherCompanyIds],
+      branch_id: [...(f.identityIds['branch_id'] ?? []), ...otherBranchIds],
+      user_id: [...(f.identityIds['user_id'] ?? []), ...otherUserIds],
+    },
+    secrets: [...fixtureSecrets],
+  });
+  expect(scan.problems).toEqual([]);
+  expect(scan.leakedLines).toEqual([]);
 });
 
 /** موظفة جديدة بدخول فعّال وإيميل استعادة مسجّل من مسار «إعطاء الدخول» نفسه. */
 async function staffWithEmail(email: string) {
+  fixtureSecrets.add(email);
+  fixtureSecrets.add(email.toLowerCase());
   employeeNumber += 1;
   const employee = await addEmployee(f, `Reset ${employeeNumber}`, f.salmiya, employeeNumber);
   const phone = nextPhone(f);
@@ -108,7 +130,9 @@ async function staffWithEmail(email: string) {
   expect(granted.status).toBe(200);
   const [record] = await f.h.owner`SELECT user_id FROM employee_staff_access
     WHERE employee_id=${employee}`;
-  return { employee, phone, userId: record?.['user_id'] as string, granted };
+  const userId = record?.['user_id'] as string;
+  otherUserIds.push(userId);
+  return { employee, phone, userId, granted };
 }
 
 const post = (path: string, payload: object) =>
@@ -123,23 +147,6 @@ const requestCode = (identifier: string, channel: 'EMAIL' | 'WHATSAPP' = 'EMAIL'
   post('otp/request', { channel, identifier, locale: 'en' });
 const resetWith = (challengeId: string, code: string, pin = NEW_PIN) =>
   post('otp/reset', { challenge_id: challengeId, code, pin });
-
-// طابق الرقم كاملاً، واستبعد مدة الطلب الرقمية فقط من سطر اكتماله.
-function leakedNumber(lines: readonly string[], secret: string): boolean {
-  const token = new RegExp(`(?<![\\w-])${secret}(?![\\w-])`);
-  return lines.some((line) => {
-    if (!token.test(line)) return false;
-    try {
-      const log = JSON.parse(line) as { msg?: string; http?: { ms?: number } };
-      if (log?.msg !== 'request completed' || typeof log.http?.ms !== 'number') return true;
-      const http = JSON.stringify(log.http);
-      const withoutDuration = JSON.stringify({ ...log.http, ms: null });
-      return token.test(line.replace(`"http":${http}`, `"http":${withoutDuration}`));
-    } catch {
-      return true;
-    }
-  });
-}
 
 async function assertClean(
   mark: number,
@@ -171,7 +178,9 @@ async function assertCleanAuthResponse(
 async function codeOf(challengeId: string): Promise<string> {
   const challenge = await authDb.find(challengeId);
   if (challenge === null) throw new Error('missing challenge');
-  return createOtpCrypto(keys).derive(challenge);
+  const code = createOtpCrypto(keys).derive(challenge);
+  fixtureSecrets.add(code);
+  return code;
 }
 
 describe('recovering the PIN with an email code', () => {
@@ -188,6 +197,7 @@ describe('recovering the PIN with an email code', () => {
     expect(JSON.stringify(audit)).not.toContain('example.test');
     employeeNumber += 1;
     const second = await addEmployee(f, `Dup ${employeeNumber}`, f.salmiya, employeeNumber);
+    fixtureSecrets.add('sara.DUP@example.test');
     const refused = await grant(f, second, nextPhone(f), f.ownerCookie, {
       recovery_email: 'sara.DUP@example.test',
     });
@@ -255,10 +265,6 @@ describe('what the recovery leaves behind', () => {
     expect(platform?.['action']).toBe('staffpin.reset_completed');
     const everything = JSON.stringify([events, audit]);
     for (const secret of [NEW_PIN, code, email]) expect(everything).not.toContain(secret);
-    const logs = f.logs.text();
-    expect(logs.includes(email)).toBe(false);
-    expect(leakedNumber(f.logs.since(0), NEW_PIN)).toBe(false);
-    expect(leakedNumber(f.logs.since(0), code)).toBe(false);
   });
 
   it('exhausts the challenge after five wrong codes, even for the right code afterwards', async () => {
@@ -278,6 +284,11 @@ async function otherCompanyDevice() {
   const otherCompany = await f.h.onboard(otherCookie, 'Other Company');
   const otherBusiness = ids.newId();
   const otherBranch = ids.newId();
+  const session = await f.h.auth.getSession(new Headers({ cookie: otherCookie }));
+  if (session === null) throw new Error('OTHER_OWNER_SESSION_MISSING');
+  otherCompanyIds.push(otherCompany);
+  otherBranchIds.push(otherBranch);
+  otherUserIds.push(session.userId);
   await f.h.owner`INSERT INTO businesses (company_id,id,name_en,vertical_type)
     VALUES (${otherCompany},${otherBusiness},'Other salon','salon')`;
   await f.h.owner`INSERT INTO branches (company_id,id,business_id,name_en)

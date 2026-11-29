@@ -75,8 +75,6 @@ const assertSealedAndClean = async (f: Fixture, payload: unknown) => {
     .owner`SELECT action, before, after FROM audit_log WHERE company_id = ${f.company}`;
   expect(JSON.stringify(audits)).not.toContain(PIN);
   expect(JSON.stringify(audits)).not.toContain(RECOVERY_EMAIL);
-  // سجل الـ fixture كله، والفحص بقيمته المنطقية عشان ما ينطبعش السجل عند الفشل.
-  expect(f.logs.text().includes(RECOVERY_EMAIL)).toBe(false);
 };
 
 async function grantAndReadRecipients(f: Fixture, employeeId: string) {
@@ -102,15 +100,19 @@ async function grantWithoutLoggedSecrets(f: Fixture, employeeId: string) {
   expect(scan.leakedLines).toEqual([]);
 }
 
+async function closeAndCheckWelcomeLogs(f: Fixture | undefined) {
+  if (f === undefined) return;
+  await f.db.close();
+  await f.h.close();
+  expect(f.logs.since(0).some((line) => line.includes(RECOVERY_EMAIL))).toBe(false);
+}
+
 describe('the staff welcome email with a sealing key', () => {
   let f: Fixture;
   beforeAll(async () => {
     f = await staffAccessFixture({ staffAccessRoutes: true, onboardingEmailKey: SEALING_KEY });
   });
-  afterAll(async () => {
-    await f?.db.close();
-    await f?.h.close();
-  });
+  afterAll(() => closeAndCheckWelcomeLogs(f));
 
   it('writes one sealed notice for the manager and the employee, with no plaintext', async () => {
     const sara = await addEmployee(f, 'Sara', f.salmiya, 1);
@@ -172,10 +174,7 @@ describe('the staff welcome email without a sealing key', () => {
   beforeAll(async () => {
     f = await staffAccessFixture({ staffAccessRoutes: true });
   });
-  afterAll(async () => {
-    await f?.db.close();
-    await f?.h.close();
-  });
+  afterAll(() => closeAndCheckWelcomeLogs(f));
 
   it('grants the access and writes no notice at all', async () => {
     const sara = await addEmployee(f, 'Sara', f.salmiya, 3);
