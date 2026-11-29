@@ -27,7 +27,6 @@ const STAGING_HOST = 'pos.staging.pospay.systems';
 const PRODUCTION_HOST = 'pos.pospay.systems';
 const UNKNOWN_HOST = 'pos.example.invalid';
 const STAGING_PACKAGE = 'systems.pospay.business.staging';
-const STAGING_API_URL = 'https://api.staging.pospay.systems';
 // مهلة الطلب: الحاوية اللي مش بترد بتوقّع الفحص، مش تعلّقه.
 const REQUEST_TIMEOUT_MS = 10000;
 
@@ -220,15 +219,18 @@ function evaluateResponse(name, response, expect, fingerprint) {
   return { name, ok: problems.length === 0, detail: problems.join('; ') };
 }
 
-/** بيبني صورة الـPOS الحقيقية من `deploy/Dockerfile.pos` ويرفعها. */
+/**
+ * بيبني صورة الـPOS الحقيقية من `deploy/Dockerfile.pos` بالبناء الافتراضي (من غير build arg
+ * لـAPI خاص بـstaging: الفحص بيسأل nginx عن الـhost routing مش عن origin الـAPI المدمج في
+ * الـJS، وصورة staging بتتبني على main بس في ci.yml). مسار الـDockerfile مطلق، فالفحص
+ * بيشتغل من أي مجلد.
+ */
 function buildPosImage(tag) {
   const build = docker([
     'build',
     '--quiet',
     '--file',
-    join('deploy', 'Dockerfile.pos'),
-    '--build-arg',
-    `VITE_API_URL=${STAGING_API_URL}`,
+    join(REPO_ROOT, 'deploy', 'Dockerfile.pos'),
     '--tag',
     tag,
     REPO_ROOT,

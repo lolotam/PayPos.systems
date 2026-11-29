@@ -673,12 +673,20 @@ waits for the Team ID (APP-Q3, the O-6 part of M-2).
    builds of `mobile.yml` are untouched, keep their own trigger, and never see a secret.
    Every action the workflow runs is pinned to a full commit SHA, because a mutable tag that
    moves is code that runs in the same job as the signing secrets. The secrets themselves never
-   reach a command line: Gradle reads the injected signing properties from the environment
-   (`ORG_GRADLE_PROJECT_*`, Gradle's own mechanism for project properties), and `keytool` reads
-   the keystore password from its prompt on stdin (JDK 21 has no `-storepass:env`). Only the
-   keystore path, which is not a secret, is passed as a `-P` argument. The workflow runs on a
+   reach a command line: the build step puts the signing inputs in its environment under plain
+   identifier names (`STAGING_SIGNING_STORE_PASSWORD` and the like) and loads the init script
+   `scripts/staging/android-staging-signing.init.gradle` with `-I`, which binds the signing
+   config to the `staging` flavour only; dotted names such as
+   `ORG_GRADLE_PROJECT_android.injected.*` are not used because `./gradlew` runs under
+   `#!/bin/sh` (dash on Ubuntu), which drops environment names that contain a dot before Java
+   starts. `scripts/staging/android-staging-signing-handoff.test.mjs` runs the real wrapper with
+   synthetic values and a stub Java to prove the handoff. `keytool` reads the keystore password
+   with `-storepass:env`. The only argument is the public path of the init script. The approved
+   fingerprint list must be non-empty before any secret is opened, and the keystore certificate
+   must match an approved fingerprint before Gradle starts, so an unapproved key never signs; the
+   fingerprint of the finished APK is verified again afterwards. The workflow runs on a
    push to `main` that touches the app's own inputs (`apps/business/**`, `apps/pos/**`,
-   `packages/**`, the workspace manifests and the workflow file), so a documentation-only merge
+   `packages/**`, the workspace manifests, `.nvmrc`, the workflow file and the init script), so a documentation-only merge
    does not spend runner minutes on a signed build. Its concurrency group is
    `mobile-staging-signing-<ref>`: separate from the release group `mobile-staging-release` of
    decision 6 and from the debug builds of `mobile.yml`, because it is a different artifact with
@@ -691,9 +699,13 @@ waits for the Team ID (APP-Q3, the O-6 part of M-2).
    branches to `main`, which is the second half of the gate: even if the workflow changed, no
    other branch could open the secrets. The four secret values are entered by the account holder
    on their own machine. No agent creates, reads or stores the key. The branch rule is the
-   branch name and nothing else: the literal text `main branch` does not match the `main`
-   branch, so the environment would stay open to every branch. The rule has to read `main`
-   exactly, and until the owner confirms that correction the signed build stays on `HOLD`.
+   branch name and nothing else, so it has to read `main` exactly. History: the first reading of
+   the rule was the literal text `main branch`, which names no branch and therefore denies every
+   ref under Selected branches. The manager verified the corrected state: one deployment rule, ID
+   `68715374`, named `main`, of type branch, plus the four expected secret names. The
+   environment prerequisite is satisfied. There is no separate `HOLD` condition in the workflow:
+   merging to `main` is the approval that starts the first real signing run, and the merge
+   approval and the signing run stay separate gates.
 7. **The certificate match is the acceptance rule.** The workflow compares the SHA-256 of the
    certificate that signed the APK with the SHA-256 of the keystore certificate and fails when
    they differ; the owner copies that same fingerprint into
@@ -741,6 +753,6 @@ waits for the Team ID (APP-Q3, the O-6 part of M-2).
 - The owner setup steps, the exact path of the public config, the certificate-match acceptance
   rule, the manual step from the debug build to the signed one and the deployment approval are
   written in `apps/business/README.md` and `apps/pos/assetlinks/README.md`.
-- The signed build stays on `HOLD` until the owner confirms that the `mobile-staging` branch rule
-  reads `main` and not the literal text `main branch`; the four secret names are already in the
-  environment.
+- The `mobile-staging` environment prerequisite is satisfied (rule `68715374` named `main`, four secret
+  names present, verified by the manager). Real signing happens only after this change merges to
+  `main`; no key is created, read or stored by an agent before then.

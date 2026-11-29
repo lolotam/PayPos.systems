@@ -17,7 +17,9 @@ on:
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'turbo.json'
+      - '.nvmrc'
       - '.github/workflows/mobile-staging-signing.yml'
+      - 'scripts/staging/android-staging-signing.init.gradle'
 
 permissions:
   contents: read
@@ -97,10 +99,22 @@ jobs:
             exit 1
           fi
 
+      # الإعداد العام هو المرجع: من غير بصمة معتمدة، الشغلانة بترفض تفتح أي سر أصلاً.
+      # الفحص ده قبل ما المفتاح ينزل من البيئة، فالقائمة الفاضية ما بتوصلش للتوقيع.
+      - name: Require an approved App Links fingerprint
+        run: |
+          set -euo pipefail
+          approved_count="$(jq '.sha256CertFingerprints | length' apps/pos/assetlinks/staging.json)"
+          if [ "$approved_count" -eq 0 ]; then
+            echo "::error::apps/pos/assetlinks/staging.json has no approved fingerprint; the signing job refuses to sign"
+            exit 1
+          fi
+
       # المفتاح بينزل في مجلد الـrunner المؤقت بره المستودع، بصلاحيات 600، وبيتشال في آخر
       # خطوة حتى لو فشلت أي خطوة في النص. ما بينكتبش في log وما بيترفعش artifact أبدًا
-      # (ADR-0055 قرار 5): السر بيفضل في بيئة الشغلانة بس.
-      - name: Restore the staging keystore
+      # (ADR-0055 قرار 5): السر بيفضل في بيئة الشغلانة بس. بعد ما بيتفك، شهادته العامة
+      # بتتقارن بالبصمة المعتمدة **قبل** أي توقيع: مفتاح مش معتمد ما بيوصلش لـGradle أصلاً.
+      - name: Restore the staging keystore and check its certificate
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_STAGING_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_STAGING_KEYSTORE_PASSWORD }}
@@ -118,41 +132,50 @@ jobs:
           umask 077
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/staging.keystore"
           echo "KEYSTORE=$RUNNER_TEMP/staging.keystore" >> "$GITHUB_ENV"
+          # بصمة الشهادة: Cert DER بيتصدّر من المفتاح، والـdigest بيتحسب على الـDER نفسه —
+          # وده هو تعريف بصمة SHA-256 للشهادة بالظبط. كلمة المرور بتتقرا من البيئة
+          # (`-storepass:env`)، فمفيش سر في سطر أمر أي عملية.
+          cert_der="$RUNNER_TEMP/staging-cert.der"
+          keytool -exportcert -keystore "$RUNNER_TEMP/staging.keystore" -alias "$KEY_ALIAS" \
+            -storepass:env KEYSTORE_PASSWORD -file "$cert_der" >/dev/null
+          keystore_sha="$(openssl dgst -sha256 -r "$cert_der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
+          rm -f "$cert_der"
+          if [ -z "$keystore_sha" ]; then
+            echo "::error::the keystore certificate fingerprint could not be computed"
+            exit 1
+          fi
+          if ! jq -e --arg sha "$keystore_sha" '
+            any(.sha256CertFingerprints[]; (gsub(":"; "") | ascii_upcase) == $sha)
+          ' apps/pos/assetlinks/staging.json >/dev/null; then
+            echo "::error::the keystore certificate does not match the approved staging App Links fingerprint; nothing was signed"
+            exit 1
+          fi
+          # البصمة عامة، فبتتسلّم للخطوة اللي بعد البناء من غير ما نقرا المفتاح تاني.
+          echo "KEYSTORE_SHA=$keystore_sha" >> "$GITHUB_ENV"
 
       # التوقيع بيتحقن من غير تعديل في `build.gradle`: مشروع الأندرويد ما فيهوش signingConfig،
-      # فالسِمة المحقونة هي اللي بتوقّع النسخة. الأسرار بتوصل **من بيئة الشغلانة** كخصائص
-      # لمشروع Gradle (`ORG_GRADLE_PROJECT_*`)، فمفيش سر في سطر الأمر ولا في process table
-      # بتاع أي عملية. مسار الملف نفسه مش سر، فهو الوحيد اللي بيتبعت كـ`-P`. البناء APK بس:
-      # الـAAB بتاع رفع المتجر من M-2، ومفيش له استخدام في اختبار الـApp Links.
+      # فالـinit script (`-I`) هو اللي بيربط signingConfig بالـflavour `staging` بس. القيم
+      # بتوصل **من بيئة الخطوة** بأسماء معرّفات عادية، لأن `./gradlew` بيشتغل بـ`#!/bin/sh`
+      # (dash على ubuntu) وdash بيشيل أي اسم فيه نقطة قبل ما Java تبدأ — فاسم زي
+      # `ORG_GRADLE_PROJECT_android.injected...` كان بيضيع. المسار الوحيد اللي بيتبعت كـargument
+      # هو مسار الـinit script العام. مفيش سر في سطر الأمر ولا في process table. البناء APK
+      # بس: الـAAB بتاع رفع المتجر من M-2، ومفيش له استخدام في اختبار الـApp Links.
       - name: Build the signed staging APK
         working-directory: apps/business/android
         env:
-          ORG_GRADLE_PROJECT_android.injected.signing.store.password: ${{ secrets.ANDROID_STAGING_KEYSTORE_PASSWORD }}
-          ORG_GRADLE_PROJECT_android.injected.signing.key.alias: ${{ secrets.ANDROID_STAGING_KEY_ALIAS }}
-          ORG_GRADLE_PROJECT_android.injected.signing.key.password: ${{ secrets.ANDROID_STAGING_KEY_PASSWORD }}
+          STAGING_SIGNING_STORE_FILE: ${{ env.KEYSTORE }}
+          STAGING_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_STAGING_KEYSTORE_PASSWORD }}
+          STAGING_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_STAGING_KEY_ALIAS }}
+          STAGING_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_STAGING_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          # Gradle بيقرأ `ORG_GRADLE_PROJECT_*` كخصائص للمشروع؛ لو البيئة ماوصلتش للخطوة دي
-          # (أو أي تغيير في الـrunner) الفحص بيفشل بوضوح قبل البناء.
-          for name in \
-            'ORG_GRADLE_PROJECT_android.injected.signing.store.password' \
-            'ORG_GRADLE_PROJECT_android.injected.signing.key.alias' \
-            'ORG_GRADLE_PROJECT_android.injected.signing.key.password'; do
-            if ! printenv "$name" >/dev/null; then
-              echo "::error::$name did not reach the build environment"
-              exit 1
-            fi
-          done
-          ./gradlew "assembleStagingRelease" \
-            -Pandroid.injected.signing.store.file="$KEYSTORE"
+          ./gradlew -I "$GITHUB_WORKSPACE/scripts/staging/android-staging-signing.init.gradle" \
+            assembleStagingRelease
 
-      # الفحص ده هو شرط القبول: بصمة الشهادة اللي وقّعت النسخة لازم تكون هي نفس بصمة
-      # المفتاح، وهما نفس البصمة اللي المالك بينسخها في الإعداد العام
-      # (`apps/pos/assetlinks/staging.json`). لو النسخة اتوقّعت بمفتاح تاني، الفحص بيفشل.
+      # الفحص ده شرط القبول بعد البناء: بصمة الشهادة اللي وقّعت النسخة لازم تساوي بصمة المفتاح
+      # اللي اتعتمدت قبل التوقيع، وهي نفس البصمة اللي المالك نسخها في الإعداد العام
+      # (`apps/pos/assetlinks/staging.json`). الفحص ما بيحتاجش أي سر.
       - name: Check the signed APK
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_STAGING_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_STAGING_KEY_ALIAS }}
         run: |
           set -euo pipefail
           sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
@@ -165,29 +188,12 @@ jobs:
             echo "::error::the application id is $application_id, expected systems.pospay.business.staging"
             exit 1
           fi
-          # بصمة الشهادة: Cert DER بيتصدّر من المفتاح، والـdigest بيتحسب على الـDER نفسه —
-          # وده هو تعريف بصمة SHA-256 للشهادة بالظبط. الطريقة دي مش بتقرأ نصوص keytool
-          # ولا بتعمل locale parsing، فشكلها ما بيتغيّرش بين إصدارات الـJDK ولا بين اللغات.
-          # كلمة مرور الـkeystore بتتبعت على stdin (keytool بيقراها من الـprompt)، فمفيش
-          # سر في process table: JDK 21 مافيش `-storepass:env` أصلاً.
-          cert_der="$RUNNER_TEMP/staging-cert.der"
-          keytool -exportcert -keystore "$KEYSTORE" -alias "$KEY_ALIAS" \
-            -storepass:env KEYSTORE_PASSWORD -file "$cert_der" >/dev/null
-          keystore_sha="$(openssl dgst -sha256 -r "$cert_der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
           # البصمة من الـAPK من غير نقطتين وبحروف كبيرة، فالنقطتين والحالة بتتوحّد قبل المقارنة.
           apk_sha="$("$apksigner" verify --print-certs "$apk" \
             | sed -n 's/^[[:space:]]*Signer #1 certificate SHA-256 digest: //p' \
             | head -n 1 | tr -d '[:space:]:' | tr '[:lower:]' '[:upper:]')"
-          rm -f "$cert_der"
-          if [ -z "$keystore_sha" ] || [ -z "$apk_sha" ] || [ "$keystore_sha" != "$apk_sha" ]; then
-            echo "::error::the APK was not signed with the staging keystore certificate"
-            exit 1
-          fi
-          # الإعداد العام هو المرجع: من غير بصمة معتمدة، الشغلانة بترفض توقّع النسخة أصلاً،
-          # لأن نسخة من غير بصمة معتمدة مش هتفتح من رابط.
-          approved_count="$(jq '.sha256CertFingerprints | length' apps/pos/assetlinks/staging.json)"
-          if [ "$approved_count" -eq 0 ]; then
-            echo "::error::apps/pos/assetlinks/staging.json has no approved fingerprint; the signing job refuses to sign"
+          if [ -z "${KEYSTORE_SHA:-}" ] || [ -z "$apk_sha" ] || [ "$KEYSTORE_SHA" != "$apk_sha" ]; then
+            echo "::error::the APK was not signed with the approved staging keystore certificate"
             exit 1
           fi
           if ! jq -e --arg sha "$apk_sha" '
@@ -196,7 +202,7 @@ jobs:
             echo "::error::the APK certificate does not match the approved staging App Links fingerprint"
             exit 1
           fi
-          echo "signing certificate SHA-256: $(printf '%s' "$keystore_sha" | sed 's/../&:/g' | sed 's/:$//')"
+          echo "signing certificate SHA-256: $(printf '%s' "$apk_sha" | sed 's/../&:/g' | sed 's/:$//')"
 
       # البناء نفسُه (التطبيق) بيتنزل كـartifact عشان يتثبّت على الجهاز؛ المفتاح لأ — الملف
       # بيتشال قبل الخطوة دي، وبيبقى بره أي مسار بيتترفع.
