@@ -53,14 +53,57 @@ test('Build Tools 37 reads the captured public APK certificate digest', () => {
   assert.equal(checkApkSigner(output, digest).apkDigest, digest.toUpperCase());
 });
 
+// مخرجات `apksigner` 37.0.0 الحقيقية على `F-Droid.apk` عام: verbatim من
+// `java -jar apksigner.jar verify -v --print-certs --max-sdk-version 27 F-Droid.apk`
+// (من غير توقيع ولا مفاتيح). الأسطر فيها CRLF، زي ما الأداة بتطبع على ويندوز، والشهادة
+// عامة من F-Droid: الاسم في الـDN عام كمان.
+const REAL_BUILD_TOOLS_37_OUTPUT = [
+  'Verifies',
+  'Verified using v1 scheme (JAR signing): false',
+  'Verified using v2 scheme (APK Signature Scheme v2): true',
+  'Verified using v3 scheme (APK Signature Scheme v3): false',
+  'Verified using v3.1 scheme (APK Signature Scheme v3.1): false',
+  'Verified using v3.2 scheme (APK Signature Scheme v3.2): false',
+  'Verified using v4 scheme (APK Signature Scheme v4): false',
+  'Verified for SourceStamp: false',
+  'Number of signers: 1',
+  'V2 Signer: certificate DN: CN=Ciaran Gultnieks, OU=Unknown, O=Unknown, L=Wetherby, ST=Unknown, C=UK',
+  'V2 Signer: certificate SHA-256 digest: 43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab',
+  'V2 Signer: certificate SHA-1 digest: 05f2e65928088981b317fc9a6dbfe04b0fa13b4e',
+  'V2 Signer: certificate MD5 digest: 17c55c628056e193e95644e989792786',
+  'V2 Signer: key algorithm: RSA',
+  'V2 Signer: key size (bits): 2048',
+  'V2 Signer: public key SHA-256 digest: e3d2cc87a245da2e84d4fb71e527c164e084d48bccf76ffad46ad17f1bfde388',
+  'V2 Signer: public key SHA-1 digest: 26ef7882633282a9b04688178ee7f372fbec7c3d',
+  'V2 Signer: public key MD5 digest: 9225fccafb33b605a86cfc09d7f38ec6',
+  'WARNING: APK Signature Scheme v2 signer #1: APK Signature Scheme v2 signer: 0 references unknown APK signature scheme ID: 3',
+].join('\r\n');
+const REAL_BUILD_TOOLS_37_DIGEST =
+  '43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab';
+
+test('the captured build-tools 37 output is accepted, in CRLF records and in mixed ones', () => {
+  const mixed = REAL_BUILD_TOOLS_37_OUTPUT.split('\r\n')
+    .map((line, index) => (index % 2 === 0 ? `${line}\r\n` : `${line}\n`))
+    .join('');
+  for (const output of [REAL_BUILD_TOOLS_37_OUTPUT, mixed]) {
+    const result = checkApkSigner(output, REAL_BUILD_TOOLS_37_DIGEST);
+    assert.equal(result.code, 0);
+    assert.equal(result.apkDigest, REAL_BUILD_TOOLS_37_DIGEST.toUpperCase());
+  }
+});
+
 // سطور الشهادة بالشكل الحقيقي لأداة 37.0.0: اسم المخطط قبل كل سطر. اسم الـDN والبصمات
-// التانية هنا وهمية (الشكل هو المطلوب في الفحص، مش القيمة).
+// التانية هنا وهمية (الشكل هو المطلوب في الفحص، مش القيمة). بصمات المفتاح العام موجودة
+// في مخرجات `apksigner` الحقيقية، وهي بيانات مرافقة: مش بصمة الشهادة.
 const v2SignerLines = (digest) => `V2 Signer: certificate DN: CN=staging test certificate
 V2 Signer: certificate SHA-256 digest: ${digest}
 V2 Signer: certificate SHA-1 digest: ${'EF'.repeat(20)}
 V2 Signer: certificate MD5 digest: ${'CD'.repeat(16)}
 V2 Signer: key algorithm: RSA
 V2 Signer: key size (bits): 2048
+V2 Signer: public key SHA-256 digest: ${'12'.repeat(32)}
+V2 Signer: public key SHA-1 digest: ${'34'.repeat(20)}
+V2 Signer: public key MD5 digest: ${'56'.repeat(16)}
 `;
 
 test('plain Signer #1 output matches (lowercase digest, no colons)', () => {
@@ -104,6 +147,45 @@ test('a tab-delimited signer certificate row is read as the signer digest', () =
   assert.equal(result.apkDigest, KEY);
 });
 
+// اسم الحقل الموثّق بيقبل أي مسافة أفقية بين كلماته (مسافة أو تاب)، واسم الخوارزمية
+// بيفضل بالشكل الموثّق بالظبط.
+test('a digest field with horizontal whitespace between its tokens is the signer digest', () => {
+  const rows = [
+    `V2 Signer: certificate\tSHA-256\tdigest:\t${KEY}`,
+    `V2 Signer: certificate  SHA-256  digest:  ${KEY}`,
+  ];
+  for (const row of rows) {
+    const result = checkApkSigner(`${V2_ONLY_SUMMARY}${row}\n`, KEY);
+    assert.equal(result.code, 0, row);
+    assert.equal(result.apkDigest, KEY, row);
+  }
+});
+
+// بصمة المفتاح العام بيانات مرافقة: فاصلها بين `public` و`key` مسافة أفقية زي أي
+// فاصل تاني، والسطر بيضل مرافقة مش دليل توقيع.
+test('a public key row with horizontal whitespace between its tokens stays ancillary', () => {
+  const rows = [
+    `V2 Signer: public\tkey SHA-256 digest: ${OTHER}`,
+    `V2 Signer: public  key  SHA-256 digest: ${OTHER}`,
+  ];
+  for (const row of rows) {
+    const out = `${V2_ONLY_SUMMARY}${row}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 0, row);
+    assert.equal(result.apkDigest, KEY, row);
+  }
+});
+
+// سطر مفتاح عام فاصله مش موثّق (عمود رأسي) لازم يتشخّص كسطر بصمة ويرفض، مش يتجاهَل
+// ويفوت الفحص جنب سطر صحيح.
+test('a malformed public key digest row is refused instead of skipped', () => {
+  const row = `V2 Signer: public\u000bkey SHA-256 digest: ${OTHER}`;
+  const out = `${V2_ONLY_SUMMARY}${row}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /unparsable/);
+});
+
 test('a tab-delimited conflicting digest is refused next to the approved one', () => {
   const out = `${V2_ONLY_SUMMARY}V2 Signer:\tcertificate SHA-256 digest:\t${OTHER}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
   const result = checkApkSigner(out, KEY);
@@ -111,14 +193,50 @@ test('a tab-delimited conflicting digest is refused next to the approved one', (
   assert.match(result.message, /expected exactly one signer certificate, found 2 distinct/);
 });
 
-test('a large blank apksigner output is refused quickly', () => {
-  const output = '\n'.repeat(80000);
+// الفحص على مخرجات فاضية كبيرة لازم يبقى خطّي في عدد السطور. الـbaseline هو الفحص نفسه
+// على خُمس الحجم في نفس الجولة على نفس الـrunner، والحكم على الـratio بس: مفيش حدّ ثابت
+// بالمللي ثانية، لأن حدّ كده بيقع على أي runner مزدحم من غير سبب (PP-165).
+//
+// الـbaseline بنفس المحلّل مقصود: هو اللي بيكشف الارتداد التربيعي. المقاس 20 سطر
+// والسماح line-linear، فمحلّل تربيعي بياخد 400 مرة الـbaseline والبوابة بترفضه. إبطاء
+// ثابت في كل سطر مش حاجة البوابة دي بتقيسها، وقياسه كان بيحتاج محلّل تاني في الشجرة
+// (نسخة أقدم) كمرجع ثابت؛ الحكم المسموح هو النسبة في نفس الجولة على نفس الـrunner
+// (CLAUDE.md §9).
+const BASELINE_LINES = 4000;
+const LARGE_LINES = 80000;
+const PERF_ROUNDS = 5;
+
+const measureCheck = (output) => {
   const startedAt = process.hrtime.bigint();
   const result = checkApkSigner(output, KEY);
-  const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
-  assert.equal(result.code, 1);
-  assert.match(result.message, /missing signer certificate/);
-  assert.ok(elapsedMs < 5000, `checking 80000 blank lines took ${elapsedMs.toFixed(0)}ms`);
+  return { result, elapsedMs: Number(process.hrtime.bigint() - startedAt) / 1e6 };
+};
+
+const median = (values) => [...values].sort((left, right) => left - right)[values.length >> 1];
+
+test('a large blank apksigner output is refused without a fixed wall-clock cutoff', () => {
+  const baselineOutput = '\n'.repeat(BASELINE_LINES);
+  const largeOutput = '\n'.repeat(LARGE_LINES);
+  const baselineTimes = [];
+  const largeTimes = [];
+  for (let round = 0; round < PERF_ROUNDS; round += 1) {
+    // الترتيب بيتبادل كل جولة، عشان سخونة الـrunner ما تميلش لطرف واحد.
+    const baselineFirst = round % 2 === 0;
+    const first = baselineFirst ? measureCheck(baselineOutput) : measureCheck(largeOutput);
+    const second = baselineFirst ? measureCheck(largeOutput) : measureCheck(baselineOutput);
+    const baseline = baselineFirst ? first : second;
+    const large = baselineFirst ? second : first;
+    assert.equal(large.result.code, 1);
+    assert.match(large.result.message, /missing signer certificate/);
+    baselineTimes.push(baseline.elapsedMs);
+    largeTimes.push(large.elapsedMs);
+  }
+  const sizeRatio = LARGE_LINES / BASELINE_LINES;
+  const allowedMs = median(baselineTimes) * sizeRatio * 2 + 50;
+  assert.ok(
+    median(largeTimes) <= allowedMs,
+    `checking ${LARGE_LINES} blank lines took ${median(largeTimes).toFixed(1)}ms against a ${median(baselineTimes).toFixed(1)}ms baseline (allowed ${allowedMs.toFixed(1)}ms)`,
+  );
 });
 
 test('the source stamp certificate is not the APK signer', () => {
@@ -195,16 +313,323 @@ test('a declared multi-signer APK is refused even when only one digest is shown'
   assert.match(checkApkSigner(out, KEY).message, /did not report a single signer/);
 });
 
-test('certificate metadata cannot supply a digest line', () => {
-  const metadata = `Signer #1 certificate DN: CN=certificate SHA-256 digest: ${KEY}\n`;
+test('a clean certificate DN row is ancillary and supplies no digest', () => {
+  const metadata = `Signer #1 certificate DN: CN=staging test certificate\n`;
   assert.match(checkApkSigner(metadata, KEY).message, /missing signer certificate/);
   const digest = `Signer #1 certificate SHA-256 digest: ${OTHER}\n`;
   assert.match(checkApkSigner(metadata + digest, KEY).message, /signer certificate mismatch/);
 });
 
+// سطر الـDN اللي فيه نص بصمة جوه مش سطر موثّق: الفحص بيرفضه بدل ما يتجاهله، عشان
+// سطر بصمة ما يفوتش الفحص جنب سطر صحيح.
+test('certificate metadata cannot supply a digest line', () => {
+  const metadata = `Signer #1 certificate DN: CN=certificate SHA-256 digest: ${KEY}\n`;
+  assert.match(checkApkSigner(metadata, KEY).message, /unparsable/);
+  const digest = `Signer #1 certificate SHA-256 digest: ${OTHER}\n`;
+  assert.match(checkApkSigner(metadata + digest, KEY).message, /unparsable/);
+});
+
 test('the scheme-prefixed certificate metadata cannot supply a digest line either', () => {
   const metadata = `V2 Signer: certificate DN: CN=certificate SHA-256 digest: ${KEY}\n`;
-  assert.match(checkApkSigner(metadata, KEY).message, /missing signer certificate/);
+  assert.match(checkApkSigner(metadata, KEY).message, /unparsable/);
+});
+
+// اسم DN عادي فيه كلمتَي `certificate` و`digest` (زي `CN=Certificate Digest Service`)
+// مش حقل بصمة: لازم يبقى بيانات مرافقة، والفحص ما يرفضش APK سليم. ملاحظات المراجعة
+// على #1428 (MergePilot 4733572526 و 4733572532): الفاصل هو النقطتان بعد `digest` مع
+// اسم خوارزمية قبلها، فالنص اللي مفيهوش خوارزمية يفضل مرافقة تحت كل أسماء الموقّعين.
+test('an ordinary DN that mentions a digest stays ancillary', () => {
+  const rows = [
+    'V2 Signer: certificate DN: CN=Certificate Digest Service',
+    'Source Stamp Signer: certificate DN: CN=Certificate Digest Service',
+    'Signer #1 certificate DN: CN=Certificate Digest Service',
+    'Signer #1 certificate DN: CN=Certificate Digest: Service',
+    'V2 Signer: certificate DN: CN=Certificate Digest: Service',
+    'Source Stamp Signer: certificate DN: CN=Certificate Digest: Service',
+    'V2 Signer: certificate DN: CN=Certificate Digest\\, Services',
+  ];
+  for (const row of rows) {
+    const out = `${V2_ONLY_SUMMARY}${row}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 0, row);
+    assert.equal(result.apkDigest, KEY, row);
+  }
+});
+
+// ملاحظات المراجعة على #1428 (MergePilot 4733631733): الموضوع والفاصل لازم يكونوا في
+// نفس الحقل من حقول الـDN. الموضوع في `CN` والفاصل في `OU` مش حقل واحد، فمش حقل
+// مدسوس: `CN=Certificate Services, OU=Digest: Operations` اسم عادي، والفحص ما يرفضش
+// APK سليم.
+test('a DN whose subject and digest word sit in different attributes stays ancillary', () => {
+  const rows = [
+    'V2 Signer: certificate DN: CN=Certificate Services, OU=Digest: Operations',
+    'Source Stamp Signer: certificate DN: CN=Certificate Services, OU=Digest: Operations',
+    'Signer #1 certificate DN: CN=Certificate Services, OU=Digest: Operations',
+    'V2 Signer: certificate DN: OU=Digest: Operations, CN=Certificate Services',
+    'Source Stamp Signer: certificate DN: OU=Digest Operations, CN=Certificate Services',
+  ];
+  for (const row of rows) {
+    const out = `${V2_ONLY_SUMMARY}${row}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 0, row);
+    assert.equal(result.apkDigest, KEY, row);
+  }
+});
+
+// الفاصل المهرّب (اللي بعده backslash) مش فاصل بين حقول الـDN: الحقل المدسوس اللي
+// جوه حقل واحد لسه حقل مدسوس، والفاصل المهرّب بين الكلمتين العاديتين ما بيعملش حقل.
+test('an escaped DN separator does not split the certificate attribute', () => {
+  const fields = [
+    'CN=Certificate\\, SHA-256 digest: garbage',
+    'CN=certificate\\, SHA-256 digest: garbage',
+  ];
+  for (const field of fields) {
+    const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 1, field);
+    assert.match(result.message, /unparsable/, field);
+  }
+});
+
+// حقل بصمة مدسوس جوّه الـDN: موضوع (شهادة أو مفتاح عام) واسم خوارزمية وكلمة
+// `digest`، كلهم جوّه نفس الحقل. أي اسم خوارزمية (موثّق أو مش موثّق) وأي فاصل بين
+// الكلمات (مش موثّق أو مش) هو حقل بصمة، فالسطر يترفض بدل ما يعدّي جنب سطر صحيح.
+test('a DN with a malformed embedded digest field is refused', () => {
+  const rows = [
+    'Signer #1 certificate DN: CN=x certificate SHA 256 digest: garbage',
+    'Signer #1 certificate DN: CN=x certificate SHA256 digest: garbage',
+    'Signer #1 certificate DN: CN=x certificate\u000bSHA-256\u000bdigest: garbage',
+    'Signer #1 certificate DN: CN=x public key SHA 256 digest: garbage',
+  ];
+  for (const row of rows) {
+    const out = `${row}\nSigner #1 certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 1, row);
+    assert.match(result.message, /unparsable/, row);
+  }
+});
+
+// نفس الحقل المدسوس تحت اسم شهادة source stamp: لازم يترفض زي ما يترفض تحت اسم
+// موقّع التطبيق، ومحدش يعدّي جنبه سطر صحيح.
+test('a source stamp DN with a malformed embedded digest field is refused', () => {
+  const rows = [
+    'Source Stamp Signer: certificate DN: CN=x certificate SHA 256 digest: garbage',
+    'Source Stamp Signer: certificate DN: CN=x certificate\u000bSHA-256\u000bdigest: garbage',
+  ];
+  for (const row of rows) {
+    const out = `${row}\nSigner #1 certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 1, row);
+    assert.match(result.message, /unparsable/, row);
+  }
+});
+
+// GR-001: الحقل المدسوس بيفضح نفسه باسم الخوارزمية اللي قبل `digest`، فالفاصل بعد
+// `digest` مش شرط: نقطتين، `=`، ولا فاصل خالص — كلهم لازم يترفضوا تحت اسم موقّع
+// التطبيق وشهادة source stamp.
+test('an embedded digest field with a malformed delimiter is refused', () => {
+  const fields = [
+    'CN=x certificate SHA-256 digest',
+    'CN=x certificate SHA-256 digest=',
+    'CN=x certificate SHA-256 digest\u000b:',
+  ];
+  for (const label of ['V2 Signer:', 'Source Stamp Signer:']) {
+    for (const field of fields) {
+      const out = `${V2_ONLY_SUMMARY}${label} certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+      const result = checkApkSigner(out, KEY);
+      assert.equal(result.code, 1, `${label} ${field}`);
+      assert.match(result.message, /unparsable/, `${label} ${field}`);
+    }
+  }
+});
+
+// سطر بصمة تحت اسم source stamp بفاصل مش موثّق (عمود رأسي): شكله بصمة بس مش
+// موثّقة، فالفحص يرفضه بدل ما يعدّي جنب سطر صحيح.
+test('a source stamp digest row with malformed separators is refused', () => {
+  const rows = [
+    'Source Stamp Signer: certificate\u000bSHA-256\u000bdigest: garbage',
+    'Source Stamp Signer: certificate SHA 256 digest: garbage',
+  ];
+  for (const row of rows) {
+    const out = `${row}\nSigner #1 certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 1, row);
+    assert.match(result.message, /unparsable/, row);
+  }
+});
+
+// نفس الـDN المدسوس تحت اسم شهادة source stamp: لازم يترفض زي ما يترفض تحت اسم
+// موقّع التطبيق، ومحدش يعدّي جنبه سطر صحيح.
+test('a source stamp DN with an injected digest field is refused', () => {
+  const out = `${V2_ONLY_SUMMARY}Source Stamp Signer: certificate DN: CN=certificate SHA-256 digest: ${OTHER}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /unparsable/);
+});
+
+// سطر فيه أكتر من حقل بصمة: مرفوض، حتى لو أول حقل SHA-1 والسطر كله سليم.
+test('a second digest field on the same row is refused', () => {
+  const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate SHA-1 digest: ${'EF'.repeat(20)} certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /unparsable/);
+});
+
+// الفاصل القريب من الشكل الموثّق (مسافة قبل النقطتين، فاصل ناقص، تاب رأسي) بيترفض:
+// السطر شكله بصمة، بس موثّقش، فالفحص ما يعدّيهوش.
+test('a near-miss separator around the digest field is refused', () => {
+  const rows = [
+    `V2 Signer: certificate SHA-256 digest : ${KEY}`,
+    `V2 Signer: certificate SHA-256digest: ${KEY}`,
+    `V2 Signer: certificate\u000bSHA-256 digest: ${KEY}`,
+  ];
+  for (const row of rows) {
+    const result = checkApkSigner(`${V2_ONLY_SUMMARY}${row}\n`, KEY);
+    assert.equal(result.code, 1, row);
+    assert.match(result.message, /unparsable/);
+  }
+});
+
+// تطبيع اسم الخوارزمية كان بيشيل كل محرف مش alphanum، فكان `SHA256` و`SHA 256`
+// بيتحسبوا `SHA-256`. دلوقتي الاسم بيتقارن بالشكل الموثّق بالظبط.
+test('an undocumented algorithm spelling is refused', () => {
+  const rows = [
+    `V2 Signer: certificate SHA256 digest: ${KEY}`,
+    `V2 Signer: certificate SHA_256 digest: ${KEY}`,
+    `V2 Signer: certificate sha 256 digest: ${KEY}`,
+  ];
+  for (const row of rows) {
+    const result = checkApkSigner(`${V2_ONLY_SUMMARY}${row}\n`, KEY);
+    assert.equal(result.code, 1, row);
+    assert.match(result.message, /unparsable/);
+  }
+});
+
+test('the documented algorithm spelling is matched case-insensitively', () => {
+  const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate sha-256 digest: ${lower(KEY)}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 0);
+  assert.equal(result.apkDigest, KEY);
+});
+
+// سطر بصمة باسم موقّع مش موثّق لازم يترفض حتى لو بصمته هي المعتمدة: الدليل لازم
+// ييجي منEvidence موثّق، مش من سطر مش معروف.
+test('an unknown certificate digest row beside an approved row is refused', () => {
+  const out = `${V2_ONLY_SUMMARY}Undocumented Signer: certificate SHA-256 digest: ${OTHER}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /unparsable/);
+});
+
+// بصمة المفتاح العام بيانات مرافقة: موجودة في مخرجات `apksigner` الحقيقية ومش
+// بتتحسب بصمة توقيع التطبيق.
+test('the public key digest is ancillary and never the signer evidence', () => {
+  const out = `${V2_ONLY_SUMMARY}V2 Signer: public key SHA-256 digest: ${OTHER}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 0);
+  assert.equal(result.apkDigest, KEY);
+});
+
+// حدود السطر هي LF وCRLF بس: الـCR لوحده بيفضل جوّه السطر، فما يقدرش يدخّل سطر
+// توقيع تاني ولا يعدّل عدّاد الموقّعين.
+test('a bare carriage return stays inside one record', () => {
+  const out = `Number of signers: 1\rV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /did not report a single signer/);
+  assert.equal(result.diagnostic.length, 1);
+  assert.match(result.diagnostic[0], /\\x0d/);
+});
+
+test('the count and the digest rows share one horizontal whitespace rule', () => {
+  const out = `Number of signers:\t1\nV2 Signer:\tcertificate SHA-256 digest:\t${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 0);
+  assert.equal(result.apkDigest, KEY);
+});
+
+// اسم سطر العدّاد بيقبل أي مسافة أفقية بين كلماته، زي اسم الحقل الموثّق: تاب بين
+// `Number` و`of` بيخلي السطر يتقرا عدّاد، مش سطر تالف.
+test('a signer count with horizontal whitespace inside its label is read', () => {
+  const rows = ['Number\tof signers: 1', 'Number  of  signers: 1'];
+  for (const row of rows) {
+    const out = `${row}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 0, row);
+    assert.equal(result.apkDigest, KEY, row);
+  }
+});
+
+// عدّاد بيقول `2` لازم يرفض حتى لو الفاصل جوه اسم العدّاد تاب: العدّاد المعلن لازم
+// يتقرا، مش يختفي.
+test('a signer count with an internal tab that declares more than one signer is refused', () => {
+  const out = `Number\tof signers: 2\nSigner #1 certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /did not report a single signer/);
+});
+
+// سطر عدّاد فاصله مش أفقي جوه الاسم (عمود رأسي) سطر تالف: بيتشخّص وبيرفض، ما
+// بيختفيش من الفحص.
+test('a signer count with a malformed separator inside its label is refused', () => {
+  const out = `Number\u000bof signers: 1\nSigner #1 certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /did not report a single signer/);
+});
+
+test('a vertical tab is refused in the count and in the digest row', () => {
+  const cases = [
+    {
+      output: `Number of signers:\u000b1\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+      message: /did not report a single signer/,
+    },
+    {
+      output: `Number of signers: 1\n\u000bV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+      message: /unparsable/,
+    },
+  ];
+  for (const { output, message } of cases) {
+    const result = checkApkSigner(output, KEY);
+    assert.equal(result.code, 1, output);
+    assert.match(result.message, message);
+  }
+});
+
+test('an unreadable signer count is refused', () => {
+  const out = `Number of signers: many\nSigner #1 certificate SHA-256 digest: ${KEY}\n`;
+  assert.match(checkApkSigner(out, KEY).message, /did not report a single signer/);
+});
+
+// سطر عدّاد بمسافة بادئة مش موثّقة هو سطر تالف مش سطر غايب: الفحص بيرفض بدل ما
+// يتجاهله ويسيب التوقيع يعدّي.
+test('a signer count with malformed leading whitespace is refused', () => {
+  const cases = [
+    `\u000bNumber of signers: 1\nSigner #1 certificate SHA-256 digest: ${KEY}\n`,
+    `Number of signers: 1\n\u000bNumber of signers: 2\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+  ];
+  for (const output of cases) {
+    const result = checkApkSigner(output, KEY);
+    assert.equal(result.code, 1, output);
+    assert.match(result.message, /did not report a single signer/);
+  }
+});
+
+// GR-003: سطر عدّاد فاصله مش موثّق (مسافة قبل النقطتين) سطر تالف مش سطر غايب:
+// بيتشخّص وبيرفض حتى لو فيه عدّاد صحيح جنبه، عشان ما يختفيش من الفحص ويسيب عدّاد
+// تاني يعدّي.
+test('a malformed signer count beside a valid count is refused', () => {
+  const outputs = [
+    `Number of signers: 1\nNumber of signers : 2\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+    `Number of signers: 1\nNumber of signers\t: 2\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+    `Number of signers: 1\nNumber of signers\u000b: 2\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+    `Number of signers : 2\nSigner #1 certificate SHA-256 digest: ${KEY}\n`,
+  ];
+  for (const output of outputs) {
+    const result = checkApkSigner(output, KEY);
+    assert.equal(result.code, 1, output);
+    assert.match(result.message, /did not report a single signer/, output);
+  }
 });
 
 test('digest normalisation and parsing helpers', () => {
