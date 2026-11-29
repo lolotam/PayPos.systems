@@ -2,7 +2,6 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { systemUuidV7 } from '@pospay/ids';
 import {
   addEmployee,
-  capturedLogs,
   grant,
   staffAccessFixture,
   verifyStaffPin,
@@ -21,6 +20,7 @@ import {
   PERMANENT_PIN,
   phoneChangeHelpers,
 } from './employee-staff-access-phone-change.fixture.ts';
+import { requestIdOf, scanRequest } from '../../../../test/staff-access-log-assertions.ts';
 
 const ids = systemUuidV7();
 let f: Fixture;
@@ -38,6 +38,9 @@ afterAll(async () => {
   await gated?.db.close();
   await gated?.h.close();
 });
+/** يفحص نافذة الطلب بعد الاستجابة: ما فيش سرّ في أي حقل، وسطر إتمام الطلب موجود. */
+const scanOf = async (mark: number, requestId: string, secrets: readonly string[]) =>
+  scanRequest({ source: f.logs, mark, requestId, identityIds: f.identityIds, secrets });
 
 const pathOf = (employee: string) =>
   `/v1/businesses/${f.business}/employees/${employee}/staff-access`;
@@ -146,7 +149,9 @@ it('F3-2 a later grant reuses the same user, opens a new membership and sets a n
 
 it('F3-2 writes membership, PIN and record audit rows with no phone or PIN in them', async () => {
   const staff = await h.activeStaff();
-  expect((await stop(staff.employee)).status).toBe(200);
+  const mark = f.logs.mark();
+  const response = await stop(staff.employee);
+  expect(response.status).toBe(200);
   const record = await h.recordOf(staff.employee);
   const membership = (await membershipsOf(staff.userId))[0]?.['id'] as string;
   const audits = await f.h.owner`SELECT action, entity, before, after FROM audit_log
@@ -161,7 +166,12 @@ it('F3-2 writes membership, PIN and record audit rows with no phone or PIN in th
   const written = JSON.stringify(audits);
   for (const secret of [staff.phone, GRANT_PIN, PERMANENT_PIN])
     expect(written.includes(secret), 'secret absent from audit').toBe(false);
-  expect(capturedLogs().includes(staff.phone), 'Full phone is absent from logs').toBe(false);
+  const requestId = requestIdOf(response);
+  const secrets = [staff.phone, GRANT_PIN, PERMANENT_PIN];
+  const scan = await scanOf(mark, requestId, secrets);
+  expect(scan.problems, 'the request window is a complete record').toEqual([]);
+  expect(scan.leakedLines, 'no phone or PIN in the request window').toEqual([]);
+  expect(f.logs.text().includes(staff.phone), 'Full phone is absent from logs').toBe(false);
 });
 
 it('F3-2 a repeated stop is refused and leaves the state unchanged', async () => {

@@ -18,15 +18,39 @@ import {
 } from '../src/modules/identity/http/staff-pin.controller.ts';
 
 const ids = systemUuidV7();
-const logLines: string[] = [];
-const sink = new Writable({
-  write(chunk, _encoding, done) {
-    logLines.push(String(chunk));
-    done();
-  },
-});
-/** سجل API المحجوب عن stdout لفحص عدم تسريب الهاتف أو الرقم السري. */
-export const capturedLogs = () => logLines.join('\n');
+
+/** سجل الـ API المحجوب عن stdout: كل fixture بياخد التقاط خاص بيه، فما فيش تداخل بين الـ fixtures. */
+export interface StaffAccessLogCapture {
+  /** حدّ بداية نافذة الطلب: عدد الأسطر الملتقطة الآن. */
+  mark(): number;
+  /** أسطر السجل الملتقطة منذ الحدّ. */
+  since(mark: number): readonly string[];
+  /** السجل كله لهذا الـ fixture — سطر سطر. */
+  text(): string;
+}
+
+/** التقاط خاص لكل fixture: الأسطر بتتقفد جواها، وما بتطبعش على stdout. */
+function logCapture(): { readonly capture: StaffAccessLogCapture; readonly sink: Writable } {
+  const lines: string[] = [];
+  let pending = '';
+  const sink = new Writable({
+    write(chunk, _encoding, done) {
+      pending += String(chunk);
+      const parts = pending.split('\n');
+      pending = parts.pop() ?? '';
+      for (const line of parts) if (line.trim() !== '') lines.push(line);
+      done();
+    },
+  });
+  return {
+    sink,
+    capture: {
+      mark: () => lines.length,
+      since: (mark) => pending === '' ? lines.slice(mark) : [...lines.slice(mark), pending],
+      text: () => lines.join('\n'),
+    },
+  };
+}
 
 /** دوال النظام بمعرّفاتها الثابتة لإنشاء عضوية مدير فرع حقيقية. */
 export const systemRoleId = (code: string): string => {
@@ -51,6 +75,10 @@ export interface StaffAccessFixture {
   readonly managerCookie: string;
   readonly db: ReturnType<typeof createDatabase>;
   readonly phoneCounter: { n: number };
+  /** سجل هذا الـ fixture وحده — كل سطر سطر الـ API اللي اتكتب أثناءه. */
+  readonly logs: StaffAccessLogCapture;
+  /** معرّفات هوية الـ fixture: قيم متوقعة في السجل، فيتّستثنى فحص السرّ منها. */
+  readonly identityIds: Readonly<Record<string, readonly string[]>>;
   /**
    * مفتاح بصمة الهاتف نفسه اللي التطبيق شغّال عليه — الاختبارات اللي تبني خطوات المنح بنفسها
    * لازم تبنيها بالمفتاح ده، وإلا بصمة الهاتف ما تطابقش السجل اللي كاتبه التطبيق.
@@ -66,7 +94,8 @@ export async function staffAccessFixture(
   options: Parameters<typeof startHarness>[0] = {},
 ): Promise<StaffAccessFixture> {
   captureServerFaults();
-  const h = await startHarness({ ...options, logs: sink });
+  const logs = logCapture();
+  const h = await startHarness({ ...options, logs: logs.sink });
   if (options.staffAccessRoutes) observeGrantFailures(h);
   if (options.staffOrigin !== undefined) observeSwallowedPinFailures(h);
   const onboardOrThrow = async (cookie: string, name: string) => {
@@ -82,6 +111,8 @@ export async function staffAccessFixture(
   };
   const ownerCookie = await h.signedInOperator('staff-access-owner@example.test');
   const managerCookie = await h.signedInOperator('staff-access-manager@example.test');
+  const ownerSession = await h.auth.getSession(new Headers({ cookie: ownerCookie }));
+  if (ownerSession === null) throw new Error('OWNER_SESSION_MISSING');
   const company = await onboardOrThrow(ownerCookie, 'Staff access employer');
   const [managerUser] =
     await h.owner`SELECT id FROM "user" WHERE email='staff-access-manager@example.test'`;
@@ -114,6 +145,9 @@ export async function staffAccessFixture(
     db,
     phoneCounter: { n: 100 },
     cardKey: testEmployeeCardKey,
+    logs: logs.capture,
+    // هوية الـ fixture كما يراها السجل: الشركة والفرعين والمستخدمين — قيم متوقعة لا تسريب.
+    identityIds: { company_id: [company], branch_id: [salmiya, hawalli], user_id: [managerUserId, ownerSession.userId] },
   };
 }
 
