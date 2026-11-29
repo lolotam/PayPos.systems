@@ -54,7 +54,7 @@ test('a different certificate is a mismatch that names both public fingerprints'
 
 test('more than one distinct signer fails; repeated identical digests count as one', () => {
   const two = `Signer #1 certificate SHA-256 digest: ${KEY}\nSigner #2 certificate SHA-256 digest: ${OTHER}\n`;
-  assert.match(checkApkSigner(two, KEY).message, /exactly one signer/);
+  assert.match(checkApkSigner(two, KEY).message, /did not report a single signer/);
   const same = `Signer #1 certificate SHA-256 digest: ${KEY}\nSigner (minSdkVersion=24) certificate SHA-256 digest: ${KEY}\n`;
   assert.equal(checkApkSigner(same, KEY).code, 0);
 });
@@ -63,6 +63,16 @@ test('an empty or malformed expected keystore fingerprint never matches', () => 
   const out = `Signer #1 certificate SHA-256 digest: ${KEY}\n`;
   assert.equal(checkApkSigner(out, '').code, 1);
   assert.equal(checkApkSigner(out, 'zz').code, 1);
+});
+
+test('a malformed digest line is rejected even alongside an approved digest', () => {
+  const out = `Signer #1 certificate SHA-256 digest: ${KEY}\nSigner #1 certificate SHA-256 digest: invalid value\n`;
+  assert.match(checkApkSigner(out, KEY).message, /unparsable/);
+});
+
+test('a declared multi-signer APK is refused even when only one digest is shown', () => {
+  const out = `Number of signers: 2\nSigner #1 certificate SHA-256 digest: ${KEY}\n`;
+  assert.match(checkApkSigner(out, KEY).message, /did not report a single signer/);
 });
 
 test('digest normalisation and parsing helpers', () => {

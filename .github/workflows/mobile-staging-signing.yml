@@ -20,6 +20,7 @@ on:
       - '.nvmrc'
       - '.github/workflows/mobile-staging-signing.yml'
       - 'scripts/staging/android-staging-signing.init.gradle'
+      - 'scripts/staging/staging-apk-signer.mjs'
 
 permissions:
   contents: read
@@ -217,11 +218,11 @@ jobs:
           signer_log="$RUNNER_TEMP/apksigner.txt"
           if ! "$apksigner" verify -v --print-certs "$apk" > "$signer_log" 2>&1; then
             echo "::error::apksigner verify failed on $apk"
-            { grep -E '^(ERROR|WARNING|DOES NOT VERIFY)' "$signer_log" | head -n 20; } || true
+            sed -n '1,20p' "$signer_log" | cut -c1-200
             exit 1
           fi
           apk_sha="$(node scripts/staging/staging-apk-signer.mjs check "${KEYSTORE_SHA:-}" < "$signer_log")" || {
-            echo "::error::the APK was not signed with the approved staging keystore certificate"
+            echo "::error::the staging APK signer could not be verified; see the diagnostic above"
             exit 1
           }
           if ! node scripts/staging/staging-fingerprint-gate.mjs contains "$apk_sha"; then

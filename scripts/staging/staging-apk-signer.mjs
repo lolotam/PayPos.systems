@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 
 // صيغتين معروفتين لنفس السطر: `Signer #1 certificate ...` والصيغة اللي فيها مدى النسخ
 // `Signer (minSdkVersion=24, maxSdkVersion=...) certificate ...`.
-const DIGEST_LINE = /^\s*Signer\b[^\n]*?\bcertificate SHA-256 digest:\s*([^\s]*)\s*$/i;
+const DIGEST_LINE = /^\s*Signer\b[^\n]*?\bcertificate SHA-256 digest:\s*(.*?)\s*$/i;
 const HEX_64 = /^[0-9A-F]{64}$/;
 const PUBLIC_LINE = /^\s*(Signer\b|WARNING|ERROR|DOES NOT VERIFY|Number of signers|Verif)/i;
 const MAX_ECHO_LINES = 20;
@@ -39,8 +39,9 @@ export function parseSignerDigests(output) {
   for (const line of output.split(/\r?\n/)) {
     const match = DIGEST_LINE.exec(line);
     if (match === null) continue;
-    const digest = canonicalDigest(match[1]);
-    if (HEX_64.test(digest)) digests.push(digest);
+    const value = match[1];
+    const digest = canonicalDigest(value);
+    if (!/\s/.test(value) && HEX_64.test(digest)) digests.push(digest);
     else malformed += 1;
   }
   return { digests, malformed };
@@ -78,6 +79,13 @@ export function checkApkSigner(output, expected) {
   }
   const { digests, malformed } = parseSignerDigests(output);
   const echo = publicEcho(output);
+  const counts = [...output.matchAll(/^\s*Number of signers:\s*([^\r\n]*)/gim)];
+  const signerNumbers = new Set(
+    [...output.matchAll(/^\s*Signer #(\d+)\b/gim)].map((match) => match[1]),
+  );
+  if (signerNumbers.size > 1 || counts.some((match) => match[1].trim() !== '1')) {
+    return { code: 1, message: 'apksigner did not report a single signer', echo };
+  }
   if (digests.length === 0) {
     const why = malformed > 0 ? 'unparsable' : 'missing';
     return {
