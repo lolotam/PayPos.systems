@@ -49,7 +49,7 @@ afterAll(async () => {
 });
 
 const noticeEvents = async () =>
-  h.owner`SELECT event_type, payload FROM outbox WHERE event_type = 'MemberInvitationNoticeRequested'`;
+  h.owner`SELECT event_type, payload FROM outbox WHERE event_type = 'MemberInvitationNoticeRequested' ORDER BY seq`;
 
 const recipientsOf = (payload: unknown): readonly NoticeRecipient[] =>
   (payload as { notification_recipients?: NoticeRecipient[] }).notification_recipients ?? [];
