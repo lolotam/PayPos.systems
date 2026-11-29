@@ -2,7 +2,7 @@
 // الأصلي للنسخة دي (Android applicationId أو iOS bundle id)، وإلا البناء بيطلع بتطبيق الغلط.
 // الفحص ده بينادي من Android (Gradle) ومن iOS (build phase)، فمصدر القاعدة واحد.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 /**
@@ -84,6 +84,10 @@ function argumentValue(argv, name) {
   return argv[index + 1];
 }
 
+const entryPath = process.argv[1];
 const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+  import.meta.main ??
+  (entryPath !== undefined &&
+    existsSync(entryPath) &&
+    import.meta.url === pathToFileURL(realpathSync(entryPath)).href);
 if (isMain) process.exit(runCheck(process.argv.slice(2)));
