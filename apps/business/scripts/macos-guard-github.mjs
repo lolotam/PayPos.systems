@@ -3,15 +3,18 @@
 // عشان createGithubIo يفضل مجرد تجميع (ADR-0055 قرار 6). و`fetch` متحقن فيه عشان
 // الاختبار يقوده من غير شبكة.
 
-import { listMacosJobs, MAX_HISTORY_REQUESTS } from './macos-guard-history.mjs';
-import { parseTimestamp } from './macos-guard-time.mjs';
-
 export const SLOT_REF_PREFIX = 'refs/mobile-guard/slot-';
 export const SLOT_PATH_PREFIX = 'mobile-guard/slot-';
-export const DEFAULT_MAX_REQUESTS = 60;
-// ميزانية وقت القراءة: شغلانة القبول نفسها عندها مهلة 10 دقايق، فبندي 6 دقايق
-// للقراءة والباقي للحجز والكتابة. القراءة اللي ما بتخلصش في الوقت بتترفض (fail closed).
-export const DEFAULT_HISTORY_DEADLINE_MS = 360_000;
+
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const MAX_PAGES = 10;
+const RE_RUN_WINDOW_DAYS = 30;
+
+function monthStartMs() {
+  const now = new Date();
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+}
 
 async function bodyOf(response) {
   try {
@@ -19,6 +22,60 @@ async function bodyOf(response) {
   } catch {
     return {};
   }
+}
+
+/**
+ * التشغيلات الجديدة بتتنشأ من غير ما تتعدى 30 يوم من تاريخ إنشائها (قاعدة GitHub)، فكل
+ * تشغيل لدقايق macOS الشهر ده اتعمل بعد (أول الشهر − 30 يوم). عشان كده بنقفل عند حدّ
+ * الإنشاء، مش عند آخر تعديل — تشغيل قديم اتعاد تشغيله الشهر ده بينحسب ✓.
+ */
+async function listRecentRuns({ request, owner, repo }) {
+  const bound = monthStartMs() - RE_RUN_WINDOW_DAYS * DAY_MS;
+  const runs = [];
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const response = await request(
+      `/repos/${owner}/${repo}/actions/workflows/mobile.yml/runs?per_page=100&page=${page}`,
+    );
+    if (!response.ok) throw new Error(`the run history answered ${response.status}`);
+    const data = await response.json();
+    runs.push(...data.workflow_runs);
+    if (data.workflow_runs.length < 100) return runs;
+    const last = data.workflow_runs[data.workflow_runs.length - 1];
+    if (Date.parse(last.created_at) < bound) return runs;
+  }
+  throw new Error('the run history is too long to read');
+}
+
+async function listRunJobs({ request, owner, repo }, run) {
+  const jobs = [];
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    // filter=all: محاولات الـ run القديمة ساعاتها بتتحسب زي ما هي (Re-run all jobs).
+    const response = await request(
+      `/repos/${owner}/${repo}/actions/runs/${run.id}/jobs?filter=all&per_page=100&page=${page}`,
+    );
+    if (!response.ok) throw new Error(`the job history answered ${response.status}`);
+    const data = await response.json();
+    for (const job of data.jobs) {
+      jobs.push({
+        runId: String(run.id),
+        runAttempt: String(run.run_attempt ?? 1),
+        labels: job.labels ?? [],
+        conclusion: job.conclusion ?? null,
+        startedAt: job.started_at === null ? null : Date.parse(job.started_at),
+        completedAt: job.completed_at === null ? null : Date.parse(job.completed_at),
+      });
+    }
+    if (data.jobs.length < 100) break;
+    if (page === MAX_PAGES) throw new Error(`the job history of the run ${run.id} is too long`);
+  }
+  return jobs;
+}
+
+async function listMacosJobs(context) {
+  const runs = await listRecentRuns(context);
+  const jobs = [];
+  for (const run of runs) jobs.push(...(await listRunJobs(context, run)));
+  return jobs;
 }
 
 /** حالة الخانة من الـ ref: الـ sha والـ owner والـ lease، وهل هي محرَّرة (tombstone) ولا لأ. */
@@ -31,14 +88,12 @@ async function readSlotState({ request, owner, repo }, index) {
   const commit = await request(`/repos/${owner}/${repo}/git/commits/${sha}`);
   if (!commit.ok) throw new Error(`the admission answered ${commit.status}`);
   const payload = JSON.parse((await commit.json()).message);
-  const released = payload.released === true;
-  if (!released) {
-    if (typeof payload.owner !== 'string' || payload.owner === '') {
-      throw new Error(`the slot ${index} owner is invalid`);
-    }
-    parseTimestamp(payload.leaseEnd, `the slot ${index} leaseEnd`);
-  }
-  return { sha, owner: payload.owner, leaseEnd: payload.leaseEnd, released };
+  return {
+    sha,
+    owner: payload.owner,
+    leaseEnd: payload.leaseEnd,
+    released: payload.released === true,
+  };
 }
 
 async function readSlot(context, index) {
@@ -59,7 +114,11 @@ async function createCommit({ request, owner, repo, headSha }, payload, parentSh
   if (!treeSha) throw new Error('the parent commit has no tree');
   const commit = await request(`/repos/${owner}/${repo}/git/commits`, {
     method: 'POST',
-    body: { message: JSON.stringify(payload), tree: treeSha, parents: [parent] },
+    body: {
+      message: JSON.stringify(payload),
+      tree: treeSha,
+      parents: [parent],
+    },
   });
   if (!commit.ok) throw new Error(`the admission commit answered ${commit.status}`);
   return (await commit.json()).sha;
@@ -106,71 +165,22 @@ async function moveSlot({ request, owner, repo }, index, sha) {
 }
 
 /**
- * io الحقيقي: كل نداء لـ GitHub بيعدي من هنا، بميزانيتين منفصلتين: ميزانية الحجز
- * (القراءة والكتابة بتاعت الخانات) وميزانية تاريخ الشهر (كل قراءات التاريخ).
- * ميزانية الحجز سقفها صغير وثابت (60) لأن شغلانة الحجز بتعمل شوية طلبات بس؛
- * وميزانية التاريخ سقفها كبير بس ليها مهلة وقت، لأن حجمها بيكبر مع عدد تشغيلات الشهر.
- * أي تجاوز في الميزانية أو في الوقت بيرفض القراءة (fail closed) بدل ما يكمّل بنقص.
+ * io الحقيقي: كل نداء لـ GitHub بيعدي من هنا، فالسكربت نفسه بيفضل قابل للاختبار من غير شبكة.
  *
- * @param {{ token?: string, repository?: string, headSha?: string, maxRequests?: number, maxHistoryRequests?: number, historyDeadlineMs?: number, now?: () => number, fetch?: typeof fetch }} parts
- * @returns {{ listMacosJobs: (options?: { now?: number }) => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void>, getRequestCount: () => number, getHistoryRequestCount: () => number }}
+ * @param {{ token?: string, repository?: string, headSha?: string, fetch?: typeof fetch }} parts
+ * @returns {{ listMacosJobs: () => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void> }}
  */
 export function createGithubIo({
   token,
   repository,
   headSha,
-  maxRequests = DEFAULT_MAX_REQUESTS,
-  maxHistoryRequests = MAX_HISTORY_REQUESTS,
-  historyDeadlineMs = DEFAULT_HISTORY_DEADLINE_MS,
-  now = Date.now,
   fetch: fetchImpl = globalThis.fetch,
 }) {
   const [owner, repo] = String(repository ?? '').split('/');
-  let requestCount = 0;
-  let historyRequests = 0;
-  const historyStartedAt = now();
-  const historyDeadline = historyStartedAt + historyDeadlineMs;
 
-  /** رفض الميزانية الزمنية: نفس الرسالة في كل الحالات، والسبب فيها الأرقام. */
-  const historyTimeError = () =>
-    new Error(
-      `the monthly history did not fit in the time budget (${historyRequests} requests in ${now() - historyStartedAt} ms, the budget is ${historyDeadlineMs} ms)`,
-    );
-
-  /**
-   * chargeBudget: بيكسر الطلب لو تجاوز ميزانيته. ميزانية الحجز (60) لطلبات الخانات
-   * والـ commits، وميزانية التاريخ للقراءات بس.
-   */
-  const chargeBudget = (budget) => {
-    if (budget === 'history') {
-      // مهلة الوقت بتوقف القراءة قبل ما شغلانة القبول تتقتل من غير رفض صريح:
-      // القراءة الناقصة معناها عدّ ناقص، والعدّ الناقص معناه إن ممكن السقف يتعدّى.
-      if (now() > historyDeadline) throw historyTimeError();
-      if (historyRequests >= maxHistoryRequests) {
-        throw new Error(
-          `the monthly history is too large to read (${historyRequests} requests, the cap is ${maxHistoryRequests})`,
-        );
-      }
-      historyRequests += 1;
-      return;
-    }
-    if (requestCount >= maxRequests) {
-      throw new Error(
-        `the request budget for this admission is exhausted (${requestCount}/${maxRequests})`,
-      );
-    }
-    requestCount += 1;
-  };
-
-  /** التأكد إن وقت القراءة لسه داخل الميزانية. */
-  const assertHistoryTime = () => {
-    if (now() > historyDeadline) throw historyTimeError();
-  };
-
-  const request = async (path, { method = 'GET', body, budget = 'admission' } = {}) => {
+  const request = async (path, { method = 'GET', body } = {}) => {
     if (!owner || !repo) throw new Error('GITHUB_REPOSITORY is missing');
-    chargeBudget(budget);
-    const options = {
+    return fetchImpl(`https://api.github.com${path}`, {
       method,
       headers: {
         accept: 'application/vnd.github+json',
@@ -179,49 +189,16 @@ export function createGithubIo({
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-    };
-    if (budget !== 'history') return fetchImpl(`https://api.github.com${path}`, options);
-    // مهلة القراءة بتقطع الطلب نفسه: طلب بطيء (أو جسم رد بطيء) كان بيستهلك الوقت
-    // المتبقي للحجز والكتابة، والرد الأخير كان بيتبني جوه آخر ثانية.
-    const remaining = historyDeadline - now();
-    if (remaining <= 0) throw historyTimeError();
-    try {
-      return await fetchImpl(`https://api.github.com${path}`, {
-        ...options,
-        signal: AbortSignal.timeout(Math.max(1, Math.ceil(remaining))),
-      });
-    } catch (error) {
-      if (now() >= historyDeadline) throw historyTimeError();
-      throw error;
-    }
+    });
   };
 
-  /** قراءة جسم الرد: لو الوقت خلص أثناء القراءة، الرفض بيبقى رفض الميزانية الزمنية. */
-  const readJson = async (response, budget) => {
-    try {
-      return await response.json();
-    } catch (error) {
-      if (budget === 'history' && now() >= historyDeadline) throw historyTimeError();
-      throw error;
-    }
-  };
-
-  const context = {
-    request,
-    readJson,
-    assertHistoryTime,
-    owner,
-    repo,
-    headSha,
-  };
+  const context = { request, owner, repo, headSha };
 
   return {
-    listMacosJobs: (options) => listMacosJobs(context, options),
+    listMacosJobs: () => listMacosJobs(context),
     readSlot: (index) => readSlot(context, index),
     createCommit: (payload, parentSha) => createCommit(context, payload, parentSha),
     createSlot: (index, sha) => createSlot(context, index, sha),
     moveSlot: (index, sha) => moveSlot(context, index, sha),
-    getRequestCount: () => requestCount + historyRequests,
-    getHistoryRequestCount: () => historyRequests,
   };
 }
