@@ -189,3 +189,145 @@ describe('workflow macOS and reusable-workflow guard (#615)', () => {
     assert.deepEqual(findUnguardedMacosWorkflowLines('other.yml', sample), []);
   });
 });
+
+describe('the third correction of the workflow scanner (#1395)', () => {
+  const scan = (...lines) => findUnguardedMacosWorkflowLines('other.yml', lines.join('\n'));
+  const lineNumbers = (findings) => findings.map((f) => f.lineNumber);
+
+  it('reads the runner value from the indentation, not from the trailing spaces', () => {
+    assert.deepEqual(lineNumbers(scan('jobs:', '  build:', '    runs-on: macos-latest     ')), [3]);
+    assert.deepEqual(
+      lineNumbers(scan('jobs:', '  build:', '    runs-on: macos-latest     # runner')),
+      [3],
+    );
+    assert.deepEqual(lineNumbers(scan('jobs:', '  build:', '    runs-on: macos-latest   ')), [3]);
+  });
+
+  it('keeps reading an indented runner list across blank and comment-only lines', () => {
+    const findings = scan(
+      'jobs:',
+      '  build:',
+      '    runs-on:',
+      '      - self-hosted',
+      '',
+      '      # the macOS label comes next',
+      '      - macos',
+    );
+    assert.deepEqual(lineNumbers(findings), [3]);
+  });
+
+  it('keeps reading an aligned runner list across blank and comment-only lines', () => {
+    const findings = scan(
+      'jobs:',
+      '  build:',
+      '    runs-on:',
+      '    - self-hosted',
+      '    # comment',
+      '',
+      '    - macos-latest',
+      '    steps:',
+      '    - run: echo ok',
+    );
+    assert.deepEqual(lineNumbers(findings), [3]);
+  });
+
+  it('inspects an inline jobs mapping instead of ignoring it', () => {
+    assert.ok(scan('jobs: { build: { runs-on: macos-latest, steps: [] } }').length > 0);
+    assert.ok(scan('jobs: { call: { uses: org/repo/.github/workflows/x.yml@main } }').length > 0);
+    assert.ok(scan('jobs: *shared').length > 0);
+    assert.ok(scan('jobs: !!map {}').length > 0);
+  });
+
+  it('refuses a workflow that has no jobs key it can read', () => {
+    assert.ok(scan('name: CI', 'on: push').length > 0);
+    assert.ok(scan('  jobs:', '    build:', '      runs-on: macos-latest').length > 0);
+    assert.ok(scan('{ jobs: { build: { runs-on: macos-latest } } }').length > 0);
+    assert.ok(scan('jobs:').length > 0);
+    assert.ok(scan('jobs:', '  build:').length > 0);
+    assert.ok(scan('jobs:', 'jobs:', '  a: { runs-on: ubuntu-24.04 }').length > 0);
+  });
+
+  it('refuses a quoted key or label that needs YAML escape decoding', () => {
+    assert.ok(scan('"jo\\u0062s":', '  build:', '    runs-on: macos-latest').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    "run\\u0073-on": macos-latest').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    runs-on: "macos\\x2dlatest"').length > 0);
+    assert.ok(scan('jobs:', '  build: { runs-on: ["mac\\u006fs"] }').length > 0);
+    assert.ok(scan('jobs:', '  build: { "run\\u0073-on": macos-latest }').length > 0);
+    assert.ok(scan('jobs:', '  "bu\\u0069ld": { runs-on: macos-latest }').length > 0);
+  });
+
+  it('decodes the quoted keys and labels it understands', () => {
+    assert.deepEqual(
+      scan(
+        'jobs:',
+        "  'build':",
+        '    "runs-on": "ubuntu-24.04" # the runner',
+        '  second: { runs-on: [\'ubuntu-latest\', "self-hosted"] }',
+      ),
+      [],
+    );
+    assert.deepEqual(lineNumbers(scan('jobs:', '  build:', "    runs-on: 'macos-latest'")), [3]);
+  });
+
+  it('refuses a key or value that starts with an anchor, alias or tag', () => {
+    assert.ok(scan('jobs:', '  build:', '    &a runs-on: macos-latest').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    runs-on: &r macos-latest').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    runs-on: !!str macos-latest').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    runs-on: *runner').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    <<: *defaults').length > 0);
+    assert.ok(scan('jobs:', '  build: *alias').length > 0);
+    assert.ok(scan('jobs:', '  *alias : x').length > 0);
+  });
+
+  it('refuses a runner list element that is not a plain label', () => {
+    assert.ok(scan('jobs:', '  build: { runs-on: [[macos]] }').length > 0);
+    assert.ok(scan('jobs:', '  build: { runs-on: [{ os: macos }] }').length > 0);
+    assert.ok(scan('jobs:', '  build: { runs-on: }').length > 0);
+  });
+
+  it('refuses a block list item written as a block scalar or a nested value', () => {
+    assert.ok(
+      scan('jobs:', '  build:', '    runs-on:', '      - |-', '          macos-latest').length > 0,
+    );
+    assert.ok(
+      scan('jobs:', '  build:', '    runs-on:', '      -', '        macos-latest').length > 0,
+    );
+    assert.ok(
+      scan('jobs:', '  build:', '    runs-on:', '      - group: x', '        labels: macos')
+        .length > 0,
+    );
+  });
+
+  it('refuses a job, a job key or a runner label it does not understand', () => {
+    assert.ok(scan('jobs:', '  - build:', '      runs-on: ubuntu-24.04').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    ? runs-on', '    : macos-latest').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    runs-on: ubuntu 24.04').length > 0);
+    assert.ok(scan('jobs:', '  build:', '    runs-on: ubuntu', '      -latest').length > 0);
+    assert.ok(scan('jobs:', '  build: { runs-on: ubuntu-24.04 } trailing').length > 0);
+  });
+
+  it('still passes ordinary workflows with plain runners', () => {
+    const sample = [
+      '---',
+      'name: CI',
+      'on:',
+      '  push:',
+      '    branches: [main]',
+      'jobs:',
+      '  one:',
+      '    runs-on: ubuntu-24.04',
+      '    steps:',
+      '      - run: echo ok',
+      '  two:',
+      '    runs-on: [self-hosted, linux, x64]',
+      '  three: { runs-on: ubuntu-latest, steps: [] }',
+      '  four:',
+      '    runs-on:',
+      '      - ubuntu-24.04',
+      '',
+      '      - self-hosted',
+      '    needs: [one]',
+    ].join('\n');
+    assert.deepEqual(findUnguardedMacosWorkflowLines('other.yml', sample), []);
+  });
+});

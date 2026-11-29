@@ -1,6 +1,10 @@
 // حساب دقايق macOS (ADR-0055 قرار 6، قاعدة 3): الدقائق الفعلية للشغلانات اللي خلصت جوه
 // دورة الشهر الحالية، + مهلة كل خانة محجوزة لسه سليمة لمالك تاني، + مهلة كل شغلانة macOS
-// لسه شغالة مالها خانة ومش من تشغيلنا.
+// لسه شغالة مالها خانة سليمة وليست هي نفسها مالك الحجز الحالي.
+//
+// الربط بين شغلانة وحجز مطابقة مؤكدة بس: نفس التشغيل ونفس المحاولة (رقم المحاولة بتاع
+// الشغلانة نفسها، ومجهول = مش مطابق) واسم الشغلانة، وواحدة لواحدة. التشغيل أو المحاولة
+// لوحدهم ما بيعفوش شغلانة من الحساب (#1395).
 //
 // الشغلانة الواحدة بتتقصّ مرة واحدة بس: لو خلصت وبات ليها خانة لسه سليمة (شغلانة تانية
 // لسه شغالة في نفس التشغيل)، بدقايقها الفعلية هي اللي بتتحسب — مش المهلة كمان. ولو
@@ -62,9 +66,10 @@ export function finishedJobMinutes(job, cycleStart, timeoutMinutes) {
 /**
  * هل الشغلانة دي هي اللي الخانة المحجوزة بتحجز ليها؟ مفتاح المالك هو
  * `runId/runAttempt/jobKey/flavour`، واسم الشغلانة عند GitHub هو `jobKey flavour`.
- * أي اختلاف (تشغيل مختلف، محاولة مختلفة، اسم مختلف) = مطابقة مش مؤكدة.
+ * أي اختلاف (تشغيل مختلف، محاولة مختلفة، اسم مختلف) = مطابقة مش مؤكدة، ورقم محاولة
+ * مجهول (null) عمره ما بيطابق: المحاولة مش بتتخمّن من التشغيل.
  *
- * @param {{ runId: string, runAttempt: string, name: string | null }} job الشغلانة
+ * @param {{ runId: string, runAttempt: string | null, name: string | null }} job الشغلانة
  * @param {string} owner مفتاح المالك بتاع الخانة
  * @returns {boolean}
  */
@@ -73,9 +78,23 @@ function matchesSlotOwner(job, owner) {
   if (parts.length !== 4) return false;
   const [runId, runAttempt, jobKey, flavour] = parts;
   if (String(job.runId) !== runId) return false;
+  if (job.runAttempt === null || job.runAttempt === undefined) return false;
   if (String(job.runAttempt) !== runAttempt) return false;
   if (typeof job.name !== 'string') return false;
   return job.name === `${jobKey} ${flavour}`;
+}
+
+/**
+ * الشغلانات اللي تطابق المالك ده مطابقة مؤكدة. الربط واحد لواحد: لو أكتر من شغلانة
+ * تطابقه (مش المفروض يحصل) مفيش مطابقة، والحجز بيفضل على المهلة (احتساب متحفّظ).
+ *
+ * @param {object[]} entries الشغلانات {key, job}
+ * @param {string} owner مفتاح المالك
+ * @returns {object | undefined} الشغلانة الوحيدة المطابقة، أو undefined
+ */
+function soleOwnerMatch(entries, owner) {
+  const candidates = entries.filter((candidate) => matchesSlotOwner(candidate.job, owner));
+  return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 /**
@@ -133,10 +152,34 @@ function matchReservations(liveSlots, finished, owners) {
   for (const slot of liveSlots) {
     const owner = String(slot.owner);
     if (owners.has(owner)) continue;
-    const entry = finished.find((candidate) => matchesSlotOwner(candidate.job, owner));
+    const entry = soleOwnerMatch(finished, owner);
     if (entry !== undefined) matched.set(owner, entry.job);
   }
   return matched;
+}
+
+/**
+ * الشغلانات اللي لسه شغالة وبتتغطّى من حاجة تانية فمش بتتحسب تاني: شغلانة هي نفسها
+ * (مطابقة مؤكدة وواحدة) مالك الحجز الحالي، أو خانة سليمة لمالك تاني بتتحسب بمهلتها.
+ * الشغلانة اللي من نفس التشغيل أو المحاولة من غير ما هي بالظبط واحدة من دول بتتحسب
+ * بمهلتها: الاسم والمحاولة مش بيتخمّنوا.
+ *
+ * @param {object[]} running الشغلانات اللي لسه شغالة أو مستنية
+ * @param {object[]} liveSlots الخانات المحجوزة السليمة
+ * @param {Set<string>} owners مالكي الحجز الحالي
+ * @param {Map<string, object>} matched الخانات اللي شغلانتها خلصت (مش بتتحسب بمهلتها)
+ * @returns {Set<object>} الشغلانات المغطّاة
+ */
+function coveredRunningJobs(running, liveSlots, owners, matched) {
+  const covered = new Set();
+  const chargedOwners = liveSlots
+    .map((slot) => String(slot.owner))
+    .filter((owner) => !owners.has(owner) && !matched.has(owner));
+  for (const owner of [...owners, ...chargedOwners]) {
+    const entry = soleOwnerMatch(running, owner);
+    if (entry !== undefined) covered.add(entry);
+  }
+  return covered;
 }
 
 /**
@@ -145,18 +188,16 @@ function matchReservations(liveSlots, finished, owners) {
  * الشغلانة اللي الحجز بيحجز ليها — وهي اللي السقف بيتحسب عليها.
  *
  * @param {object[]} jobs شغلانات macOS المقروءة من تاريخ الشهر
- * @param {{ slots: object[], timeoutMinutes: number, leaseMinutes: number, now: number, owners: Set<string>, run: string }} context
+ * @param {{ slots: object[], timeoutMinutes: number, leaseMinutes: number, now: number, owners: Set<string> }} context
  * @returns {number} الدقائق المستخدمة
  */
-export function countMacosMinutes(jobs, { slots, timeoutMinutes, leaseMinutes, now, owners, run }) {
+export function countMacosMinutes(jobs, { slots, timeoutMinutes, leaseMinutes, now, owners }) {
   const cycleStart = cycleStartMs(now);
   const liveSlots = liveReservations(slots, now);
-  const heldRuns = new Set(
-    liveSlots.map((slot) => String(slot.owner).split('/').slice(0, 2).join('/')),
-  );
   const { finished, running } = splitJobsByState(jobs);
   const matched = matchReservations(liveSlots, finished, owners);
   const charged = new Set(matched.values());
+  const covered = coveredRunningJobs(running, liveSlots, owners, matched);
 
   // الخانة المحجوزة: مهلة الشغلانة. إلا لو شغلانتها خلصت فعلاً — ساعتها بدقايقها
   // الفعلية بس، عشان الشغلانة ما تتتقصّش مرتين (ADR-0055: الشغلانة خلصت أو محجوزة).
@@ -175,11 +216,11 @@ export function countMacosMinutes(jobs, { slots, timeoutMinutes, leaseMinutes, n
     total += finishedJobMinutes(entry.job, cycleStart, timeoutMinutes);
   }
 
-  // الشغلانات اللي لسه شغالة أو مستنية: مهلة الشغلانة، إلا لو دي تشغيلنا أو خانة سليمة ليها.
+  // الشغلانات اللي لسه شغالة أو مستنية: مهلة الشغلانة، إلا لو هي نفسها (مطابقة مؤكدة)
+  // مالك الحجز الحالي أو خانتها سليمة وبتتحسب بمهلتها.
   for (const entry of running) {
+    if (covered.has(entry)) continue;
     const job = entry.job;
-    const jobRun = `${job.runId}/${job.runAttempt}`;
-    if (jobRun === run || heldRuns.has(jobRun)) continue;
     const refTime = job.startedAt ?? job.createdAt ?? null;
     if (refTime !== null) {
       if (!Number.isFinite(refTime)) throw new Error('the running job has a non-finite timestamp');

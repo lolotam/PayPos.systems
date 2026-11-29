@@ -97,7 +97,6 @@ const countContext = {
   leaseMinutes: 120,
   now: NOW,
   owners: new Set(),
-  run: '0/1',
 };
 
 describe('the monthly history at the measured volume (2026-11-29)', () => {
@@ -121,10 +120,7 @@ describe('the monthly history at the measured volume (2026-11-29)', () => {
       (job) => (Number(job.runId) - 1000) % 4 !== 0 && job.runAttempt === '1',
     );
     assert.ok(pullRequestJobs.length > 1000);
-    assert.equal(
-      countMacosMinutes(pullRequestJobs, countContext),
-      pullRequestJobs.length * 2,
-    );
+    assert.equal(countMacosMinutes(pullRequestJobs, countContext), pullRequestJobs.length * 2);
   });
 
   it('reads a re-run without refusing and keeps the attempt of each job (#1395)', async () => {
@@ -201,9 +197,14 @@ describe('the accounting of one job', () => {
 
   it('keeps the attempt of the job itself, not the attempt of the run', () => {
     // شغلانة مستنية في المحاولة 2 من تشغيلنا: مش من محاولتنا، فبتتحسب على المهلة.
-    const queued = job({ conclusion: null, completedAt: null, runAttempt: '2' });
-    assert.equal(count([queued], { run: '1/1' }), TIMEOUT);
-    assert.equal(count([queued], { run: '1/2' }), 0);
+    const queued = job({
+      conclusion: null,
+      completedAt: null,
+      runAttempt: '2',
+      name: 'ios staging',
+    });
+    assert.equal(count([queued], { owners: new Set(['1/1/ios/staging']) }), TIMEOUT);
+    assert.equal(count([queued], { owners: new Set(['1/2/ios/staging']) }), 0);
   });
 
   it('charges the timeout when the completion time precedes the start', () => {

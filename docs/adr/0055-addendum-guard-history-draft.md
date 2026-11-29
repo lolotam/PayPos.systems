@@ -310,3 +310,43 @@ places that can open a macOS runner.
 
 Adopting a full parser is a dependency decision, not part of this correction, and it needs
 its own review.
+
+## 9. The third correction on #1395 (2026-11-29)
+
+The third review round reported six findings, two in the guard's counting and four in the
+workflow scanner. The owner decision (alternative E), the allowance, the slots, the
+permissions, the pull-request leg without a write token, the release job that excludes
+`pull_request` and the spend limits are unchanged. No new dependency, no new test file and
+no CI change: `mobile.yml` and `apps/business/package.json` list the same test files.
+
+- **A reservation matches only the same job.** A running job is no longer left out of the
+  count because some reservation of its run and attempt is live. It is left out only when it
+  is, exactly, the job of a reservation that is still charged at its timeout, or the job
+  this admission is for. A sibling job of the same run with no reservation is charged at
+  the job timeout. The match is one to one: a reservation with two candidate jobs matches
+  none, so both stay charged.
+- **The attempt of a job is never guessed.** A job that GitHub returns without
+  `run_attempt` keeps an unknown attempt, and an unknown attempt never matches a
+  reservation. The reservation then keeps its timeout and the job is charged its own
+  minutes, so the count can only go up (a conservative double charge). A job whose attempt
+  is known and equal to the one in the owner key is matched as before.
+- **Scanner offsets use the indentation only.** The value offset was computed from the
+  length difference of the whole line, so trailing spaces (or spaces before an inline
+  comment) moved it past the start of the runner label.
+- **Blank and comment-only lines no longer end a runner list.** Both the indented and the
+  aligned block lists are read to their end.
+- **`jobs:` is inspected, not skipped.** A `jobs:` that carries any value on its own line
+  (a flow mapping, an alias, a tag) is refused: the scanner does not parse an inline jobs
+  collection. A workflow with no readable top-level `jobs` key, an empty `jobs`, or a
+  second `jobs` key is refused, as is any job that is empty, an alias or a list item.
+- **Keys and labels are an allow-list.** Top-level keys, job names, job-level keys and flow
+  keys must be plain names; runner labels must match a plain label pattern. A quoted
+  key or label is decoded (`''` in single quotes), a backslash escape, an anchor, an alias,
+  a tag or a merge key is refused instead of being compared as a different string than the
+  one GitHub reads, and a runner list element that is a block scalar, a nested list or a
+  mapping is refused. A flow `runs-on` list with a non-scalar element is no longer
+  silently filtered.
+
+The scanner keeps the decision of 8.1: it stays a small hand-written reader that accepts
+only what it understands. A refused file costs one rewrite of that file; a wrongly accepted
+one would let macOS minutes through unaccounted.

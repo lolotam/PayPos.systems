@@ -256,6 +256,29 @@ describe('reading the macOS jobs', () => {
     assert.equal(jobs.length, 101);
   });
 
+  it('keeps the attempt of a job unknown instead of taking the run attempt (#1395)', async () => {
+    const now = new Date().toISOString();
+    const { impl } = fakeFetch((call) => {
+      if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
+        return {
+          status: 200,
+          body: { workflow_runs: [{ id: 5, run_attempt: 3, created_at: now, updated_at: now }] },
+        };
+      }
+      const jobs = [
+        { ...macosJobs(1)[0], id: 1, run_attempt: 2, name: 'ios staging' },
+        { ...macosJobs(1)[0], id: 2, name: 'ios production' },
+      ];
+      return { status: 200, body: { jobs } };
+    });
+    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+    const jobs = await io.listMacosJobs();
+    assert.deepEqual(
+      jobs.map((job) => job.runAttempt),
+      ['2', null],
+    );
+  });
+
   it('stops on the first page that reaches the creation bound', async () => {
     const bound = creationBound();
     const { impl, calls } = fakeFetch((call) => {

@@ -73,11 +73,12 @@ function jobRecord(run, job) {
       : parseTimestamp(job.completed_at, 'job.completed_at');
   return {
     runId: String(run.id),
-    // `run_attempt` بتاع الشغلانة نفسها هو المرجع: `run_attempt` بتاع التشغيل بيقول
+    // `run_attempt` بتاع الشغلانة نفسها هو المرجع الوحيد: `run_attempt` بتاع التشغيل بيقول
     // رقم آخر محاولة بس، والشغلانات الباقية بتاعت المحاولات القديمة بتترجع بخليط من
-    // أوقاتها. من غير رقم المحاولة بتاع الشغلانة نفسها مش بنعرف الشغلانة دي تخص
-    // أي محاولة، فبنتحسب مرتين أو بإيراد غلط.
-    runAttempt: String(job.run_attempt ?? run.run_attempt ?? 1),
+    // أوقاتها. لو الشغلانة ما جاتش معاها رقم محاولة بيفضل null (مجهول) ومش بيتخمّن من
+    // التشغيل، والمطابقة مع أي حجز بتتقفل عليه (fail closed، #1395).
+    runAttempt:
+      job.run_attempt === null || job.run_attempt === undefined ? null : String(job.run_attempt),
     jobId: jobIdOf(run, job),
     // اسم الشغلانة هو اللي بيربط الخانة المحجوزة بشغلانتها («ios staging»).
     name: typeof job.name === 'string' ? job.name : null,

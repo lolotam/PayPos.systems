@@ -3,49 +3,28 @@
 //
 // اللي بيتفحص هو إعداد الشغلانة بس: مفتاح `runs-on` (بأي شكل: سطر واحد، قائمة block،
 // قائمة flow، أو خريطة flow) ونداء reusable workflow من مستوى الشغلانة. أي ذكر تاني لكلمة
-// macOS (اسم خطوة، أمر، اسم artifact) مش اختيار runner، فمش بيقفلش الـ workflow. والشكل
-// اللي الفاحص مش فاهمه بيتقفل (fail closed): السقف لازم ما ينزلش عن الصفر.
+// macOS (اسم خطوة، أمر، اسم artifact) مش اختيار runner، فمش بيقفلش الـ workflow.
+//
+// القاعدة: الفاحص بيقبل بس اللي بيفهمه صراحةً (allow-list). مفاتيح المستوى الأعلى وأسماء
+// الشغلانات ومفاتيحها لازم تكون أسماء بسيطة، و`jobs:` لازم يكون خريطة block، وأي شكل تاني
+// (قيمة inline، alias، anchor، tag، هروب بbackslash، مفتاح مدمج، شغلانة فاضية) بيتقفل (fail
+// closed): السقف لازم ما ينزلش عن الصفر.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { finding, scanFlowRunner, scanRunnerBlock, unreadable } from './macos-guard-runner.mjs';
 import {
   isContent,
+  isPlainKey,
   isSequenceItem,
   mergeValueText,
   nextContentIndex,
   parseFlowValue,
   readLines,
   splitKey,
-  unquote,
 } from './macos-guard-yaml.mjs';
 
-/** قيمة اختيار الـ runner: بتختار macOS أو بتعبير ديناميكي، وكلاهما لازم يتقفل. */
-function selectsMacosOrDynamic(value) {
-  return /macos/i.test(value) || value.includes('${{');
-}
-
-function finding(context, lineIndex, reason) {
-  const { filename, lines } = context;
-  return {
-    filename,
-    lineNumber: lines[lineIndex].line,
-    line: lines[lineIndex].raw,
-    reason,
-  };
-}
-
-/** المفتاح على مستوى الملف (بدون مسافة بادئة). */
-function findTopLevelKey(lines, key) {
-  for (let index = 0; index < lines.length; index += 1) {
-    const entry = lines[index];
-    if (!isContent(entry) || entry.indent !== 0) continue;
-    const parsed = splitKey(entry.text.trim());
-    if (parsed !== null && parsed.key === key) return index;
-  }
-  return -1;
-}
-
-/** نهاية جسم الشغلانة: أول سطر فيه محتوى بمسافة بادئة أصغر من أو=zاوية لمساحة الشغلانة. */
+/** نهاية جسم الشغلانة: أول سطر فيه محتوى بمسافة بادئة أصغر من أو تساوي مسافة الشغلانة. */
 function findJobBodyEnd(lines, from, jobIndent) {
   for (let index = from; index < lines.length; index += 1) {
     if (isContent(lines[index]) && lines[index].indent <= jobIndent) return index;
@@ -53,137 +32,19 @@ function findJobBodyEnd(lines, from, jobIndent) {
   return lines.length;
 }
 
-/**
- * توكنز اختيار الـ runner من قيمة واحدة: قيمة عادية أو قائمة flow. أي شكل تاني (خريطة
- * flow، قيمة ناقصة) مش مفهوم، فالفاحص بيرفضه بدل ما يعدّيه.
- *
- * @param {string} text نص القيمة
- * @returns {{ tokens: string[], understood: boolean }}
- */
-function runnerTokens(text) {
-  const trimmed = text.trim();
-  if (trimmed === '') return { tokens: [], understood: true };
-  if (trimmed.startsWith('{')) return { tokens: [], understood: false };
-  if (!trimmed.startsWith('[')) return { tokens: [unquote(trimmed)], understood: true };
-  const parsed = parseFlowValue(trimmed, 0);
-  if (!parsed.complete || parsed.node.type !== 'seq') return { tokens: [], understood: false };
-  const tokens = [];
-  for (const element of parsed.node.items) {
-    if (element.type !== 'scalar') return { tokens: [], understood: false };
-    tokens.push(unquote(element.text));
-  }
-  return { tokens, understood: true };
-}
-
-/** الفحوصات على توكنز اختيار الـ runner. */
-function checkRunnerTokens(context, tokens, understood, lineIndex) {
+function reusableCall(context, lineIndex) {
   const { filename, lines } = context;
-  if (!understood) {
-    return [
-      finding(
-        context,
-        lineIndex,
-        `${filename}:${lines[lineIndex].line} has a runner selector the guard cannot read`,
-      ),
-    ];
-  }
-  const findings = [];
-  for (const token of tokens) {
-    if (!selectsMacosOrDynamic(token)) continue;
-    findings.push(
-      finding(
-        context,
-        lineIndex,
-        `${filename}:${lines[lineIndex].line} uses a macOS or dynamic runs-on outside mobile.yml`,
-      ),
-    );
-  }
-  return findings;
-}
-
-/**
- * فاحص قيمة `runs-on` جوه جسم الشغلانة (الشكل block): سطر واحد، أو قائمة block (مزاحة أو
- * على نفس المسافة)، أو block scalar.
- *
- * @param {object} context الملف وسطوره
- * @param {number} index سطر `runs-on`
- * @param {number} end آخر سطر جوه جسم الشغلانة
- * @param {number} childIndent مسافة المفاتيح المباشرة للشغلانة
- * @returns {object[]} الملاحظات
- */
-function scanRunnerBlock(context, index, end, childIndent) {
-  const { lines } = context;
-  const entry = lines[index];
-  const trimmed = entry.text.trim();
-  const parsed = splitKey(trimmed);
-  const rest = parsed.rest.trim();
-  if (rest === '') return scanRunnerEmptyValue(context, index, end, childIndent);
-  if (rest.startsWith('|') || rest.startsWith('>')) {
-    return scanRunnerScalarBlock(context, index, end, childIndent);
-  }
-  const offset = entry.text.length - trimmed.length + parsed.valueStart;
-  const merged = mergeValueText(lines, index, offset, end);
-  const value = runnerTokens(merged.text);
-  return checkRunnerTokens(context, value.tokens, value.understood, index);
-}
-
-/** قيمة `runs-on` على سطر تاني: قائمة block أو خريطة (وهي مش اختيار runner مفهوم). */
-function scanRunnerEmptyValue(context, index, end, childIndent) {
-  const { lines } = context;
-  const next = nextContentIndex(lines, index + 1, end);
-  if (next === -1) return checkRunnerTokens(context, [], false, index);
-  if (isSequenceItem(lines[next].text.trim())) {
-    return scanRunnerSequence(context, index, next, end);
-  }
-  if (lines[next].indent > childIndent) {
-    return checkRunnerTokens(context, [], false, next);
-  }
-  return checkRunnerTokens(context, [], false, index);
-}
-
-/** قائمة block تحت `runs-on`: عناصرها بنفس المسافة، ومزاحة أو على نفس مسافة المفتاح. */
-function scanRunnerSequence(context, keyIndex, start, end) {
-  const { lines } = context;
-  const itemIndent = lines[start].indent;
-  const tokens = [];
-  let understood = true;
-  let index = start;
-  while (index < end) {
-    const entry = lines[index];
-    if (!isContent(entry) || entry.indent !== itemIndent) break;
-    if (!isSequenceItem(entry.text.trim())) break;
-    const value = runnerTokens(entry.text.trim().slice(1).trim());
-    if (!value.understood) {
-      understood = false;
-      break;
-    }
-    tokens.push(...value.tokens);
-    index += 1;
-  }
-  return checkRunnerTokens(context, tokens, understood, keyIndex);
-}
-
-/** block scalar تحت `runs-on`: محتواه هو القيمة نفسها. */
-function scanRunnerScalarBlock(context, index, end, childIndent) {
-  const { lines } = context;
-  const tokens = [];
-  let cursor = index + 1;
-  while (cursor < end) {
-    const entry = lines[cursor];
-    if (!isContent(entry)) {
-      cursor += 1;
-      continue;
-    }
-    if (entry.indent <= childIndent) break;
-    tokens.push(entry.text.trim());
-    cursor += 1;
-  }
-  return checkRunnerTokens(context, tokens, tokens.length > 0, index);
+  return finding(
+    context,
+    lineIndex,
+    `${filename}:${lines[lineIndex].line} calls a reusable workflow outside mobile.yml`,
+  );
 }
 
 /**
  * جسم الشغلانة بالشكل block: المفاتيح المباشرة للشغلانة بس (مش اللي جوه `steps`)،
- * وندعوة الـ reusable workflow على مستوى الشغلانة.
+ * وندعوة الـ reusable workflow على مستوى الشغلانة. كل مفتاح مباشر لازم يكون اسم بسيط
+ * مفهوم، والسطر اللي أقل مسافة من المفاتيح المباشرة مش مفهوم.
  *
  * @param {object} context الملف وسطوره
  * @param {number} start أول سطر جوه جسم الشغلانة
@@ -197,42 +58,37 @@ function scanJobBody(context, start, end, childIndent) {
   let index = start;
   while (index < end) {
     const entry = lines[index];
-    if (!isContent(entry) || entry.indent !== childIndent) {
+    if (!isContent(entry) || entry.indent > childIndent) {
+      index += 1;
+      continue;
+    }
+    if (entry.indent < childIndent) {
+      findings.push(unreadable(context, index, 'job key'));
       index += 1;
       continue;
     }
     // عنصر قائمة على نفس مسافة المفاتيح: ده tail القائمة من غير مسافة بادئة بتاعت
-    // `runs-on` (أو `steps`، وده بيتخطّى لوحده)، فمش مفتاح مستقل.
+    // `steps` أو `needs`، فمش مفتاح مستقل.
     if (isSequenceItem(entry.text.trim())) {
       index += 1;
       continue;
     }
     const parsed = splitKey(entry.text.trim());
-    if (parsed === null) {
+    if (parsed === null || !isPlainKey(parsed.key)) {
+      findings.push(unreadable(context, index, 'job key'));
       index += 1;
-      continue;
-    }
-    if (parsed.key === 'steps') {
+    } else if (parsed.key === 'steps') {
       index = skipSteps(lines, index, end, childIndent);
-      continue;
-    }
-    if (parsed.key === 'uses') {
-      findings.push(
-        finding(
-          context,
-          index,
-          `${context.filename}:${entry.line} calls a reusable workflow outside mobile.yml`,
-        ),
-      );
+    } else if (parsed.key === 'uses') {
+      findings.push(reusableCall(context, index));
       index += 1;
-      continue;
-    }
-    if (parsed.key === 'runs-on') {
-      findings.push(...scanRunnerBlock(context, index, end, childIndent));
+    } else if (parsed.key === 'runs-on') {
+      const scanned = scanRunnerBlock(context, index, end, childIndent);
+      findings.push(...scanned.findings);
+      index = Math.max(scanned.next, index + 1);
+    } else {
       index += 1;
-      continue;
     }
-    index += 1;
   }
   return findings;
 }
@@ -245,104 +101,52 @@ function skipSteps(lines, index, end, childIndent) {
   let cursor = index + 1;
   while (cursor < end) {
     const entry = lines[cursor];
-    if (entry.indent > childIndent) {
+    if (!isContent(entry) || entry.indent > childIndent) {
       cursor += 1;
-      continue;
-    }
-    if (entry.indent === childIndent && isSequenceItem(entry.text.trim())) {
+    } else if (entry.indent === childIndent && isSequenceItem(entry.text.trim())) {
       cursor += 1;
-      continue;
+    } else {
+      break;
     }
-    break;
   }
   return cursor;
 }
 
 /**
- * الشغلانة بالشكل flow (`name: { ... }`): `runs-on` و`uses` على مستوى الخريطة بس.
+ * الشغلانة بالشكل flow (`name: { ... }`): `runs-on` و`uses` على مستوى الخريطة بس. كل
+ * مفتاح لازم يكون اسم بسيط مقروء، ومفيش نص بعد قفلة الخريطة.
  *
  * @param {object} context الملف وسطوره
  * @param {number} index سطر الشغلانة
  * @param {number} end آخر سطر مسموح
+ * @param {number} offset أول حرف من قيمة الشغلانة جوه السطر
  * @returns {object[]} الملاحظات
  */
-function scanJobFlow(context, index, end) {
-  const { filename, lines } = context;
-  const entry = lines[index];
-  const offset = entry.text.indexOf('{');
-  if (offset === -1) return [];
+function scanJobFlow(context, index, end, offset) {
+  const { lines } = context;
   const merged = mergeValueText(lines, index, offset, end);
   const parsed = parseFlowValue(merged.text, 0);
-  if (!parsed.complete || parsed.node.type !== 'map') {
-    return [finding(context, index, `${filename}:${entry.line} has a job the guard cannot read`)];
+  const complete = parsed.complete && parsed.node.type === 'map';
+  if (!complete || merged.text.slice(parsed.end).trim() !== '') {
+    return [unreadable(context, index, 'job')];
   }
   const findings = [];
   for (const member of parsed.node.entries) {
-    if (member.key === 'uses') {
-      findings.push(
-        finding(
-          context,
-          index,
-          `${filename}:${entry.line} calls a reusable workflow outside mobile.yml`,
-        ),
-      );
-      continue;
+    if (!member.keyValid || !isPlainKey(member.key)) {
+      findings.push(unreadable(context, index, 'job key'));
+    } else if (member.key === 'uses') {
+      findings.push(reusableCall(context, index));
+    } else if (member.key === 'runs-on') {
+      findings.push(...scanFlowRunner(context, index, member.value));
     }
-    if (member.key !== 'runs-on') continue;
-    findings.push(...scanFlowRunner(context, index, member.value));
-  }
-  return findings;
-}
-
-/** قيمة `runs-on` جوه خريطة flow الشغلانة. */
-function scanFlowRunner(context, lineIndex, node) {
-  const { filename, lines } = context;
-  if (node === null || node.type === 'map') {
-    return [
-      finding(
-        context,
-        lineIndex,
-        `${filename}:${lines[lineIndex].line} has a runner selector the guard cannot read`,
-      ),
-    ];
-  }
-  const tokens =
-    node.type === 'seq'
-      ? node.items
-          .filter((element) => element.type === 'scalar')
-          .map((element) => unquote(element.text))
-      : [unquote(node.text)];
-  return checkRunnerTokens(context, tokens, true, lineIndex);
-}
-
-/**
- * بيفحص محتوى ملف workflow واحد ويرجع السطور اللي تقدر تشغل macOS بره الحارس.
- *
- * @param {string} filename اسم الملف للتقرير
- * @param {string} content نص ملف YAML
- * @returns {{ filename: string, lineNumber: number, line: string, reason: string }[]}
- */
-export function findUnguardedMacosWorkflowLines(filename, content) {
-  const context = { filename, lines: readLines(content) };
-  const { lines } = context;
-  const jobsIndex = findTopLevelKey(lines, 'jobs');
-  if (jobsIndex === -1) return [];
-  const firstJob = nextContentIndex(lines, jobsIndex + 1, lines.length);
-  if (firstJob === -1) return [];
-  const jobIndent = lines[firstJob].indent;
-  const findings = [];
-  let index = firstJob;
-  while (index !== -1) {
-    if (lines[index].indent < jobIndent) break;
-    const bodyEnd = findJobBodyEnd(lines, index + 1, jobIndent);
-    findings.push(...scanJob(context, index, bodyEnd));
-    index = nextContentIndex(lines, bodyEnd, lines.length);
   }
   return findings;
 }
 
 /**
- * الشغلانة الواحدة: شكل flow على سطر واحد، أو جسم block تحتها.
+ * الشغلانة الواحدة: شكل flow على سطر (أو أكتر)، أو جسم block تحتها. اسم الشغلانة لازم يكون
+ * اسم بسيط، وقيمتها لازم تكون خريطة flow أو جسم block، وأي قيمة تانية على نفس السطر
+ * (alias، scalar) أو شغلانة فاضية أو عنصر قائمة مش مفهوم.
  *
  * @param {object} context الملف وسطوره
  * @param {number} index سطر الشغلانة
@@ -351,15 +155,101 @@ export function findUnguardedMacosWorkflowLines(filename, content) {
  */
 function scanJob(context, index, bodyEnd) {
   const { lines } = context;
-  const trimmed = lines[index].text.trim();
-  const withoutDash = trimmed.startsWith('- ') ? trimmed.slice(2) : trimmed;
-  const parsed = splitKey(withoutDash);
-  if (parsed !== null && parsed.rest.trim().startsWith('{')) {
-    return scanJobFlow(context, index, bodyEnd);
+  const entry = lines[index];
+  const parsed = splitKey(entry.text.trim());
+  if (parsed === null || !isPlainKey(parsed.key)) return [unreadable(context, index, 'job')];
+  const rest = parsed.rest.trim();
+  if (rest.startsWith('{')) {
+    const leading = entry.text.length - entry.text.trimStart().length;
+    return scanJobFlow(context, index, bodyEnd, leading + parsed.valueStart);
   }
+  if (rest !== '') return [unreadable(context, index, 'job')];
   const child = nextContentIndex(lines, index + 1, bodyEnd);
-  if (child === -1) return [];
+  if (child === -1) return [unreadable(context, index, 'job')];
   return scanJobBody(context, index + 1, bodyEnd, lines[child].indent);
+}
+
+/**
+ * مفاتيح المستوى الأعلى (من غير مسافة بادئة): كل مفتاح لازم يكون اسم بسيط مقروء،
+ * و`jobs` لازم يظهر مرة واحدة بالظبط. أي سطر تاني على المستوى الأعلى غير عنصر قائمة
+ * أو بداية المستند (`---` في أول الملف) مش مفهوم.
+ *
+ * @param {object} context الملف وسطوره
+ * @returns {{ jobsIndex: number, findings: object[] }}
+ */
+function scanTopLevel(context) {
+  const { lines } = context;
+  const findings = [];
+  let jobsIndex = -1;
+  let seenContent = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const entry = lines[index];
+    if (!isContent(entry) || entry.indent !== 0) continue;
+    const text = entry.text.trim();
+    const isFirst = !seenContent;
+    seenContent = true;
+    if (isSequenceItem(text) || (isFirst && text === '---')) continue;
+    const parsed = splitKey(text);
+    if (parsed === null || !isPlainKey(parsed.key)) {
+      findings.push(unreadable(context, index, 'top-level key'));
+    } else if (parsed.key === 'jobs' && jobsIndex !== -1) {
+      findings.push(unreadable(context, index, 'second jobs key'));
+    } else if (parsed.key === 'jobs') {
+      jobsIndex = index;
+    }
+  }
+  return { jobsIndex, findings };
+}
+
+/**
+ * كل شغلانات `jobs:` بالشكل block. قيمة `jobs` inline (خريطة flow أو alias أو أي قيمة
+ * على نفس السطر) مش مدعومة، فبتتقفل بدل ما تتفحص بماسح تاني.
+ *
+ * @param {object} context الملف وسطوره
+ * @param {number} jobsIndex سطر `jobs`
+ * @returns {object[]} الملاحظات
+ */
+function scanJobs(context, jobsIndex) {
+  const { lines } = context;
+  const rest = splitKey(lines[jobsIndex].text.trim()).rest.trim();
+  if (rest !== '') return [unreadable(context, jobsIndex, 'jobs value')];
+  const firstJob = nextContentIndex(lines, jobsIndex + 1, lines.length);
+  if (firstJob === -1 || lines[firstJob].indent === 0) {
+    return [unreadable(context, jobsIndex, 'jobs value')];
+  }
+  const jobIndent = lines[firstJob].indent;
+  const findings = [];
+  let index = firstJob;
+  while (index !== -1) {
+    if (lines[index].indent === 0) break;
+    if (lines[index].indent < jobIndent) {
+      findings.push(unreadable(context, index, 'job'));
+      break;
+    }
+    const bodyEnd = findJobBodyEnd(lines, index + 1, jobIndent);
+    findings.push(...scanJob(context, index, bodyEnd));
+    index = nextContentIndex(lines, bodyEnd, lines.length);
+  }
+  return findings;
+}
+
+/**
+ * بيفحص محتوى ملف workflow واحد ويرجع السطور اللي تقدر تشغل macOS بره الحارس، وأي
+ * شكل مش مفهوم. ملف من غير محتوى مفيهوش حاجة يشغّلها.
+ *
+ * @param {string} filename اسم الملف للتقرير
+ * @param {string} content نص ملف YAML
+ * @returns {{ filename: string, lineNumber: number, line: string, reason: string }[]}
+ */
+export function findUnguardedMacosWorkflowLines(filename, content) {
+  const context = { filename, lines: readLines(content) };
+  const firstContent = nextContentIndex(context.lines, 0, context.lines.length);
+  if (firstContent === -1) return [];
+  const { jobsIndex, findings } = scanTopLevel(context);
+  if (jobsIndex === -1) {
+    return [...findings, unreadable(context, firstContent, 'workflow without a jobs key')];
+  }
+  return [...findings, ...scanJobs(context, jobsIndex)];
 }
 
 /**

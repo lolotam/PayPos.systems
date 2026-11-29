@@ -17,9 +17,13 @@ export function stripYamlComment(line) {
   let quote = null;
   for (let index = 0; index < line.length; index += 1) {
     const ch = line[index];
-    if (quote === null && (ch === "'" || ch === '"')) {
+    if (quote === '"' && ch === '\\') {
+      index += 1;
+    } else if (quote === "'" && ch === "'" && line[index + 1] === "'") {
+      index += 1;
+    } else if (quote === null && (ch === "'" || ch === '"')) {
       quote = ch;
-    } else if (quote === ch && line[index - 1] !== '\\') {
+    } else if (quote === ch) {
       quote = null;
     } else if (quote === null && ch === '#' && (index === 0 || /\s/.test(line[index - 1]))) {
       return line.slice(0, index);
@@ -74,7 +78,11 @@ export function isValueComplete(text) {
   const quote = text[0];
   if (quote !== '"' && quote !== "'") return true;
   for (let index = 1; index < text.length; index += 1) {
-    if (text[index] === '\\') {
+    if (quote === '"' && text[index] === '\\') {
+      index += 1;
+      continue;
+    }
+    if (quote === "'" && text[index] === "'" && text[index + 1] === "'") {
       index += 1;
       continue;
     }
@@ -106,24 +114,59 @@ export function mergeValueText(lines, index, offset, end) {
 }
 
 /**
- * بيشيل علامات التنصيص من قيمة نصية.
+ * فك ترميز قيمة YAML نصية. القيمة العادية بتتر زي ما هي، والقيمة المقتبسة بعلامتين
+ * بتتقري من جوّاها، و`''` جوه النص المقتبس معناها علامة تنصيص واحدة. أي هروب بbackslash
+ * (أو علامة تنصيص ناقصة) مش مفهوم هنا، فالقيمة بتتقفل (fail closed) بدل ما الفاحص
+ * يقارنها بنص تاني عن اللي GitHub بيفهمه.
  *
  * @param {string} value القيمة
- * @returns {string} القيمة من غير تنصيص
+ * @returns {{ text: string | null }} النص المقروء، أو null لما القيمة مش مفهومة
  */
-export function unquote(value) {
+export function decodeYamlText(value) {
   const trimmed = value.trim();
-  if (trimmed.length >= 2 && /^["'].*["']$/.test(trimmed)) return trimmed.slice(1, -1);
-  return trimmed;
+  const quote = trimmed[0];
+  if (quote !== '"' && quote !== "'") {
+    return { text: startsWithYamlIndicator(trimmed) ? null : trimmed };
+  }
+  if (trimmed.length < 2 || trimmed[trimmed.length - 1] !== quote) return { text: null };
+  const body = trimmed.slice(1, -1);
+  if (quote === '"') return { text: body.includes('\\') || body.includes('"') ? null : body };
+  const decoded = body.replace(/''/g, '');
+  return { text: decoded.includes("'") ? null : body.replace(/''/g, "'") };
+}
+
+/**
+ * المؤشرات اللي بتغيّر بنية ملف YAML أو معنى القيمة (alias وanchor وtag وscalar block
+ * وtoken محجوز): الفاحص مش بيفهمها، فأي قيمة عادية بتبدأ بيها بتتقفل (fail closed)
+ * بدل ما تعدّي من غير ما تتحسب.
+ *
+ * @param {string} text النص
+ * @returns {boolean}
+ */
+export function startsWithYamlIndicator(text) {
+  return /^[&*!|>%@`]/.test(text) || /^[-?](\s|$)/.test(text);
+}
+
+/**
+ * اسم مفتاح بسيط: حرف أو underscore ثم حروف وأرقام وشرطات، زي ما GitHub بيسمح لأسماء
+ * الشغلانات وأسماء مفاتيح الشغلانة. أي مفتاح غير كده (فاضي، `<<`، تعبير، فيه مسافة)
+ * مش مفهوم للفاحص، فبيتقفل.
+ *
+ * @param {string | null} key المفتاح بعد فك الترميز
+ * @returns {boolean}
+ */
+export function isPlainKey(key) {
+  return typeof key === 'string' && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(key);
 }
 
 /**
  * بيفصل السطر لمفتاح وقيمة: المفتاح هو النص قبل أول `:` في العمق صفر، والقيمة هي اللي
- * بعده. الفواصل جوه flow أو جوه تنصيص مش بتعدّي. المفتاح بيتنصّ شيله، فالمفتاح المقتبس
- * (`"runs-on"`) بيفضل زي المفتاح العادي.
+ * بعده. الفواصل جوه flow أو جوه تنصيص مش بتعدّي. المفتاح بيتفكّ ترميزه، فالمفتاح المقتبس
+ * (`"runs-on"`) بيفضل زي المفتاح العادي؛ ومفتاح فيه هروب بbackslash بيفضل null (مش
+ * مفهوم) عشان الفاحص يتقفل بدل ما يقارن المفتاح بنص تاني عن اللي GitHub بيفهمه.
  *
  * @param {string} text نص السطر بعد إزالة التعليق
- * @returns {{ key: string, rest: string, valueStart: number } | null} المفتاح والقيمة وبداية القيمة
+ * @returns {{ key: string | null, rest: string, valueStart: number } | null} المفتاح والقيمة وبداية القيمة
  */
 export function splitKey(text) {
   let depth = 0;
@@ -156,7 +199,7 @@ export function splitKey(text) {
         let valueStart = index + 1;
         while (valueStart < text.length && /\s/.test(text[valueStart])) valueStart += 1;
         return {
-          key: unquote(text.slice(0, index)),
+          key: decodeYamlText(text.slice(0, index)).text,
           rest: text.slice(valueStart),
           valueStart,
         };
@@ -231,7 +274,10 @@ function parseFlowScalar(text, start, stopAtColon) {
   if (text.startsWith('${{', start)) {
     const end = text.indexOf('}}', start + 3);
     const stop = end === -1 ? text.length : end + 2;
-    return { node: { type: 'scalar', text: text.slice(start, stop), offset: start }, end: stop };
+    return {
+      node: { type: 'scalar', text: text.slice(start, stop), offset: start, valid: true },
+      end: stop,
+    };
   }
   let end = start;
   while (end < text.length) {
@@ -240,20 +286,26 @@ function parseFlowScalar(text, start, stopAtColon) {
     if (stopAtColon && ch === ':') break;
     end += 1;
   }
+  const plain = text.slice(start, end).trim();
   return {
-    node: { type: 'scalar', text: text.slice(start, end).trim(), offset: start },
+    node: { type: 'scalar', text: plain, offset: start, valid: !startsWithYamlIndicator(plain) },
     end,
   };
 }
 
+/**
+ * قيمة مقتبسة في flow. `valid` بتبقى false لما النص فيه هروب بbackslash أو التنصيص
+ * ناقص: GitHub بيقرا الهروب، والفاحص لأ، فالقيمة بتتقفل (fail closed).
+ */
 function parseQuoted(text, start) {
   const quote = text[start];
   let index = start + 1;
   let value = '';
+  let valid = true;
   while (index < text.length) {
     const ch = text[index];
     if (quote === '"' && ch === '\\') {
-      value += text[index + 1] ?? '';
+      valid = false;
       index += 2;
       continue;
     }
@@ -263,12 +315,12 @@ function parseQuoted(text, start) {
       continue;
     }
     if (ch === quote) {
-      return { node: { type: 'scalar', text: value, offset: start }, end: index + 1 };
+      return { node: { type: 'scalar', text: value, offset: start, valid }, end: index + 1 };
     }
     value += ch;
     index += 1;
   }
-  return { node: { type: 'scalar', text: value, offset: start }, end: index };
+  return { node: { type: 'scalar', text: value, offset: start, valid: false }, end: index };
 }
 
 function parseFlowSequence(text, start) {
@@ -276,7 +328,8 @@ function parseFlowSequence(text, start) {
   let index = start + 1;
   while (index < text.length) {
     const ch = text[index];
-    if (ch === ']') return { node: { type: 'seq', items: elements }, end: index + 1, complete: true };
+    if (ch === ']')
+      return { node: { type: 'seq', items: elements }, end: index + 1, complete: true };
     if (ch === ',' || /\s/.test(ch)) {
       index += 1;
       continue;
@@ -313,7 +366,7 @@ function parseFlowMapping(text, start) {
         index = parsed.end > index ? parsed.end : index + 1;
       }
     }
-    entries.push({ key: key.node.text, value: childNode });
+    entries.push({ key: key.node.text, keyValid: key.node.valid, value: childNode });
   }
   return { node: { type: 'map', entries }, end: index, complete: false };
 }

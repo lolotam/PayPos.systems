@@ -15,7 +15,6 @@ function config(overrides = {}) {
     runnerOs: 'Linux',
     owner: '100/1/ios/staging',
     owners: ['100/1/ios/staging'],
-    run: '100/1',
     slots: 2,
     timeoutMinutes: 45,
     leaseMinutes: 120,

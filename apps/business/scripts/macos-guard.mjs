@@ -73,7 +73,6 @@ function evaluateAllowance(config, { slots, jobs, now, owners }) {
       leaseMinutes: config.leaseMinutes,
       now,
       owners,
-      run: config.run,
     });
   } catch (error) {
     return {
@@ -301,7 +300,6 @@ export function configFromEnv(env) {
     runnerOs: env.RUNNER_OS ?? '',
     owner: ownerKey({ runId, runAttempt, jobKey, flavour: firstFlavour }),
     owners: flavours.map((flavour) => ownerKey({ runId, runAttempt, jobKey, flavour })),
-    run: `${runId}/${runAttempt}`,
     slots: numberFromEnv(env.MACOS_GUARD_SLOTS, DEFAULT_SLOTS),
     timeoutMinutes: numberFromEnv(env.MACOS_GUARD_JOB_TIMEOUT_MINUTES, DEFAULT_TIMEOUT_MINUTES),
     leaseMinutes: numberFromEnv(env.MACOS_GUARD_LEASE_MINUTES, DEFAULT_LEASE_MINUTES),
