@@ -277,25 +277,51 @@ it('P2-2: refuses request with FEATURE_DISABLED and refuses READY collect with F
   }
 });
 
-it('the export transport binding keeps the general transport shutdown hooks, so the queue closes on stop', async () => {
-  const calls: string[] = [];
-  const base = {
-    rendererAlive: async () => true,
-    queue: async () => undefined,
-    markFailed: async () => false,
-    close: async () => {
-      calls.push('close');
-    },
-    onModuleDestroy: async () => {
-      calls.push('onModuleDestroy');
-    },
-  };
+it('calls a class-backed export transport and its shutdown hooks on the original instance', async () => {
+  class Transport {
+    #calls: string[] = [];
+
+    get calls(): readonly string[] {
+      return this.#calls;
+    }
+
+    async rendererAlive() {
+      this.#calls.push('rendererAlive');
+      return true;
+    }
+
+    async queue() {
+      this.#calls.push('queue');
+    }
+
+    async markFailed() {
+      this.#calls.push('markFailed');
+      return false;
+    }
+
+    async close() {
+      this.#calls.push('close');
+    }
+
+    async onModuleDestroy() {
+      this.#calls.push('onModuleDestroy');
+    }
+  }
+
+  const base = new Transport();
   const bound = bindStatementExportTransport(base);
   // الخطافان لازم يفضلوا نفس عمليات النقل العام على النقل المربوط، عشان Nest ينادي `onModuleDestroy`
   // على المزوّد المسجّل بـ `useValue` ويقفل طابور BullMQ واتصاله وقت إيقاف التطبيق (مراجعة #1430).
-  expect(bound.close).toBe(base.close);
-  expect(bound.onModuleDestroy).toBe(base.onModuleDestroy);
+  expect(await bound.rendererAlive()).toBe(true);
+  await bound.queue({
+    companyId: 'company',
+    renderId: 'render',
+    kind: bound.kind,
+    requestedBy: 'requester',
+    filename: 'statement.xlsx',
+  });
+  expect(await bound.markFailed('company', 'render')).toBe(false);
   await bound.close?.();
   await bound.onModuleDestroy?.();
-  expect(calls).toEqual(['close', 'onModuleDestroy']);
+  expect(base.calls).toEqual(['rendererAlive', 'queue', 'markFailed', 'close', 'onModuleDestroy']);
 });

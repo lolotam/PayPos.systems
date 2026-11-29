@@ -103,7 +103,7 @@ export function createStatementExportTransactions(
  * (نوع الـ bytes مش بيحتاج Chromium). القيم دي قيم تشغيل من `@pospay/contracts`، وPP-288 بيقول إن قيم
  * التشغيل تعيش في `http/` أو `persistence/`، فالمزوّد بيسمّي الربط بس من غير ما يستورد قيم.
  *
- * الربط بيحافظ على كل خصائص النقل العام كما هي وبيضيف نوع المستند وسياسته بس. ده شرط لخطافي الإغلاق:
+ * الربط بيثبّت دوال النقل على الـ instance الأصلي، حتى لو الدوال متعرّفة على الـ prototype. ده شرط لخطافي الإغلاق:
  * `close` و`onModuleDestroy` لازم يفضلوا موجودين على النقل المربوط، عشان Nest ينادي `onModuleDestroy` على
  * المزوّد المسجّل بـ `useValue` ويقفل طابور BullMQ واتصاله وقت إيقاف التطبيق.
  *
@@ -114,9 +114,15 @@ export function bindStatementExportTransport(
   base: StatementExportTransportBase,
 ): StatementExportTransport & StatementExportTransportLifecycle {
   return {
-    ...base,
     kind: COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND,
     needsRenderer: documentKindNeedsRenderer(COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND),
+    rendererAlive: base.rendererAlive.bind(base),
+    queue: base.queue.bind(base),
+    markFailed: base.markFailed.bind(base),
+    ...(base.close === undefined ? {} : { close: base.close.bind(base) }),
+    ...(base.onModuleDestroy === undefined
+      ? {}
+      : { onModuleDestroy: base.onModuleDestroy.bind(base) }),
   };
 }
 
