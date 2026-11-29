@@ -28,6 +28,8 @@ let invitationId: string;
 let ownerCookie: string;
 
 const now = new Date('2026-11-27T10:00:00.000Z');
+const INVITATION_VALIDITY_MS = 48 * 60 * 60 * 1000;
+const AFTER_INVITATION_VALIDITY = new Date(now.getTime() + INVITATION_VALIDITY_MS + 1);
 
 beforeAll(async () => {
   h = await startHarness({
@@ -126,18 +128,15 @@ it(
       (recipient) => recipient.email === onboardingPlaceholderEmail(MEMBER_EMAIL, key),
     );
     expect(invitee).toBeDefined();
-    const unsealed = unsealOnboardingEmailEnvelope(
-      key,
-      invitee?.safe_parameters ?? [],
-      {
-        companyId: company,
-        operationId: invitationId,
-        templateKey: MEMBER_INVITATION_KEY,
-        templateRevision: 1,
-        placeholderEmail: invitee?.email ?? '',
-      },
-      new Date(),
-    );
+    const invitationParameters = invitee?.safe_parameters ?? [];
+    const invitationAad = {
+      companyId: company,
+      operationId: invitationId,
+      templateKey: MEMBER_INVITATION_KEY,
+      templateRevision: 1,
+      placeholderEmail: invitee?.email ?? '',
+    };
+    const unsealed = unsealOnboardingEmailEnvelope(key, invitationParameters, invitationAad, now);
     expect(unsealed).toMatchObject({
       kind: 'member_invitation',
       email: MEMBER_EMAIL,
@@ -146,6 +145,13 @@ it(
       invitationId,
     });
     expect(String((unsealed as { link?: string } | null)?.link)).toContain('/reset-password/');
+    const unsealedAfterValidity = unsealOnboardingEmailEnvelope(
+      key,
+      invitationParameters,
+      invitationAad,
+      AFTER_INVITATION_VALIDITY,
+    );
+    expect(unsealedAfterValidity).toBeNull();
     const res = await h.send('POST', `/v1/memberships/invitations/${invitationId}/link`, {
       cookie: ownerCookie,
       company,
