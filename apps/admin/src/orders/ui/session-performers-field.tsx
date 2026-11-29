@@ -5,19 +5,19 @@ import { useState } from 'react';
 import { useFieldArray, useFormContext, useWatch } from 'react-hook-form';
 import { envelopeMessage } from '@/shared/api/api-error';
 import { useLocale } from '@/shared/locale/locale-context';
-import { useSessionPerformers, useSessionPerformerFacts } from '../api/use-session-performers';
+import { useSessionPerformers, useSessionPerformerFacts, type SessionPerformerAnchor } from '../api/use-session-performers';
 import type { SessionServiceScope } from '../api/use-session-services';
 import type { SessionDraftForm } from '../model/session-drafts';
 import { SessionPerformerRow } from './session-performer-row';
 
-export function SessionPerformersField({ scope, index, occurredAt, disabled = false }: {
-  scope: SessionServiceScope; index: number; occurredAt?: string | undefined; disabled?: boolean;
+export function SessionPerformersField({ scope, index, occurredAt, anchor, disabled = false }: {
+  scope: SessionServiceScope; index: number; occurredAt?: string | undefined; anchor?: SessionPerformerAnchor | undefined; disabled?: boolean;
 }) {
   const locale = useLocale(), [search, setSearch] = useState('');
   const { control, setValue, clearErrors, formState: { errors } } = useFormContext<SessionDraftForm>();
   const line = useWatch({ control, name: `lines.${index}` });
   const path = `lines.${index}.performers` as const, { fields, append, remove } = useFieldArray({ control, name: path });
-  const query = useSessionPerformers(scope, occurredAt, search, !disabled);
+  const query = useSessionPerformers(scope, occurredAt, search, !disabled, anchor);
   const items = query.data?.pages.flatMap((page) => page.items) ?? [], id = `${line.local_id}-performer-search`;
   const missing = line.performers.some((row) => row.employee_id && !items.some((item) => item.id === row.employee_id)
     && (row.facts_key !== query.factsKey || row.selection?.id !== row.employee_id));
