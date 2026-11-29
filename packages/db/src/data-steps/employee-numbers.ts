@@ -128,7 +128,12 @@ type PlanResult =
  * من المتتبَّع فوراً، والصف اللي اتحسم من معاملة تانية بيخرج لما الدليل على قاعدة البيانات يثبته. فالذاكرة
  * ما بتكبرش مع كل موظف في الشركة، والعدّاد بيفضل مضبوطاً: الصف اللي اتقري مرتين بيتحسب مرة واحدة. والسقف
  * ضعف حجم الدفعة، فتزاحم محدود يعدّي والدفعة اللي مالها مكان بتوقّف الخطوة برفض قابل لإعادة التشغيل قبل
- * أي كتابة تانية.
+ * أي كتابة تانية. وعند السقف بنعيد فحص الصفوف المتتبَّعة غير الموجودة في المرشّحين الحاليين، فصف اتحسم
+ * من معاملة تانية بعد آخر بتر ما بيسببش رفضاً كاذباً.
+ *
+ * والدفعة اللي ما اتطبقتش لأن صفوفها سبق ترقيمها من معاملة تانية بتُعاد جدولتها على أساس التقدّم
+ * الحقيقي: لو الشركة فضلت فيها صفوف بلا رقم بتخلص المعاملة (فبتتبت الأقفال) وتكمّل في دفعة تانية، ولو
+ * مفيش صف اتحسم فالخطوة بتتوقف برفض قابل لإعادة التشغيل بدل ما تكرر للأبد.
  *
  * @param owner اتصال الترحيل لاكتشاف معرفات الشركات فقط
  * @param app واجهة التطبيق المقيدة بعزل الشركات
@@ -170,14 +175,15 @@ export async function assignEmployeeNumbers(
  * العدّاد فما فوق، ثم يخطّط الدفعة ويطبّقها. تصادم المفتاح الفريد يعود إلى savepoint ويعيد قراءة الصفوف
  * والأرقام.
  *
- * ترتيب الأقفال (TD-4): صف العدّاد أولاً، ثم صف الموظف المرشّح. أي مسار آخر يأخذ العدّاد قبل صفوف الموظفين،
- * والعكس ممنوع.
+ * ترتيب الأقفال (TD-4): صف العدّاد أولاً، ثم صفوف الموظفين المرشّحة بالترتيب الثابت للترقيم. أي مسار
+ * تاني يأخذ العدّاد قبل صفوف الموظفين، والعكس ممنوع.
  *
  * ترتيب الجمل (دقة العدّ): البتر قبل قراءة المرشّحين. المعاملة في READ COMMITTED، فكل جملة بتشوف لقطة
  * مستقلة: لو القراءة جت قبل البتر، جملة تانية تقدر ترقّم صفاً متتبَّعاً بين الجملتين، فيشيله البتر من
  * المتتبَّع ويبان «جديد» في الجولة دي فيُحسب مرتين. البتر قبل القراءة بيسكر النافذة: الصف اللي بيطلع من
  * المتتبَّع بقى نهائي (رقمه اتكتب أو الصف اتمسح)، والصف النهائي ما بيرجعش بلا رقم أبداً — الكتابة
- * المدعومة ما بتمسحش رقماً ولا بترجع صفاً محذوفاً — فما فيش صف بيتقرا مرتين.
+ * المدعومة ما بتمسحش رقماً ولا بترجع صفاً محذوفاً — فما فيش صف بيتقرا مرتين. ولأن البتر بييجي قبل
+ * القراءة، المرشّحون المقروءين بيبقوا محميّين في المتتبَّع حتى إعادة الفحص اللي بيعملها حد السقف.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
@@ -209,9 +215,16 @@ async function numberOneBatch(
     if (rows.length === 0) return { read, assigned: 0, exhausted: 0, done: true };
     const fresh = rows.filter((row) => !tracked.has(row.id));
     if (tracked.size + fresh.length > maxTracked) {
-      // المتتبَّع ملّ والصفوف الجديدة ما بتدخلش: العدّ الدقيق بقى مستحيل من غير ما نخسر صف ولا نعدّه مرتين،
-      // فالخطوة بتتوقف قبل أي كتابة في الدفعة دي وتبقى قابلة لإعادة التشغيل.
-      throw new EmployeeNumbersBatchAbandonedError();
+      // السقف هيتعدّى. قبل الرفض بنعيد فحص الصفوف المتتبَّعة غير الموجودة في المرشّحين الحاليين: يكون
+      // الصف اتحسم من معاملة تانية بعد البتر، فالمتتبَّع بيكون عدّه أكبر من الحقيقة. المرشّحون
+      // الحاليون محميّين من الفحص ده: لو اتشالوا من المتتبّع بعد قراءتهم، يبقوا «جدد» في الجولة الجاية
+      // ويتحسبوا مرتين.
+      await pruneTrackedExcept(tx, companyId, tracked, new Set(rows.map((row) => row.id)));
+      if (tracked.size + fresh.length > maxTracked) {
+        // المتتبَّع ملّ والصفوف الجديدة ما بتدخلش: العدّ الدقيق بقى مستحيل من غير ما نخسر صف ولا نعدّه
+        // مرتين، فالخطوة بتتوقف قبل أي كتابة في الدفعة دي وتبقى قابلة لإعادة التشغيل.
+        throw new EmployeeNumbersBatchAbandonedError();
+      }
     }
     for (const row of fresh) {
       tracked.add(row.id);
@@ -233,13 +246,47 @@ async function numberOneBatch(
     attempt += 1;
     if (attempt >= MAX_BATCH_ATTEMPTS) {
       if (outcome.kind === 'conflict') throw outcome.error;
-      throw new EmployeeNumbersBatchAbandonedError();
+      const skipped = await finishSkippedBatch(tx, companyId, rows, batchSize);
+      return { read, assigned: 0, exhausted: 0, done: skipped === 'done' };
     }
   }
 }
 
+/** نتيجة إنهاء دفعة متخطّاة: الشركة خلصت، ولا فضل شغل يكمل في دفعة تانية. */
+type SkippedOutcome = 'done' | 'continue';
+
 /**
- * يحاول الدفعة مرة واحدة: يخطّطها، ويمسك صف الموظف المرشّح لو بدى إن النطاق امتلأ، ثم يطبّقها.
+ * ينهي دفعة اتخطّت فيها صفوف سبق ترقيمها من معاملة تانية: بيقيس التقدّم الحقيقي، وبيعيد الجدولة لو
+ * فضل صفوف بلا رقم، ويفضّي المعاملة عشان الأقفال تتبعت بين المعاملات.
+ *
+ * التخطّي معناه إن صف من المرشّحين اترقم أو اتمسح من معاملة تانية، فده تقدّم حقيقي على الشغل الباقي.
+ * لو مفيش أي تقدّم (المرشّحون كلهم لسه بلا رقم) فالتكرار مش هيربح حاجة، فالخطوة بتتوقف برفض قابل
+ * لإعادة التشغيل بدل ما تفضل تكرر للأبد. ولو الشركة اترقّمت كلها، الدفعة خلصت.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @param rows مرشّحو المحاولة الأخيرة
+ * @param batchSize أقصى عدد صفوف
+ * @returns هل الشركة خلصت
+ */
+async function finishSkippedBatch(
+  tx: Tx,
+  companyId: string,
+  rows: readonly { id: string }[],
+  batchSize: number,
+): Promise<SkippedOutcome> {
+  const pending = await countPendingCandidates(tx, companyId, rows);
+  if (pending === rows.length) {
+    throw new EmployeeNumbersBatchAbandonedError();
+  }
+  const remaining = await readNullBatch(tx, companyId, batchSize);
+  if (remaining.length === 0) return 'done';
+  // المعاملة دي بتخلص فبتتبت أقفال صف العدّاد وصفوف الموظفين، والدفعة الجاية بتكمّل الباقي.
+  return 'continue';
+}
+
+/**
+ * يحاول الدفعة مرة واحدة: يخطّطها، ويقفل صفوف المرشّحين لو ما اتسعش النطاق، ثم يطبّقها.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
@@ -261,8 +308,9 @@ async function attemptBatch(
 }
 
 /**
- * يخطّط أرقام الدفعة: أول رقم حر عند العدّاد أو بعده. ولو النطاق بدا ممتلئاً، بيقفل الصف المرشّح وبيعيد
- * قراءة الإشغال تحت القفل، لأن رقماً ممكن يكون اتحرّر بين القراءة والقرار.
+ * يخطّط أرقام الدفعة: أول رقم حر عند العدّاد أو بعده. ولو الخطة ناقصة (أو فاضية)، بيقفل صفوف
+ * المرشّحين اللي لسه بلا رقم بالترتيب الثابت للترقيم وبيعيد قراءة الإشغال تحت القفل، لأن رقماً ممكن
+ * يكون اتحرّر بين القراءة والقرار.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
@@ -277,11 +325,14 @@ async function planBatch(
   counter: number,
 ): Promise<PlanResult> {
   const plan = planAssignments(rows, counter, await readUsed(tx, companyId, counter));
-  if (plan.assignments.length > 0) return { kind: 'plan', assignments: plan.assignments };
-  const candidate = rows[0];
-  if (candidate === undefined) return { kind: 'exhausted', exhausted: 0 };
-  if (!(await lockCandidate(tx, companyId, candidate.id))) return { kind: 'resolved' };
-  const fresh = planAssignments(rows, counter, await readUsed(tx, companyId, counter));
+  if (plan.assignments.length === rows.length)
+    return { kind: 'plan', assignments: plan.assignments };
+  // الخطة ناقصة: النطاق ما اتسعش لكل المرشّحين. نقفل المرشّحين اللي لسه بلا رقم (صف العدّاد متقفل قبلهم
+  // حسب TD-4) وبنعيد قراءة الإشغال تحت القفل، فالصف اللي اتحرّر رقمه بين القراءة والقرار بيرجع في
+  // الخطة الجديدة.
+  const locked = await lockCandidates(tx, companyId, rows);
+  if (locked.length === 0) return { kind: 'resolved' };
+  const fresh = planAssignments(locked, counter, await readUsed(tx, companyId, counter));
   if (fresh.assignments.length === 0) return { kind: 'exhausted', exhausted: fresh.exhausted };
   return { kind: 'plan', assignments: fresh.assignments };
 }
@@ -300,17 +351,49 @@ async function planBatch(
  * @param tracked الصفوف المتتبَّعة
  */
 async function pruneResolved(tx: Tx, companyId: string, tracked: Set<string>): Promise<void> {
+  await pruneTrackedExcept(tx, companyId, tracked, new Set());
+}
+
+/**
+ * يثبت داخل الشركة أي صف من الصفوف المتتبَّعة غير المحميّين اتحسم: بقى له رقم أو الصف اتمسح.
+ *
+ * الصفوف المحميّة (المرشّحون المقروءين في الجولة دي) ما بيتفحصوش: لو اتشالوا من المتتبّع بعد قراءتهم،
+ * يبقوا «جدد» في الجولة الجاية ويتحسبوا مرتين. بسقف المتتبَّع المضمون، الاستعلام بمعامل واحد (JSON) مش
+ * بمعامل لكل صف.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @param tracked الصفوف المتتبَّعة
+ * @param protectedIds الصفوف اللي ما تتلمسش في الفحص ده
+ */
+async function pruneTrackedExcept(
+  tx: Tx,
+  companyId: string,
+  tracked: Set<string>,
+  protectedIds: ReadonlySet<string>,
+): Promise<void> {
   if (tracked.size === 0) return;
-  const ids = [...tracked];
-  const payload = JSON.stringify(ids.map((id) => ({ id })));
+  const ids = [...tracked].filter((id) => !protectedIds.has(id));
+  if (ids.length === 0) return;
   const pending = await tx.execute<{ id: string }>(sql`
     SELECT e.id FROM employees e
-    JOIN jsonb_to_recordset(${payload}::jsonb) AS v(id uuid) ON e.id = v.id
+    JOIN jsonb_to_recordset(${candidatePayload(ids)}::jsonb) AS v(id uuid, ord integer) ON e.id = v.id
     WHERE e.company_id = ${companyId} AND e.employee_number IS NULL`);
   const stillPending = new Set(pending.map((row) => row.id));
   for (const id of ids) {
     if (!stillPending.has(id)) tracked.delete(id);
   }
+}
+
+/**
+ * يبني حمولة JSON واحدة بمعامل واحد: معرّفات الصفوف بترتيبها. كل استعلام عن صفوف بمعرّفاتها بياخد
+ * الحمولة دي كـ recordset، فعدد المعاملات يفضل واحد مهما كان عدد الصفوف.
+ *
+ * @param ids معرّفات الصفوف بالترتيب
+ * @returns الحمولة
+ */
+function candidatePayload(ids: readonly string[]): string {
+  return JSON.stringify(ids.map((id, index) => ({ id, ord: index })));
 }
 
 /**
@@ -328,20 +411,54 @@ async function lockCounter(tx: Tx, companyId: string): Promise<number | null> {
 }
 
 /**
- * يقفل صف الموظف المرشّح لو كان ما زال بلا رقم، فيثبت أن الامتلاء محسوب على صف حقيقي. القفل يمنع أي
- * كتابة تانية عليه حتى نهاية المعاملة.
+ * يقفل صفوف المرشّحين اللي لسه بلا رقم، بالترتيب الثابت للترقيم (تاريخ التعيين ثم وقت الإنشاء ثم
+ * المعرّف)، فتبقى قراءة الإشغال تحت القفل صالحة: رقم اتحرّر بين القراءة والقرار ما يفلتش.
+ *
+ * ترتيب الأقفال (TD-4): صف العدّاد متقفل قبل صفوف الموظفين، والصفوف نفسها بالترتيب ده فمفيش طريقين
+ * معاكسين. القفل يمنع أي كتابة تانية على الصفوف دي حتى نهاية المعاملة.
+ *
+ * الاستعلام بمعامل واحد (JSON) مش بمعامل لكل صف، عشان عدد المرشّحين مضمون بحجم الدفعة.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
- * @param employeeId معرّف الصف المرشّح
- * @returns true إذا كان الصف ما زال بلا رقم
+ * @param rows المرشّحين بالترتيب
+ * @returns المرشّحون اللي اتقفلوا وما زالوا بلا رقم، بنفس ترتيب المرشّحين
  */
-async function lockCandidate(tx: Tx, companyId: string, employeeId: string): Promise<boolean> {
+async function lockCandidates(
+  tx: Tx,
+  companyId: string,
+  rows: readonly { id: string }[],
+): Promise<readonly { id: string }[]> {
+  if (rows.length === 0) return [];
   const locked = await tx.execute<{ id: string }>(sql`
-    SELECT id FROM employees
-    WHERE company_id = ${companyId} AND id = ${employeeId} AND employee_number IS NULL
-    FOR NO KEY UPDATE`);
-  return locked.length > 0;
+    SELECT e.id FROM employees e
+    JOIN jsonb_to_recordset(${candidatePayload(rows.map((row) => row.id))}::jsonb) AS v(id uuid, ord integer) ON e.id = v.id
+    WHERE e.company_id = ${companyId} AND e.employee_number IS NULL
+    ORDER BY v.ord
+    FOR NO KEY UPDATE OF e`);
+  const lockedIds = new Set(locked.map((row) => row.id));
+  return rows.filter((row) => lockedIds.has(row.id));
+}
+
+/**
+ * يعدّ مرشّحين لسه بلا رقم: الفرق بين عدد المرشّحين وعدد اللي اتحسموا هو التقدّم الحقيقي.
+ *
+ * @param tx معاملة الشركة
+ * @param companyId الشركة الجارية
+ * @param rows المرشّحون
+ * @returns عدد المرشّحين اللي ما زالوا بلا رقم
+ */
+async function countPendingCandidates(
+  tx: Tx,
+  companyId: string,
+  rows: readonly { id: string }[],
+): Promise<number> {
+  if (rows.length === 0) return 0;
+  const pending = await tx.execute<{ id: string }>(sql`
+    SELECT e.id FROM employees e
+    JOIN jsonb_to_recordset(${candidatePayload(rows.map((row) => row.id))}::jsonb) AS v(id uuid, ord integer) ON e.id = v.id
+    WHERE e.company_id = ${companyId} AND e.employee_number IS NULL`);
+  return pending.length;
 }
 
 /**

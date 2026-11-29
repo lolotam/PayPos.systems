@@ -7,6 +7,7 @@ import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { seedTwoTenants, TENANT } from '../../test/tenancy-fixtures.ts';
 import { createTestDatabase, type TestDatabase } from '../../test/test-database.ts';
 import { createDatabase, type Database } from '../client.ts';
+import { sanitizedStepError } from '../data-steps/index.ts';
 import {
   assignEmployeeNumbers,
   EmployeeNumbersBatchAbandonedError,
@@ -15,25 +16,24 @@ import {
 } from '../data-steps/employee-numbers.ts';
 import {
   displaceFirstBatch,
+  employeeNumbers,
   type EmployeeNumbersHarness,
+  type EmployeeSeed,
+  insertEmployee,
+  resetEmployeeNumberFixture,
   runAgainstBlockedWindow,
   runAgainstDisplacingWriter,
   runAgainstHeldLock,
+  runBoundedRefusal,
+  runLastTwoNumbersInRange,
+  sequenceCounter,
+  suspendEmployeeNumberContract,
 } from './employee-numbers.harness.ts';
 
 const { A, B } = TENANT;
 type Tenant = typeof A | typeof B;
 type Tx = Parameters<Parameters<Database['withTenant']>[1]>[0];
-let testDb: TestDatabase, owner: postgres.Sql, app: Database;
-let harness: EmployeeNumbersHarness;
-
-interface Seed {
-  readonly name: string;
-  readonly hire: string;
-  readonly created?: string;
-  readonly deleted?: boolean;
-  readonly number?: number;
-}
+let testDb: TestDatabase, owner: postgres.Sql, app: Database, harness: EmployeeNumbersHarness;
 
 beforeAll(async () => {
   testDb = await createTestDatabase();
@@ -43,10 +43,7 @@ beforeAll(async () => {
   harness = { testDb, owner, app };
 });
 beforeEach(async () => {
-  await owner`DELETE FROM employee_number_sequences`;
-  await owner`DELETE FROM attendance_states`;
-  await owner`DELETE FROM employees`;
-  await restoreEmployeeNumberContract();
+  await resetEmployeeNumberFixture(owner);
 });
 afterAll(async () => {
   await app?.close();
@@ -54,37 +51,9 @@ afterAll(async () => {
   await testDb?.drop();
 });
 
-async function suspendEmployeeNumberContract(): Promise<void> {
-  await owner`ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_employee_number_present`;
-  await owner`ALTER TABLE employees ALTER COLUMN employee_number DROP NOT NULL`;
-}
-
-async function restoreEmployeeNumberContract(): Promise<void> {
-  await owner`ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_employee_number_present`;
-  await owner`ALTER TABLE employees ADD CONSTRAINT employees_employee_number_present CHECK (employee_number IS NOT NULL) NOT VALID`;
-  await owner`ALTER TABLE employees VALIDATE CONSTRAINT employees_employee_number_present`;
-  await owner`ALTER TABLE employees ALTER COLUMN employee_number SET NOT NULL`;
-}
-
-async function insert(tenant: Tenant, seed: Seed): Promise<string> {
-  const id = systemUuidV7().newId();
-  if (seed.number === undefined) await suspendEmployeeNumberContract();
-  await owner`INSERT INTO employees(company_id,id,business_id,primary_branch_id,name_en,name_en_key,role_code,hire_date,created_at,deleted_at,employee_number)
-    VALUES (${tenant.company},${id},${tenant.business},${tenant.branch},${seed.name},${employeeNameMatchKey(seed.name)},'staff',${seed.hire},${seed.created ?? '2026-01-01T00:00:00Z'},${seed.deleted === true ? '2026-09-01T00:00:00Z' : null},${seed.number ?? null})`;
-  return id;
-}
-
-async function numbers(tenant: Tenant): Promise<Record<string, number | null>> {
-  const rows = await owner<{ name_en: string; employee_number: number | null }[]>`
-    SELECT name_en, employee_number FROM employees WHERE company_id = ${tenant.company}`;
-  return Object.fromEntries(rows.map((row) => [row.name_en, row.employee_number]));
-}
-
-async function counter(tenant: Tenant): Promise<number | undefined> {
-  const [row] = await owner<{ next_number: number }[]>`
-    SELECT next_number FROM employee_number_sequences WHERE company_id = ${tenant.company}`;
-  return row?.next_number;
-}
+const insert = (tenant: Tenant, seed: EmployeeSeed) => insertEmployee(owner, tenant, seed);
+const numbers = (tenant: Tenant) => employeeNumbers(owner, tenant);
+const counter = (tenant: Tenant) => sequenceCounter(owner, tenant);
 
 it('EN-01 numbers by hire date, then creation time, deleted included, and starts the counter after the last', async () => {
   await insert(A, { name: 'Reem', hire: '2026-10-01' });
@@ -197,8 +166,18 @@ it('a number freed between the occupancy read and the exhaustion decision is use
   expect(await counter(A)).toBe(1000000);
 });
 
+it('two candidates take the last two numbers in the range when the lower one is freed while the backfill waits on the candidate lock', async () => {
+  // العدّاد عند 999998 فآخر رقمين في النطاق هما 999998 و999999، وال-plan الأول بيغطي مرشّح واحد بس.
+  // الخطة الناقصة بتقفل المرشّحين، والرقم الأقل بيتحرّر في نفس اللحظة دي، فالمفروض الاتنين ياخدوا
+  // الرقمين بالترتيب والعدّاد يوصل 1000000.
+  const counts = await runLastTwoNumbersInRange(harness);
+  expect(counts).toMatchObject({ read: 2, assigned: 2, exhausted: 0 });
+  expect(await numbers(A)).toEqual({ Occupier: 500, First: 999998, Second: 999999 });
+  expect(await counter(A)).toBe(1000000);
+});
+
 it('a still-NULL row that leaves the top-N stays tracked, comes back, and is counted once', async () => {
-  await suspendEmployeeNumberContract();
+  await suspendEmployeeNumberContract(owner);
   await insert(A, { name: 'First', hire: '2025-01-01' });
   await insert(A, { name: 'Second', hire: '2025-02-01' });
   const counts = await runAgainstHeldLock(
@@ -221,7 +200,7 @@ it('a still-NULL row that leaves the top-N stays tracked, comes back, and is cou
 });
 
 it('takes the pruning evidence before the candidate read, so a row another transaction numbers is never counted twice', async () => {
-  await suspendEmployeeNumberContract();
+  await suspendEmployeeNumberContract(owner);
   await insert(A, { name: 'First', hire: '2025-01-01' });
   await insert(A, { name: 'Second', hire: '2025-02-01' });
   const outcome = await runAgainstBlockedWindow(harness, {
@@ -260,7 +239,7 @@ it('takes the pruning evidence before the candidate read, so a row another trans
 });
 
 it('stops with a retryable refusal when the tracked rows fill the bound, before writing the affected batch', async () => {
-  await suspendEmployeeNumberContract();
+  await suspendEmployeeNumberContract(owner);
   await insert(A, { name: 'First', hire: '2025-01-01' });
   await insert(A, { name: 'Second', hire: '2025-02-01' });
   // ثلاث جولات تزاحم: كل جولة بتسيب صف واحد بلا رقم خارج أول الدفعة، فالمتتبَّع بيوصل السقف (ضعف حجم
@@ -294,6 +273,22 @@ it('stops with a retryable refusal when the tracked rows fill the bound, before 
     'Displaced 3-4': null,
   });
   expect(await counter(A)).toBe(5);
+});
+
+it('a rerun after the bounded refusal fills every NULL row, keeps the written numbers and never lowers the counter', async () => {
+  const refused = await runBoundedRefusal(harness);
+  expect(refused.error).toBeInstanceOf(EmployeeNumbersBatchAbandonedError);
+  expect(Object.values(refused.numbers).filter((value) => value === null).length).toBeGreaterThan(
+    0,
+  );
+  await assignEmployeeNumbers(owner, app);
+  const after = await numbers(A);
+  const assigned = Object.values(after).filter((value) => value !== null);
+  expect(assigned.length).toBe(Object.keys(after).length);
+  expect(new Set(assigned).size).toBe(assigned.length);
+  for (const [name, value] of Object.entries(refused.numbers))
+    if (value !== null) expect(after[name]).toBe(value);
+  expect(await counter(A)).toBeGreaterThan(refused.counter ?? 0);
 });
 
 it.each([0, -1, 1.5])('refuses a batchSize of %s without reading (#311)', async (batchSize) => {
@@ -376,6 +371,14 @@ it.each([0, 1_000_000])('the employee_number check rejects %s', async (value) =>
   );
 });
 
+it('the migration sanitiser keeps the fixed batch-abandoned refusal and still filters everything else', () => {
+  const refusal = new EmployeeNumbersBatchAbandonedError();
+  expect(sanitizedStepError('employee-numbers', refusal)).toBe(refusal);
+  expect(refusal.message).not.toMatch(/josé|ساره|\d/);
+  const filtered = sanitizedStepError('employee-numbers', new Error('boom josé'));
+  expect(filtered.message).toBe('Migration data step employee-numbers failed (sqlstate=unknown)');
+});
+
 it('employee_number_sequences is FORCE RLS: cross-tenant read, insert, update and delete all fail', async () => {
   const [flags] =
     await owner`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'employee_number_sequences'`;
@@ -426,7 +429,7 @@ it('8c-11 keeps employee_number NOT NULL and refuses a NULL insert', async () =>
 });
 
 it('8c-11 numbers pre-migration NULL rows in hire order without moving a hand number or lowering the counter', async () => {
-  await suspendEmployeeNumberContract();
+  await suspendEmployeeNumberContract(owner);
   await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},40)`;
   await insert(A, { name: 'Hand', hire: '2020-01-01', number: 50 });
   await insert(A, { name: 'Second', hire: '2025-01-01', created: '2026-02-01T00:00:00Z' });

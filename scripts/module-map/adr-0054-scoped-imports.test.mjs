@@ -90,6 +90,10 @@ const BASE_PACKAGE_RULES = {
  * ADR-0054 §4.1 منحها لملف بعينه (أنواع DTO و`Tx` في ports، و`localDate` في use-cases، وZod في queries،
  * وعقود الرد في persistence، و`TenantWrappers` في http) مش في الخط الأساس ده، فالملف التاني في نفس
  * الطبقة بيترفض.
+ *
+ * `@pospay/contracts` في طبقة use-cases نوع بس: أنواع العقد ما بيشتغلش وقت التشغيل، فأي اسم runtime
+ * (دالة أو ثابت) منها محتاج استثناء محدود بملف: الحزمة والرمز ونوع الاستيراد بالظبط. وأي اسم تاني من
+ * نفس الحزمة بيرجع لخط الأساس، فاستثناء قيمة واحدة مش بيفتح الباب لباقي الحزمة.
  */
 const LAYER_BASELINE = {
   ports: new Map([
@@ -101,7 +105,7 @@ const LAYER_BASELINE = {
     ['@pospay/domain', { typeOnly: false }],
     ['@pospay/commissions-engine', { typeOnly: false }],
     ['@pospay/commissions-posting', { typeOnly: false }],
-    ['@pospay/contracts', { typeOnly: false }],
+    ['@pospay/contracts', { typeOnly: true }],
   ]),
   queries: new Map([
     ['@pospay/db', { typeOnly: false }],
@@ -155,7 +159,24 @@ const PRE_EXISTING_FILE_ALLOWANCES = new Map([
   ['ports/statement-export.port.ts', [allow('@pospay/contracts', ['DocumentRenderState'], true)]],
   [
     'use-cases/mark-statement-paid/mark-statement-paid.usecase.ts',
-    [allow('@pospay/i18n', ['localDate'], false)],
+    [
+      allow('@pospay/i18n', ['localDate'], false),
+      allow('@pospay/contracts', ['markCommissionStatementPaidResponse'], false),
+    ],
+  ],
+  [
+    'use-cases/request-statement-export/request-statement-export.usecase.ts',
+    [
+      allow(
+        '@pospay/contracts',
+        ['COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND', 'documentKindNeedsRenderer'],
+        false,
+      ),
+    ],
+  ],
+  [
+    'use-cases/collect-statement-export/collect-statement-export.usecase.ts',
+    [allow('@pospay/contracts', ['DOCUMENT_XLSX_MIME_TYPE'], false)],
   ],
   [
     'persistence/commission-service-override-list-readers.ts',
@@ -239,6 +260,18 @@ function layerOf(file) {
 }
 
 /**
+ * the script kind of a file, read from its extension: TSX parses JSX, the rest parse as TypeScript.
+ *
+ * @param {string} filePath the file path
+ * @returns {ts.ScriptKind} the script kind
+ */
+function scriptKindOf(filePath) {
+  if (filePath.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (filePath.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  return ts.ScriptKind.TS;
+}
+
+/**
  * collects the package references of a file: an import, a re-export, an import type or a dynamic
  * form. An empty named import or an empty re-export binds nothing, and it still names its package, so
  * it is collected as a no-binding reference instead of disappearing from the count.
@@ -253,7 +286,7 @@ function collectPackageImports(filePath, sourceText) {
     sourceText,
     ts.ScriptTarget.Latest,
     true,
-    ts.ScriptKind.TS,
+    scriptKindOf(filePath),
   );
   const refs = [];
   const push = (specifier, name, isTypeOnly, isDynamic = false) => {
@@ -362,8 +395,8 @@ function checkScopedRef(file, ref, scoped, seen) {
 }
 
 /**
- * checks one reference against a file-scoped allowance: the package answers to the documented symbols
- * only, and every symbol keeps its documented type-only-ness.
+ * checks one reference against a file-scoped allowance: the symbol is listed, and it keeps its documented
+ * import kind (type-only or value).
  *
  * @param {string} file the file path
  * @param {{specifier: string, name: string, isTypeOnly: boolean, isDynamic: boolean}} ref the reference
@@ -371,11 +404,6 @@ function checkScopedRef(file, ref, scoped, seen) {
  * @returns {string[] | null} the errors, or null when the reference is allowed
  */
 function checkAllowedRef(file, ref, allowance) {
-  if (!allowance.names.has(ref.name)) {
-    return [
-      `${file}: unlisted import ${ref.name} from ${allowance.pkg} outside the ${layerOf(file)} file allowance`,
-    ];
-  }
   if (allowance.typeOnly && !ref.isTypeOnly) {
     return [`${file}: ${ref.name} from ${allowance.pkg} must be type-only in ${file}`];
   }
@@ -388,6 +416,9 @@ function checkAllowedRef(file, ref, allowance) {
 /**
  * checks the package references of a file against a baseline and, when the file has one, against its
  * file-scoped exception of ADR-0054 §4.1 or against its narrow pre-existing allowance.
+ *
+ * A file-scoped allowance names the symbols it opens, not the package: a symbol it does not name falls
+ * back to the layer baseline, so one granted value never opens the rest of the package.
  *
  * @param {string} file the file path
  * @param {string} sourceText the file content
@@ -407,7 +438,7 @@ function checkImports(file, sourceText, baseline, scoped, allowances) {
       continue;
     }
     const allowance = allowances.find((entry) => entry.pkg === ref.specifier);
-    if (allowance !== undefined) {
+    if (allowance !== undefined && allowance.names.has(ref.name)) {
       const allowanceErrors = checkAllowedRef(file, ref, allowance);
       if (allowanceErrors === null) seenAllowances.get(allowance).add(ref.name);
       else errors.push(...allowanceErrors);
@@ -416,7 +447,9 @@ function checkImports(file, sourceText, baseline, scoped, allowances) {
     const allowed = baseline.get(ref.specifier);
     if (allowed === undefined) {
       errors.push(
-        `${file}: unlisted import ${ref.name} from ${ref.specifier} outside the ${layerOf(file)} baseline`,
+        allowance !== undefined
+          ? `${file}: unlisted import ${ref.name} from ${ref.specifier} outside the ${layerOf(file)} file allowance`
+          : `${file}: unlisted import ${ref.name} from ${ref.specifier} outside the ${layerOf(file)} baseline`,
       );
       continue;
     }
@@ -469,6 +502,12 @@ export function validateLayerImports(file, sourceText, rule) {
   return checkImports(file, sourceText, LAYER_BASELINE[layerOf(file)], rule, allowances);
 }
 
+/** امتدادات المصدر اللي الفحص بيمسحها: TypeScript وTSX ووحدات TS بصيغتيهن. */
+const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts']);
+
+/** مسار اختبار: ملف اختبار أو مجلد اختبار — الفحص بيقول عن كود الطبقة مش عن اختباراتها. */
+const TEST_FILE = /\.(spec|test)\.[cm]?tsx?$/;
+
 /**
  * lists the production files of a layer: the recursive walk of the layer folder, without the specs and
  * without the test folders, because the rule is about the code of the layer and not about its tests.
@@ -485,7 +524,10 @@ export function layerFiles(layer) {
       if (entry.isDirectory()) {
         if (entry.name === '__tests__') continue;
         walk(path, relative);
-      } else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.spec.ts')) {
+      } else {
+        const extension = relative.slice(relative.lastIndexOf('.'));
+        if (!SOURCE_EXTENSIONS.has(extension)) continue;
+        if (TEST_FILE.test(relative)) continue;
         files.push(relative);
       }
     }
@@ -743,6 +785,31 @@ describe('ADR-0054 §4.1 across the applicable commissions layers', () => {
       [allow('@pospay/db', ['FirstError', 'SecondError'], false)],
     );
     assert.deepEqual(errors, [`${file}: remove stale baseline symbol SecondError from @pospay/db`]);
+  });
+
+  it('keeps a same-package value exception narrow: other contract types work, other values fail', () => {
+    const file = 'use-cases/example.usecase.ts';
+    const baseline = LAYER_BASELINE['use-cases'];
+    const allowances = [allow('@pospay/contracts', ['allowedValue'], false)];
+    const granted = "import { allowedValue, type ContractType } from '@pospay/contracts';\n";
+    assert.deepEqual(checkImports(file, granted, baseline, undefined, allowances), []);
+    const withValue = granted + "import { anotherContractValue } from '@pospay/contracts';\n";
+    assert.match(
+      checkImports(file, withValue, baseline, undefined, allowances).join('\n'),
+      /anotherContractValue from @pospay\/contracts in use-cases\/ must be type-only/,
+    );
+  });
+
+  it('requires the granted kind: a type import cannot stand in for the granted value', () => {
+    const file = 'use-cases/example.usecase.ts';
+    const errors = checkImports(
+      file,
+      "import type { allowedValue } from '@pospay/contracts';\n",
+      LAYER_BASELINE['use-cases'],
+      undefined,
+      [allow('@pospay/contracts', ['allowedValue'], false)],
+    ).join('\n');
+    assert.match(errors, /allowedValue from @pospay\/contracts must be a value import/);
   });
 
   it('requires removal of each baseline file that no longer exists', () => {

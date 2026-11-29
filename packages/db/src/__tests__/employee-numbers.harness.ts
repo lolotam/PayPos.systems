@@ -1,3 +1,5 @@
+import { employeeNameMatchKey } from '@pospay/domain';
+import { systemUuidV7 } from '@pospay/ids';
 import { sql } from 'drizzle-orm';
 import postgres from 'postgres';
 
@@ -5,7 +7,10 @@ import { TENANT } from '../../test/tenancy-fixtures.ts';
 import type { TestDatabase } from '../../test/test-database.ts';
 import type { Database } from '../client.ts';
 import type { DataStepApp } from '../data-steps/coverage.ts';
-import type { EmployeeNumbersCounts } from '../data-steps/employee-numbers.ts';
+import {
+  assignEmployeeNumbers,
+  type EmployeeNumbersCounts,
+} from '../data-steps/employee-numbers.ts';
 import type { TenantOptions, Tx } from '../with-tenant.ts';
 
 const { A } = TENANT;
@@ -15,6 +20,97 @@ const WAIT_TIMEOUT_MS = 5_000;
 
 /** الجدول اللي بتقراه خطوة الترقيم وبتتقفل عليه في نافذة القراءة. */
 const EMPLOYEES_TABLE = 'employees';
+
+/** صف موظف في fixture الاختبار: الاسم وتاريخ التعيين وخيارات الرقم. */
+export interface EmployeeSeed {
+  readonly name: string;
+  readonly hire: string;
+  readonly created?: string;
+  readonly deleted?: boolean;
+  readonly number?: number;
+}
+
+/** شركة من fixture الاختبار: A أو B. */
+export type EmployeeTenant = (typeof TENANT)[keyof typeof TENANT];
+
+/**
+ * يضيف موظف بلا رقم وظيفي：公司 العقد بيترفع مؤقتاً عشان الصف يدخل، والصفوف الباقية ما بتتأثرش.
+ *
+ * @param owner اتصال المالك
+ * @param tenant الشركة
+ * @param seed بيانات الصف
+ * @returns معرّف الصف
+ */
+export async function insertEmployee(
+  owner: postgres.Sql,
+  tenant: EmployeeTenant,
+  seed: EmployeeSeed,
+): Promise<string> {
+  const id = systemUuidV7().newId();
+  if (seed.number === undefined) await suspendEmployeeNumberContract(owner);
+  await owner`INSERT INTO employees(company_id,id,business_id,primary_branch_id,name_en,name_en_key,role_code,hire_date,created_at,deleted_at,employee_number)
+    VALUES (${tenant.company},${id},${tenant.business},${tenant.branch},${seed.name},${employeeNameMatchKey(seed.name)},'staff',${seed.hire},${seed.created ?? '2026-01-01T00:00:00Z'},${seed.deleted === true ? '2026-09-01T00:00:00Z' : null},${seed.number ?? null})`;
+  return id;
+}
+
+/**
+ * يقرأ أرقام الموظفين في الشركة بالاسم.
+ *
+ * @param owner اتصال المالك
+ * @param tenant الشركة
+ * @returns الرقم الوظيفي لكل موظف
+ */
+export async function employeeNumbers(
+  owner: postgres.Sql,
+  tenant: EmployeeTenant,
+): Promise<Record<string, number | null>> {
+  const rows = await owner<{ name_en: string; employee_number: number | null }[]>`
+    SELECT name_en, employee_number FROM employees WHERE company_id = ${tenant.company}`;
+  return Object.fromEntries(rows.map((row) => [row.name_en, row.employee_number]));
+}
+
+/**
+ * يقرأ عدّاد الأرقام في الشركة.
+ *
+ * @param owner اتصال المالك
+ * @param tenant الشركة
+ * @returns العدّاد المخزّن، أو undefined إذا مفيش صف
+ */
+export async function sequenceCounter(
+  owner: postgres.Sql,
+  tenant: EmployeeTenant,
+): Promise<number | undefined> {
+  const [row] = await owner<{ next_number: number }[]>`
+    SELECT next_number FROM employee_number_sequences WHERE company_id = ${tenant.company}`;
+  return row?.next_number;
+}
+
+/** يرفع شرط «الرقم موجود» وعقد NOT NULL مؤقتاً، عشان صف بلا رقم يدخل. */
+export async function suspendEmployeeNumberContract(owner: postgres.Sql): Promise<void> {
+  await owner`ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_employee_number_present`;
+  await owner`ALTER TABLE employees ALTER COLUMN employee_number DROP NOT NULL`;
+}
+
+/** يرجّع شرط «الرقم موجود» وعقد NOT NULL بعد الاختبار. */
+async function restoreEmployeeNumberContract(owner: postgres.Sql): Promise<void> {
+  await owner`ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_employee_number_present`;
+  await owner`ALTER TABLE employees ADD CONSTRAINT employees_employee_number_present CHECK (employee_number IS NOT NULL) NOT VALID`;
+  await owner`ALTER TABLE employees VALIDATE CONSTRAINT employees_employee_number_present`;
+  await owner`ALTER TABLE employees ALTER COLUMN employee_number SET NOT NULL`;
+}
+
+/**
+ * يصفّر فيxture خطوة الترقيم بين الاختبارات: العدّاد وحالات الحضور وصفوف الموظفين، ويرجّع شرط «الرقم
+ * موجود» اللي الاختبار بيرفعه عشان يضيف صف بلا رقم.
+ *
+ * @param owner اتصال المالك
+ */
+export async function resetEmployeeNumberFixture(owner: postgres.Sql): Promise<void> {
+  await owner`DELETE FROM employee_number_sequences`;
+  await owner`DELETE FROM attendance_states`;
+  await owner`DELETE FROM employees`;
+  await restoreEmployeeNumberContract(owner);
+}
 
 /** كل ما الـ harness محتاجه من ملف الاختبار: داتابيز الاختبار والاتصالان. */
 export interface EmployeeNumbersHarness {
@@ -394,4 +490,66 @@ export async function displaceFirstBatch(
            'Displaced ' || ${round} || '-' || g, 'displaced-' || ${round} || '-' || g, 'staff',
            ('2024-0' || ${month} || '-0' || g)::date, '2026-01-01T00:00:00Z', null, null
     FROM generate_series(1, 4) AS g`;
+}
+
+/**
+ * سيناريو آخر رقمين في النطاق: مرشّحان بلا رقم، والعدّاد عند 999998، فآخر رقمين في النطاق هما 999998
+ * و999999. الرقم الأقل (999998) مشغول في الأول، ومعتقل في اللحظة اللي الـ backfill بيقفل فيها صف
+ * المرشّح، فالمفروض الاتنين ياخدوا الرقمين بالترتيب والعدّاد يوصل 1000000.
+ *
+ * @param harness داتابيز الاختبار والاتصالان
+ * @returns عدّادات الـ backfill
+ */
+export async function runLastTwoNumbersInRange(
+  harness: EmployeeNumbersHarness,
+): Promise<EmployeeNumbersCounts> {
+  const { app, owner } = harness;
+  await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},999998)`;
+  await insertEmployee(owner, A, { name: 'Occupier', hire: '2024-01-01', number: 999998 });
+  await insertEmployee(owner, A, { name: 'First', hire: '2025-01-01' });
+  await insertEmployee(owner, A, { name: 'Second', hire: '2025-02-01' });
+  return await runAgainstHeldLock(
+    harness,
+    async (tx) =>
+      tx`SELECT id FROM employees WHERE company_id = ${A.company} AND name_en = 'Second' FOR UPDATE`,
+    () => assignEmployeeNumbers(owner, app),
+    () =>
+      owner`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'Occupier'`,
+  );
+}
+
+/** نتيجة سيناريو الرفض المحدود: أرقام الشركة والعدّاد وقت الرفض، والخطأ اللي رفض بيه الـ backfill. */
+export interface BoundedRefusalOutcome {
+  /** أرقام الشركة وقت الرفض. */
+  readonly numbers: Record<string, number | null>;
+  /** عدّاد الشركة وقت الرفض. */
+  readonly counter: number | undefined;
+  /** الخطأ اللي رفض بيه الـ backfill. */
+  readonly error: unknown;
+}
+
+/**
+ * سيناريو الرفض المحدود: كاتب منافس يزاحم كل جولة، فالمتتبَّع بيوصل السقف والخطوة بتتوقف برفض قابل
+ * لإعادة التشغيل — بعد كتابة جزئية فعلاً.
+ *
+ * @param harness داتابيز الاختبار والاتصالان
+ * @returns نتيجة المحاولة المرفوضة وحالة الشركة وقتها
+ */
+export async function runBoundedRefusal(
+  harness: EmployeeNumbersHarness,
+): Promise<BoundedRefusalOutcome> {
+  const { owner } = harness;
+  await insertEmployee(owner, A, { name: 'First', hire: '2025-01-01' });
+  await insertEmployee(owner, A, { name: 'Second', hire: '2025-02-01' });
+  const result = await runAgainstDisplacingWriter(
+    harness,
+    displaceFirstBatch,
+    (gated) => assignEmployeeNumbers(owner, gated, 2),
+    3,
+  );
+  return {
+    numbers: await employeeNumbers(owner, A),
+    counter: await sequenceCounter(owner, A),
+    error: result.ok ? undefined : result.error,
+  };
 }

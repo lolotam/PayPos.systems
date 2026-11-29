@@ -3,13 +3,21 @@ import {
   EMPLOYEE_NUMBER_MAX,
   firstFreeEmployeeNumber,
   nextEmployeeNumberCounter,
-  type EmployeeNumberBatch,
 } from '@pospay/domain';
 import { sql } from 'drizzle-orm';
 
 import type { Tx } from './with-tenant.ts';
 
 const EMPLOYEE_NUMBER_PAGE_SIZE = 256;
+
+/**
+ * نتيجة التخصيص في الذاكرة: الأرقام المسنَدة (المصفوفة مملوكة للمخصِّص ومفيش نسخة تانية منها) والعدّاد
+ * التالي بالضبط.
+ */
+interface FreeNumberAllocation {
+  readonly numbers: number[];
+  readonly nextCounter: number;
+}
 
 /**
  * رفض إسناد رقم تلقائي لأن نطاق 1…999999 امتلأ.
@@ -45,8 +53,9 @@ export async function lockEmployeeNumberCounter(tx: Tx, companyId: string): Prom
 
 /**
  * يسند أول رقم وظيفي حر عند العدّاد أو بعده، ويقفل صف العدّاد قبل أي صف موظف.
- * api والـ worker يستدعيان هذه الدالة حتى يبقى الإنشاء اليدوي واستيراد الملف على تنفيذ واحد.
- * القفل مشترك مع التعديل اليدوي؛ هذا المسار وحده يحرّك العدّاد بعد الإسناد.
+ *
+ * تستخدمه واجهة إنشاء موظف واحد، ويستخدم استيراد الملفات `assignEmployeeNumberBatch`. يشترك المساران
+ * مع التعديل اليدوي في قفل صف عدّاد الشركة حسب ترتيب TD-4.
  *
  * @param tx معاملة الشركة المفتوحة
  * @param companyId الشركة التي يُحجز رقمها
@@ -67,6 +76,9 @@ export async function assignEmployeeNumber(tx: Tx, companyId: string): Promise<n
 /**
  * يسند دفعة أرقام وظيفية متتالية في معاملة واحدة: يقفل العدّاد مرة واحدة، ويقرأ الأرقام المستخدمة في صفحات
  * مرتّبة محدودة، ويخصّص الأرقام في الذاكرة بالترتيب نفسه، ثم يحدّث العدّاد مرة واحدة.
+ *
+ * المسار الدفعي: كل الأرقام بتتخصّص من قفل واحد ومن قراءة واحدة لكل صفحة، وده مسار استيراد الملف. وهو
+ * بيشارك القفل نفسه مع المسار المفرد والتعديل اليدوي (TD-4)، فالترتيب واحد والنتائج متسلسلة.
  *
  * @param tx معاملة الشركة المفتوحة
  * @param companyId الشركة التي تُحجز أرقامها
@@ -90,7 +102,7 @@ export async function assignEmployeeNumberBatch(
     UPDATE employee_number_sequences
     SET next_number = GREATEST(next_number, ${allocation.nextCounter}), updated_at = now()
     WHERE company_id = ${companyId}`);
-  return [...allocation.numbers];
+  return allocation.numbers;
 }
 
 /**
@@ -112,7 +124,7 @@ async function allocateFreeNumbers(
   companyId: string,
   start: number,
   count: number,
-): Promise<EmployeeNumberBatch | null> {
+): Promise<FreeNumberAllocation | null> {
   const numbers: number[] = [];
   let cursor = start;
   let readFrom = start;
@@ -121,7 +133,7 @@ async function allocateFreeNumbers(
     for (const row of page) {
       const chunk = takeFreeRun(cursor, row.employee_number, count - numbers.length);
       if (chunk === null) return null;
-      numbers.push(...chunk.numbers);
+      appendNumbers(numbers, chunk.numbers);
       if (numbers.length === count) return { numbers, nextCounter: chunk.next };
       cursor = row.employee_number + 1;
     }
@@ -130,13 +142,24 @@ async function allocateFreeNumbers(
       const wanted = count - numbers.length;
       const chunk = takeFreeRun(cursor, EMPLOYEE_NUMBER_MAX + 1, wanted);
       if (chunk === null || chunk.numbers.length < wanted) return null;
-      numbers.push(...chunk.numbers);
+      appendNumbers(numbers, chunk.numbers);
       return { numbers, nextCounter: chunk.next };
     }
     const last = page[page.length - 1]?.employee_number;
     if (last === undefined) return null;
     readFrom = last + 1;
   }
+}
+
+/**
+ * يضيف أرقام جولة حرة للمخزن خطوة بخطوة: النشر (push) بمعامل واحد بيقع فوق حد V8 (نحو 125 ألف معامل)
+ * فيكسر على الجولة الكبيرة، والعدد المسنَد ممكن يوصل 999999.
+ *
+ * @param target المخزن
+ * @param chunk الأرقام المضافة
+ */
+function appendNumbers(target: number[], chunk: readonly number[]): void {
+  for (const number of chunk) target.push(number);
 }
 
 /**

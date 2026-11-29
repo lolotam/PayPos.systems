@@ -1,8 +1,15 @@
-import { assignEmployeeNumber, type TenantWrappers, type Tx } from '@pospay/db';
+import {
+  assignEmployeeNumber,
+  assignEmployeeNumberBatch,
+  EmployeeNumberExhaustedError,
+  type TenantWrappers,
+  type Tx,
+} from '@pospay/db';
 import { sql, type SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 
+import { TENANT } from '../../../../../../packages/db/test/tenancy-fixtures.ts';
 import { employeeImportFixture, type EmployeeImportFixture } from './employee-import.fixture.ts';
 import { employeeImportTransactions } from '../persistence/employee-import.transactions.ts';
 import { CommitEmployeeImport } from '../use-cases/commit-employee-import/commit-employee-import.ts';
@@ -14,6 +21,24 @@ beforeAll(async () => {
 afterAll(async () => {
   await f?.close();
 });
+
+/** الشركة التانية: فاضية، فمفيش أرقام مشغولة تكسر الجولة الحرة الطويلة. */
+const EMPTY = TENANT.B;
+
+/** عدد الأرقام في الجولة الحرة الطويلة: أكبر من حد النشر (push) في V8 (نحو 125 ألف معامل). */
+const BEYOND_SPREAD_CAP = 125_000;
+
+async function setCounterOf(companyId: string, next: number) {
+  await f.owner`INSERT INTO employee_number_sequences (company_id, next_number)
+    VALUES (${companyId}, ${next})
+    ON CONFLICT (company_id) DO UPDATE SET next_number = ${next}, updated_at = now()`;
+}
+
+async function readCounterOf(companyId: string) {
+  const [row] = await f.owner<{ next_number: number }[]>`
+    SELECT next_number FROM employee_number_sequences WHERE company_id=${companyId}`;
+  return Number(row?.next_number);
+}
 
 async function setCounter(next: number) {
   await f.owner`INSERT INTO employee_number_sequences (company_id, next_number)
@@ -238,4 +263,55 @@ it('succeeds at the exact 999999 boundary and rolls back when a gap pushes the b
   });
   expect(await numbersNamed('Gap A')).toEqual([]);
   expect(await readCounter()).toBe(before);
+});
+
+it('allocates a free run longer than the V8 spread cap in one batch', async () => {
+  await setCounterOf(EMPTY.company, 1);
+  const allocated = await f.db.withTenant(EMPTY.company, (tx) =>
+    assignEmployeeNumberBatch(tx, EMPTY.company, BEYOND_SPREAD_CAP),
+  );
+  expect(allocated).toHaveLength(BEYOND_SPREAD_CAP);
+  expect(allocated[0]).toBe(1);
+  expect(allocated[BEYOND_SPREAD_CAP - 1]).toBe(BEYOND_SPREAD_CAP);
+  expect(await readCounterOf(EMPTY.company)).toBe(BEYOND_SPREAD_CAP + 1);
+});
+
+it('allocates nothing and leaves the counter alone for a zero count', async () => {
+  await setCounterOf(EMPTY.company, 5);
+  const empty = await f.db.withTenant(EMPTY.company, (tx) =>
+    assignEmployeeNumberBatch(tx, EMPTY.company, 0),
+  );
+  expect(empty).toEqual([]);
+  expect(await readCounterOf(EMPTY.company)).toBe(5);
+});
+
+it.each([-1, 1.5])('refuses a count of %s without reading the counter', async (count) => {
+  await setCounterOf(EMPTY.company, 5);
+  await expect(
+    f.db.withTenant(EMPTY.company, (tx) => assignEmployeeNumberBatch(tx, EMPTY.company, count)),
+  ).rejects.toThrow(RangeError);
+  expect(await readCounterOf(EMPTY.company)).toBe(5);
+});
+
+it('refuses a batch that runs past 999999 and leaves the counter where it was', async () => {
+  await setCounterOf(EMPTY.company, 999_999);
+  await expect(
+    f.db.withTenant(EMPTY.company, (tx) => assignEmployeeNumberBatch(tx, EMPTY.company, 2)),
+  ).rejects.toBeInstanceOf(EmployeeNumberExhaustedError);
+  expect(await readCounterOf(EMPTY.company)).toBe(999_999);
+});
+
+it('reads past a full page of occupied numbers and allocates after them', async () => {
+  await f.owner`INSERT INTO employees (
+      company_id, id, business_id, primary_branch_id, name_en, name_en_key, role_code, hire_date,
+      employee_number)
+    SELECT ${EMPTY.company}, gen_random_uuid(), ${EMPTY.business}, ${EMPTY.branch},
+      'Occupied ' || g, 'occupied-' || g, 'staff', '2020-01-01', g
+    FROM generate_series(1, 256) AS g`;
+  await setCounterOf(EMPTY.company, 1);
+  const allocated = await f.db.withTenant(EMPTY.company, (tx) =>
+    assignEmployeeNumberBatch(tx, EMPTY.company, 2),
+  );
+  expect(allocated).toEqual([257, 258]);
+  expect(await readCounterOf(EMPTY.company)).toBe(259);
 });
