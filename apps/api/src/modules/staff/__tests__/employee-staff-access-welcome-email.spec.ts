@@ -15,7 +15,11 @@ import {
   staffAccessFixture,
   type Fixture,
 } from '../../../../test/staff-access.fixture.ts';
-import { requestIdOf, scanRequest } from '../../../../test/staff-access-log-assertions.ts';
+import {
+  requestIdOf,
+  scanFixtureLogs,
+  scanRequest,
+} from '../../../../test/staff-access-log-assertions.ts';
 
 const SEALING_KEY = 'test-only-envelope-material'.padEnd(36, '0');
 const OWNER_EMAIL = 'staff-access-owner@example.test';
@@ -104,7 +108,13 @@ async function closeAndCheckWelcomeLogs(f: Fixture | undefined) {
   if (f === undefined) return;
   await f.db.close();
   await f.h.close();
-  expect(f.logs.since(0).some((line) => line.includes(RECOVERY_EMAIL))).toBe(false);
+  const scan = scanFixtureLogs({
+    lines: f.logs.since(0),
+    identityIds: f.identityIds,
+    secrets: [PIN, RECOVERY_EMAIL, OWNER_EMAIL],
+  });
+  expect(scan.problems).toEqual([]);
+  expect(scan.leakedLines).toEqual([]);
 }
 
 describe('the staff welcome email with a sealing key', () => {
@@ -179,8 +189,7 @@ describe('the staff welcome email without a sealing key', () => {
   it('grants the access and writes no notice at all', async () => {
     const sara = await addEmployee(f, 'Sara', f.salmiya, 3);
     await f.h.owner`UPDATE employees SET recovery_email = ${RECOVERY_EMAIL} WHERE id = ${sara}`;
-    const response = await grant(f, sara, nextPhone(f));
-    expect(response.status).toBe(200);
+    await grantWithoutLoggedSecrets(f, sara);
     expect(await noticeEvents(f)).toHaveLength(0);
   });
 });
