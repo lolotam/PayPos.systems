@@ -160,6 +160,10 @@ function get(port, host, path, timeoutMs = REQUEST_TIMEOUT_MS) {
       { host: '127.0.0.1', port, path, method: 'GET', headers: { host } },
       (response) => {
         const chunks = [];
+        response.on('error', rejectPromise);
+        response.on('close', () => {
+          if (!response.complete) rejectPromise(new Error(`incomplete response: ${host}${path}`));
+        });
         response.on('data', (chunk) => chunks.push(chunk));
         response.on('end', () =>
           resolvePromise({
@@ -240,19 +244,27 @@ function buildPosImage(tag) {
   }
 }
 
-/** بيشغّل الحاوية على منفذ عشوائي على 127.0.0.1 وبيرجّع رقمه. */
+/** بيشغّل الحاوية على منفذ عشوائي على 127.0.0.1 وبيرجّع معرّفها. */
 function startContainer(tag) {
   const run = docker(['run', '--detach', '--rm', '-p', '127.0.0.1::8080', tag]);
   if (run.status !== 0) {
     throw new Error(`the container did not start: ${run.stderr.trim()}`);
   }
-  const container = run.stdout.trim();
-  const portLine = docker(['port', container, '8080/tcp']).stdout.trim();
+  return run.stdout.trim();
+}
+
+/** قراءة المنفذ بعد ما معرّف الحاوية بقى محفوظ للتنظيف. */
+function publishedPort(container) {
+  const result = docker(['port', container, '8080/tcp']);
+  if (result.status !== 0) {
+    throw new Error(`could not read the published port: ${result.stderr.trim()}`);
+  }
+  const portLine = result.stdout.trim();
   const port = Number(portLine.split(':').pop());
   if (!Number.isInteger(port) || port <= 0) {
     throw new Error(`the container has no published port: ${portLine}`);
   }
-  return { container, port };
+  return port;
 }
 
 /**
@@ -267,13 +279,13 @@ export async function runSmoke({ keep = false } = {}) {
   const checks = [];
   try {
     buildPosImage(tag);
-    const started = startContainer(tag);
-    container = started.container;
-    if (!(await waitForPort(started.port))) {
+    container = startContainer(tag);
+    const port = publishedPort(container);
+    if (!(await waitForPort(port))) {
       throw new Error('the container never answered');
     }
     for (const entry of CHECKS) {
-      const response = await get(started.port, entry.host, entry.path);
+      const response = await get(port, entry.host, entry.path);
       checks.push(evaluateResponse(entry.name, response, entry.expect, fingerprint));
     }
   } finally {
