@@ -14,11 +14,12 @@
 //
 // اسم الحقل الموثّق بيقبل أي مسافة أفقية بين كلماته (مسافة أو تاب)، واسم الخوارزمية
 // بيفضل بالشكل الموثّق بالظبط. قيمة الـDN نص حر: بتتقفل بس لو حملت حقل بصمة مدسوس —
-// الفاصل هو النقطتان بعد `digest` وبيوزّيه اسم خوارزمية قبلها، أي اسم خوارزمية وأي
-// فاصل بين الكلمات — مش لمجرد إنها ذكرت كلمتَي `certificate` و`digest`، عشان اسم عادي
-// زي `CN=Certificate Digest Service` ما يرفضش APK سليم. اسم سطر العدّاد بيقبل كمان أي
-// مسافة أفقية بين كلماته، وأي فاصل تاني (زي العمود الرأسي) سطر تالف: بيتشخّص وبيرفض، ما
-// بيختفيش من الفحص.
+// شكله موضوع (شهادة أو مفتاح عام) واسم خوارزمية وكلمة `digest`، والتسلسل لازم يبقى
+// جوّه حقل واحد من حقول الـDN. الفاصل بعد `digest` مش شرط: النقطتان و`=` وغياب
+// الفاصل كلهم حقل مدسوس. الموضوع في حقل والفاصل في حقل تاني مش حقل مدسوس، عشان اسم
+// عادي زي `CN=Certificate Services, OU=Digest: Operations` ما يرفضش APK سليم. اسم سطر
+// العدّاد بيقبل كمان أي مسافة أفقية بين كلماته، وأي فاصل تاني (زي العمود الرأسي أو
+// مسافة قبل النقطتين) سطر تالف: بيتشخّص وبيرفض، ما بيختفيش من الفحص.
 //
 //   check <KEYSTORE_SHA-256>  ← بيقرا مخرجات apksigner من stdin، ويطبع بصمة الـAPK (hex كبير
 //                               من غير نقطتين) على stdout لو طابقت، وإلا يفشل بتشخيص على stderr.
@@ -32,11 +33,14 @@ import { pathToFileURL } from 'node:url';
 // بيتخفى في التشخيص بدل ما يبقى حدّ سطر.
 const LINE_BOUNDARY = /\r\n|\n/;
 
-// كلمة `digest` مع `certificate` أو `public key` هي التي بتقول إن السطر ده فيه حقل
-// بصمة. أي سطر على الشكل ده لازم يبقى على الشكل الموثّق بالظبط؛ غير كده بيتحسب سطر
-// تالف ويرفض الفحص كله (fail-closed). التضييق على `certificate`/`public key` بيخلي
-// تحذيرات `apksigner` العامة (زي تحذيرات توقيع الـJAR) ماترفضش الفحص من غير سبب.
-const DIGEST_TEXT = /digest/i;
+// كلمة `digest` هي اللي بتقول إن السطر ده فيه حقل بصمة. أي سطر على الشكل ده لازم
+// يبقى على الشكل الموثّق بالظبط؛ غير كده بيتحسب سطر تالف ويرفض الفحص كله (fail-closed).
+// التضييق على `certificate`/`public key` بيخلي تحذيرات `apksigner` العامة (زي تحذيرات
+// توقيع الـJAR) ماترفضش الفحص من غير سبب.
+//
+// `DIGEST_TEXT` بيكشف الكلمة في أي نص، و`DIGEST_WORD` بيقارن كلمة كاملة جوه الـDN.
+const DIGEST_WORD = 'digest';
+const DIGEST_TEXT = new RegExp(DIGEST_WORD, 'i');
 const CERTIFICATE_TEXT = /certificate/i;
 
 // المسافة الأفقية الوحيدة المقبولة في الفحص كله: مسافة أو تاب. نفس القاعدة في اسم
@@ -141,14 +145,30 @@ const DOCUMENTED_ROWS = [
   ),
 }));
 
-// حقل بصمة مدسوس جوّه قيمة الـDN. الفاصل بين الحقل والمتن هو النقطتان بعد `digest`
-// وبيوزّيه اسم خوارزمية قبلها: أي اسم خوارزمية (موثّق أو مش موثّق) وأي فاصل بين
-// الكلمات (مش موثّق أو مش) هو حقل بصمة وبيترفض. لازم يبقى فيه اسم خوارزمية قبل
-// الفاصل، عشان اسم عادي زي `CN=Certificate Digest Service` (أو `CN=Certificate Digest:
-// Service`) يفضل بيانات مرافقة، والفحص ما يرفضش APK سليم.
-const INJECTED_DIGEST_SUBJECT = new RegExp(`(?:${CERTIFICATE_SUBJECT}|${PUBLIC_KEY_SOURCE})`, 'gi');
-const INJECTED_DIGEST_DELIMITER = /digest[ \t]*:/gi;
-const ALGORITHM_CHARACTER = /[A-Za-z0-9]/;
+// حقل بصمة مدسوس جوّه قيمة الـDN. شكله: موضوع (شهادة أو مفتاح عام) + اسم خوارزمية +
+// كلمة `digest`، والتسلسل لازم يبقى متصل وجوه حقل واحد من حقول الـDN: الموضوع في `CN`
+// والفاصل في `OU` مش حقل واحد، فمش حقل مدسوس.
+//
+// الفاصل بعد `digest` مش شرط: النقطتان و`=` وغياب الفاصل كلهم حقل مدسوس، والحقل بيفضح
+// نفسه باسم الخوارزمية اللي قبل `digest`.
+//
+// كلمات الـDN: أقصى سلسلة من الحروف والأرقام والشرطة والشرطة السفلية. أي محرف تاني
+// (فاصلة، نقطتين، `=`، مسافة) بيفصل بين الكلمات، والفاصل المهرّب (بعده backslash) مش
+// فاصل بين الحقول.
+const DN_WORD = /[A-Za-z0-9_-]+/g;
+
+// كلمات الموضوع: `certificate` أو `public key` (والمسافة بين الكلمتين التانية أي
+// مسافة، زي الكشف عن سطر المفتاح العام).
+const PUBLIC_WORD = 'public';
+const KEY_WORD = 'key';
+
+// كلمتين الموضوع `public key` لازم تفصلهم مسافة، وإلا هما كلمتين مش موضوع واحد.
+const PUBLIC_KEY_GAP = new RegExp(`^${ANY_WHITESPACE}+$`);
+
+// اسم الخوارزمية بعد تجريد الفواصل: حروف وأرقام، لازم يبدأ بحرف. والرقم شرط: هو اللي
+// بيفرق بين اسم خوارزمية (`SHA-256`، `SHA 256`، `MD5`) ونص عادي (`Services`).
+const ALGORITHM_NAME = /^[A-Za-z][A-Za-z0-9]*$/;
+const ALGORITHM_DIGIT = /[0-9]/;
 
 // سطر العدّاد: `Number of signers: 1` بس، واسمه بيقبل أي مسافة أفقية بين كلماته
 // (مسافة أو تاب) زي اسم الحقل الموثّق. أي قيمة تانية مش مقروءة، فالفحص بيرفض بدل ما
@@ -157,11 +177,11 @@ const DECLARED_SIGNER_COUNT = new RegExp(
   `^${HORIZONTAL}*Number${HORIZONTAL}+of${HORIZONTAL}+signers:${HORIZONTAL}*([0-9]+)${HORIZONTAL}*$`,
   'i',
 );
-// سطر عدّاد مش على الشكل الموثّق (فاصل مش أفقي بين الكلمات، مسافة بادئة غلط، أو قيمة
-// مش مقروءة) هو سطر تالف مش سطر غايب: لازم يتشخّص وبيرفض، ما يختفيش من الفحص ويسيب
-// التوقيع يعدّي.
+// سطر عدّاد مش على الشكل الموثّق (فاصل مش أفقي بين الكلمات، مسافة قبل النقطتين، مسافة
+// بادئة غلط، أو قيمة مش مقروءة) هو سطر تالف مش سطر غايب: لازم يتشخّص وبيرفض، ما
+// يختفيش من الفحص ويسيب التوقيع يعدّي.
 const SIGNER_COUNT_ROW = new RegExp(
-  `^${ANY_WHITESPACE}*Number${ANY_WHITESPACE}*of${ANY_WHITESPACE}*signers:`,
+  `^${ANY_WHITESPACE}*Number${ANY_WHITESPACE}*of${ANY_WHITESPACE}*signers${ANY_WHITESPACE}*:`,
   'i',
 );
 const NUMBERED_SIGNER = new RegExp(`^${HORIZONTAL}*Signer #([0-9]+)\\b`, 'i');
@@ -203,29 +223,76 @@ function looksLikeDigestField(text) {
 }
 
 /**
- * هل جوّه القيمة دي فيه حقل بصمة مدسوس؟
+ * هل جوّه قيمة الـDN ده فيه حقل بصمة مدسوس؟
  *
- * الفاصل هو النقطتان بعد `digest`، وقبله اسم موضوع (شهادة أو مفتاح عام) يليه اسم
- * خوارزمية. المسح linear: مرة واحدة على المواضيع ومرة واحدة على الفواصل، والدمج
- * بينهم بترتيب السطر.
+ * حقول الـDN بتتقسم على الفواصل (فاصلة أو `+`)، والفاصل المهرّب (اللي بعده backslash)
+ * مش فاصل: الحقل المدسوس لازم يبقى جوّه حقل واحد. المسح خطّي: مرور واحد على القيمة،
+ * وممرور واحد على كل حقل جوّاها.
  *
  * @param {string} value قيمة الحقل (نص الـDN)
  * @returns {boolean} هل فيه حقل بصمة مدسوس
  */
 function hasInjectedDigestField(value) {
-  const subjects = [...value.matchAll(INJECTED_DIGEST_SUBJECT)];
-  if (subjects.length === 0) return false;
-  const delimiters = [...value.matchAll(INJECTED_DIGEST_DELIMITER)];
-  let index = 0;
-  for (const subject of subjects) {
-    while (index < delimiters.length && delimiters[index].index < subject.index) index += 1;
-    const delimiter = delimiters[index];
-    // الفواصل مرتّبة، فأول فاصل بعد الموضوع ده هو الوحيد اللي ممكن يكون حدّه.
-    if (delimiter === undefined) return false;
-    const gap = value.slice(subject.index + subject[0].length, delimiter.index);
-    if (ALGORITHM_CHARACTER.test(gap)) return true;
+  let fieldStart = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    // المحرف اللي بعد الـbackslash مهرّب: فاصل مهرّب مش فاصل بين الحقول.
+    if (char === '\\') {
+      index += 1;
+      continue;
+    }
+    if (char !== ',' && char !== '+') continue;
+    if (hasInjectedDigestInField(value.slice(fieldStart, index))) return true;
+    fieldStart = index + 1;
+  }
+  return hasInjectedDigestInField(value.slice(fieldStart));
+}
+
+/**
+ * هل جوّه حقل الـDN الواحد ده فيه حقل بصمة مدسوس؟
+ *
+ * التسلسل المدسوس: موضوع (شهادة أو مفتاح عام) + اسم خوارزمية + كلمة `digest`. اسم
+ * الخوارزمية لازم يكون فيه رقم عشان يبقى اسم خوارزمية مش نص عادي، والفاصل بعد
+ * `digest` مش شرط: النقطتان و`=` وغياب الفاصل كلهم نفس الحقل المدسوس.
+ *
+ * @param {string} field حقل واحد من حقول الـDN
+ * @returns {boolean} هل فيه حقل بصمة مدسوس
+ */
+function hasInjectedDigestInField(field) {
+  let subjectActive = false;
+  let algorithm = '';
+  let previousLower = '';
+  let previousEnd = 0;
+  for (const match of field.matchAll(DN_WORD)) {
+    const word = match[0];
+    const gap = field.slice(previousEnd, match.index);
+    previousEnd = match.index + word.length;
+    const lower = word.toLowerCase();
+    const startsSubject =
+      lower === CERTIFICATE_SUBJECT ||
+      (lower === KEY_WORD && previousLower === PUBLIC_WORD && PUBLIC_KEY_GAP.test(gap));
+    // الكلمه دي جزء من تسلسل الموضوع: العلامة والفواصل جوّه الحقل نفسه جزء من قيمته،
+    // فالفاصل المهرّب ما بيقطعش الحقل وما بيقطعش التسلسل.
+    if (subjectActive) {
+      if (lower === DIGEST_WORD && isAlgorithmName(algorithm)) return true;
+      algorithm += word.replace(/[^A-Za-z0-9]/g, '');
+    } else {
+      algorithm = '';
+      subjectActive = startsSubject;
+    }
+    previousLower = lower;
   }
   return false;
+}
+
+/**
+ * هل الاسم ده اسم خوارزمية؟ حروف وأرقام، لازم يبدأ بحرف وفيه رقم.
+ *
+ * @param {string} name الاسم بعد تجريد الفواصل
+ * @returns {boolean} هل هو اسم خوارزمية
+ */
+function isAlgorithmName(name) {
+  return ALGORITHM_NAME.test(name) && ALGORITHM_DIGIT.test(name);
 }
 
 /**

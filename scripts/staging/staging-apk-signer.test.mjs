@@ -346,6 +346,7 @@ test('an ordinary DN that mentions a digest stays ancillary', () => {
     'Signer #1 certificate DN: CN=Certificate Digest: Service',
     'V2 Signer: certificate DN: CN=Certificate Digest: Service',
     'Source Stamp Signer: certificate DN: CN=Certificate Digest: Service',
+    'V2 Signer: certificate DN: CN=Certificate Digest\\, Services',
   ];
   for (const row of rows) {
     const out = `${V2_ONLY_SUMMARY}${row}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
@@ -355,9 +356,44 @@ test('an ordinary DN that mentions a digest stays ancillary', () => {
   }
 });
 
-// حقل بصمة مدسوس جوّه الـDN: الفاصل هو النقطتان بعد `digest` وبيوزّيه اسم خوارزمية
-// قبلها. أي اسم خوارزمية (موثّق أو مش موثّق) وأي فاصل بين الكلمات (مش موثّق أو مش)
-// هو حقل بصمة، فالسطر يترفض بدل ما يعدّي جنب سطر صحيح.
+// ملاحظات المراجعة على #1428 (MergePilot 4733631733): الموضوع والفاصل لازم يكونوا في
+// نفس الحقل من حقول الـDN. الموضوع في `CN` والفاصل في `OU` مش حقل واحد، فمش حقل
+// مدسوس: `CN=Certificate Services, OU=Digest: Operations` اسم عادي، والفحص ما يرفضش
+// APK سليم.
+test('a DN whose subject and digest word sit in different attributes stays ancillary', () => {
+  const rows = [
+    'V2 Signer: certificate DN: CN=Certificate Services, OU=Digest: Operations',
+    'Source Stamp Signer: certificate DN: CN=Certificate Services, OU=Digest: Operations',
+    'Signer #1 certificate DN: CN=Certificate Services, OU=Digest: Operations',
+    'V2 Signer: certificate DN: OU=Digest: Operations, CN=Certificate Services',
+    'Source Stamp Signer: certificate DN: OU=Digest Operations, CN=Certificate Services',
+  ];
+  for (const row of rows) {
+    const out = `${V2_ONLY_SUMMARY}${row}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 0, row);
+    assert.equal(result.apkDigest, KEY, row);
+  }
+});
+
+// الفاصل المهرّب (اللي بعده backslash) مش فاصل بين حقول الـDN: الحقل المدسوس اللي
+// جوه حقل واحد لسه حقل مدسوس، والفاصل المهرّب بين الكلمتين العاديتين ما بيعملش حقل.
+test('an escaped DN separator does not split the certificate attribute', () => {
+  const fields = [
+    'CN=Certificate\\, SHA-256 digest: garbage',
+    'CN=certificate\\, SHA-256 digest: garbage',
+  ];
+  for (const field of fields) {
+    const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 1, field);
+    assert.match(result.message, /unparsable/, field);
+  }
+});
+
+// حقل بصمة مدسوس جوّه الـDN: موضوع (شهادة أو مفتاح عام) واسم خوارزمية وكلمة
+// `digest`، كلهم جوّه نفس الحقل. أي اسم خوارزمية (موثّق أو مش موثّق) وأي فاصل بين
+// الكلمات (مش موثّق أو مش) هو حقل بصمة، فالسطر يترفض بدل ما يعدّي جنب سطر صحيح.
 test('a DN with a malformed embedded digest field is refused', () => {
   const rows = [
     'Signer #1 certificate DN: CN=x certificate SHA 256 digest: garbage',
@@ -385,6 +421,25 @@ test('a source stamp DN with a malformed embedded digest field is refused', () =
     const result = checkApkSigner(out, KEY);
     assert.equal(result.code, 1, row);
     assert.match(result.message, /unparsable/, row);
+  }
+});
+
+// GR-001: الحقل المدسوس بيفضح نفسه باسم الخوارزمية اللي قبل `digest`، فالفاصل بعد
+// `digest` مش شرط: نقطتين، `=`، ولا فاصل خالص — كلهم لازم يترفضوا تحت اسم موقّع
+// التطبيق وشهادة source stamp.
+test('an embedded digest field with a malformed delimiter is refused', () => {
+  const fields = [
+    'CN=x certificate SHA-256 digest',
+    'CN=x certificate SHA-256 digest=',
+    'CN=x certificate SHA-256 digest\u000b:',
+  ];
+  for (const label of ['V2 Signer:', 'Source Stamp Signer:']) {
+    for (const field of fields) {
+      const out = `${V2_ONLY_SUMMARY}${label} certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+      const result = checkApkSigner(out, KEY);
+      assert.equal(result.code, 1, `${label} ${field}`);
+      assert.match(result.message, /unparsable/, `${label} ${field}`);
+    }
   }
 });
 
@@ -557,6 +612,23 @@ test('a signer count with malformed leading whitespace is refused', () => {
     const result = checkApkSigner(output, KEY);
     assert.equal(result.code, 1, output);
     assert.match(result.message, /did not report a single signer/);
+  }
+});
+
+// GR-003: سطر عدّاد فاصله مش موثّق (مسافة قبل النقطتين) سطر تالف مش سطر غايب:
+// بيتشخّص وبيرفض حتى لو فيه عدّاد صحيح جنبه، عشان ما يختفيش من الفحص ويسيب عدّاد
+// تاني يعدّي.
+test('a malformed signer count beside a valid count is refused', () => {
+  const outputs = [
+    `Number of signers: 1\nNumber of signers : 2\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+    `Number of signers: 1\nNumber of signers\t: 2\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+    `Number of signers: 1\nNumber of signers\u000b: 2\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`,
+    `Number of signers : 2\nSigner #1 certificate SHA-256 digest: ${KEY}\n`,
+  ];
+  for (const output of outputs) {
+    const result = checkApkSigner(output, KEY);
+    assert.equal(result.code, 1, output);
+    assert.match(result.message, /did not report a single signer/, output);
   }
 });
 
