@@ -680,11 +680,19 @@ waits for the Team ID (APP-Q3, the O-6 part of M-2).
    `ORG_GRADLE_PROJECT_android.injected.*` are not used because `./gradlew` runs under
    `#!/bin/sh` (dash on Ubuntu), which drops environment names that contain a dot before Java
    starts. `scripts/staging/android-staging-signing-handoff.test.mjs` runs the real wrapper with
-   synthetic values and a stub Java to prove the handoff. `keytool` reads the keystore password
-   with `-storepass:env`. The only argument is the public path of the init script. The approved
-   fingerprint list must be non-empty before any secret is opened, and the keystore certificate
-   must match an approved fingerprint before Gradle starts, so an unapproved key never signs; the
-   fingerprint of the finished APK is verified again afterwards. The workflow runs on a
+   neutral fixture values and a stub Java to prove the handoff. `keytool` reads the keystore
+   password with `-storepass:env`, and its `-alias` argument is the owner-published public alias
+   literal `pospay-staging`: the secret `ANDROID_STAGING_KEY_ALIAS` must equal that literal before
+   it is used, otherwise the job stops without printing the value, so no secret value reaches argv.
+   The only Gradle argument is the public path of the init script. Every approved-fingerprint
+   decision goes through `scripts/staging/staging-fingerprint-gate.mjs`, which reads
+   `apps/pos/assetlinks/staging.json` with the same strict schema and normalization as the
+   renderer that publishes the App Links document: the list must be a valid non-empty array
+   before any secret is opened, the keystore certificate must match an approved fingerprint
+   before Gradle starts, and the fingerprint of the finished APK is checked again afterwards.
+   Before any secret is opened, a `--dry-run` Gradle configuration with placeholder values
+   runs the init script on the real project (no task executes and nothing is signed) and fails
+   unless the `staging` flavour is bound to the protected signing config and no other flavour is. The workflow runs on a
    push to `main` that touches the app's own inputs (`apps/business/**`, `apps/pos/**`,
    `packages/**`, the workspace manifests, `.nvmrc`, the workflow file and the init script), so a documentation-only merge
    does not spend runner minutes on a signed build. Its concurrency group is

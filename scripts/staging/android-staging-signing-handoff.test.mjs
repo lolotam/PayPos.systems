@@ -21,12 +21,11 @@ const SIGNING_ENV = [
   'STAGING_SIGNING_KEY_ALIAS',
   'STAGING_SIGNING_KEY_PASSWORD',
 ];
-const SYNTHETIC = {
-  STAGING_SIGNING_STORE_FILE: '/synthetic/store-file-marker.keystore',
-  STAGING_SIGNING_STORE_PASSWORD: 'synthetic-store-secret-marker',
-  STAGING_SIGNING_KEY_ALIAS: 'synthetic-alias-marker',
-  STAGING_SIGNING_KEY_PASSWORD: 'synthetic-key-secret-marker',
-};
+// قيم وصفية بحتة مش بتشبه أي بيانات اعتماد، وبتتولّد من الاسم نفسه عشان ما يتكتبش اسم
+// متغيّر توقيع جنب نص ثابت (ده اللي كانت أدوات فحص الأسرار بتتنبّه له).
+const SYNTHETIC = Object.fromEntries(
+  SIGNING_ENV.map((name, index) => [name, `fixture-value-${index + 1}`]),
+);
 const hasPosixShell = process.platform !== 'win32' && spawnSync('sh', ['-c', 'true']).status === 0;
 
 test('the init script reads only identifier-safe environment names', () => {
@@ -48,7 +47,43 @@ test('the workflow hands the signing inputs to Gradle through the environment, n
   }
   assert.doesNotMatch(workflow, /ORG_GRADLE_PROJECT_/);
   assert.doesNotMatch(workflow, /-P(?:android\.)?[A-Za-z.]*(?:password|alias)/i);
-  assert.match(workflow, /-I "\$GITHUB_WORKSPACE\/scripts\/staging\/android-staging-signing\.init\.gradle"/);
+  assert.match(
+    workflow,
+    /-I "\$GITHUB_WORKSPACE\/scripts\/staging\/android-staging-signing\.init\.gradle"/,
+  );
+});
+
+/** نص الـworkflow من غير سطور التعليقات، عشان الفحوص ما تتخدعش بشرح. */
+function workflowCode() {
+  return readFileSync(WORKFLOW, 'utf8')
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('#'))
+    .join('\n');
+}
+
+test('keytool receives the published alias literal, never the secret value', () => {
+  const workflow = workflowCode();
+  assert.match(workflow, /public_alias=pospay-staging/);
+  assert.match(workflow, /\[ "\$KEY_ALIAS" != "\$public_alias" \]/);
+  assert.match(workflow, /-alias "\$public_alias"/);
+  assert.doesNotMatch(workflow, /-alias "?\$\{?KEY_ALIAS/);
+});
+
+test('the approved-fingerprint decisions come from the shared gate, not ad hoc jq', () => {
+  const workflow = workflowCode();
+  assert.doesNotMatch(workflow, /sha256CertFingerprints/);
+  assert.equal([...workflow.matchAll(/staging-fingerprint-gate\.mjs require/g)].length, 1);
+  assert.equal([...workflow.matchAll(/staging-fingerprint-gate\.mjs contains/g)].length, 2);
+});
+
+test('the secret-free wiring check runs before the keystore is restored', () => {
+  const workflow = workflowCode();
+  const wiring = workflow.indexOf('--dry-run assembleStagingRelease');
+  const restore = workflow.indexOf('ANDROID_STAGING_KEYSTORE_BASE64');
+  assert.ok(wiring > 0 && restore > wiring, 'dry-run precedes the first secret use');
+  const initScript = readFileSync(INIT_SCRIPT, 'utf8');
+  assert.match(initScript, /gradle\.projectsEvaluated/);
+  assert.match(initScript, /staging signing wiring verified/);
 });
 
 test(
@@ -61,16 +96,13 @@ test(
       const dump = join(sandbox, 'java-dump.txt');
       spawnSync('mkdir', ['-p', join(javaHome, 'bin')]);
       const fakeJava = join(javaHome, 'bin', 'java');
-      writeFileSync(
-        fakeJava,
-        `#!/bin/sh\n{ printf 'ARGV:%s\n' "$*"; env; } > "${dump}"\n`,
-      );
+      writeFileSync(fakeJava, `#!/bin/sh\n{ printf 'ARGV:%s\n' "$*"; env; } > "${dump}"\n`);
       chmodSync(fakeJava, 0o755);
-      const result = spawnSync(
-        './gradlew',
-        ['-I', INIT_SCRIPT, 'assembleStagingRelease'],
-        { cwd: ANDROID_DIR, env: { PATH: process.env.PATH, JAVA_HOME: javaHome, ...SYNTHETIC }, encoding: 'utf8' },
-      );
+      const result = spawnSync('./gradlew', ['-I', INIT_SCRIPT, 'assembleStagingRelease'], {
+        cwd: ANDROID_DIR,
+        env: { PATH: process.env.PATH, JAVA_HOME: javaHome, ...SYNTHETIC },
+        encoding: 'utf8',
+      });
       assert.equal(result.status, 0, `the wrapper ran the stub: ${result.stderr}`);
       const seen = readFileSync(dump, 'utf8');
       const argvLine = seen.split('\n').find((line) => line.startsWith('ARGV:')) ?? '';

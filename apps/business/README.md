@@ -116,7 +116,7 @@ ignore pattern يقدر يخمّن اسم الملف ده.
 | --- | --- |
 | `ANDROID_STAGING_KEYSTORE_BASE64` | ملف الـkeystore كامل بترميز base64 |
 | `ANDROID_STAGING_KEYSTORE_PASSWORD` | كلمة مرور الـkeystore |
-| `ANDROID_STAGING_KEY_ALIAS` | اسم الـalias |
+| `ANDROID_STAGING_KEY_ALIAS` | الاسم العام المنشور `pospay-staging` بالظبط (الشغلانة بترفض أي قيمة تانية قبل ما تستخدمها) |
 | `ANDROID_STAGING_KEY_PASSWORD` | كلمة مرور مفتاح التوقيع |
 
 **مفيش وكيل بيعمل المفتاح ولا بيقراه ولا بيخزّنه.** المفتاح بيتعمل على جهاز المالك وبيتسلّم

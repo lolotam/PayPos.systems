@@ -99,16 +99,27 @@ jobs:
             exit 1
           fi
 
-      # الإعداد العام هو المرجع: من غير بصمة معتمدة، الشغلانة بترفض تفتح أي سر أصلاً.
-      # الفحص ده قبل ما المفتاح ينزل من البيئة، فالقائمة الفاضية ما بتوصلش للتوقيع.
+      # الإعداد العام هو المرجع: من غير بصمة معتمدة، الشغلانة بترفض تفتح أي سر أصلاً. الفحص
+      # بيمر على نفس الـrenderer اللي بينشر مستند الـApp Links، فملف مش مطابق للـschema
+      # (قائمة مش مصفوفة، بصمة مش SHA-256، تكرار) بيفشل هنا زي ما بيفشل في بناء الـPOS.
       - name: Require an approved App Links fingerprint
+        run: node scripts/staging/staging-fingerprint-gate.mjs require
+
+      # فحص ربط التوقيع بالـflavour من غير أي سر ولا توقيع: Gradle بيقيّم المشروع فعلاً
+      # (`--dry-run` ما بينفّذش tasks)، فالـinit script بيشتغل على DSL الحقيقي وبيرفض لو
+      # `staging` مش مربوط أو لو `production` مربوط. القيم هنا ثابتة وصفية، وملف المفتاح
+      # المشار إليه مش موجود ومش بيتقرا، لأن dry-run ما بيوصلش لأي مهمة توقيع.
+      - name: Check the signing wiring without any secret
+        working-directory: apps/business/android
         run: |
           set -euo pipefail
-          approved_count="$(jq '.sha256CertFingerprints | length' apps/pos/assetlinks/staging.json)"
-          if [ "$approved_count" -eq 0 ]; then
-            echo "::error::apps/pos/assetlinks/staging.json has no approved fingerprint; the signing job refuses to sign"
-            exit 1
-          fi
+          for name in STAGING_SIGNING_STORE_FILE STAGING_SIGNING_STORE_PASSWORD \
+            STAGING_SIGNING_KEY_ALIAS STAGING_SIGNING_KEY_PASSWORD; do
+            export "$name=dry-run-wiring-check"
+          done
+          ./gradlew -I "$GITHUB_WORKSPACE/scripts/staging/android-staging-signing.init.gradle" \
+            --dry-run assembleStagingRelease | tee "$RUNNER_TEMP/wiring.log"
+          grep -q 'staging signing wiring verified' "$RUNNER_TEMP/wiring.log"
 
       # المفتاح بينزل في مجلد الـrunner المؤقت بره المستودع، بصلاحيات 600، وبيتشال في آخر
       # خطوة حتى لو فشلت أي خطوة في النص. ما بينكتبش في log وما بيترفعش artifact أبدًا
@@ -127,6 +138,14 @@ jobs:
             echo "::error::the mobile-staging environment is missing one of the four signing secrets"
             exit 1
           fi
+          # الـalias اسم عام نشره المالك (`pospay-staging`)، فبيتكتب حرفيًا في سطر `keytool`
+          # بدل ما قيمة السر تعدّي على argv. قيمة السر لازم تساوي الاسم ده قبل أي استخدام؛
+          # لو اختلفت الشغلانة بتقف من غير ما تطبع القيمة، لأن Gradle بياخدها من البيئة.
+          public_alias=pospay-staging
+          if [ "$KEY_ALIAS" != "$public_alias" ]; then
+            echo "::error::ANDROID_STAGING_KEY_ALIAS does not match the published staging alias; nothing was signed"
+            exit 1
+          fi
           # `umask 077` قبل الكتابة: الملف بيتكتب بصلاحيات 600 من أول لحظة، من غير ما نسلّم
           # على `chmod` بعد إنشاء الملف.
           umask 077
@@ -136,7 +155,7 @@ jobs:
           # وده هو تعريف بصمة SHA-256 للشهادة بالظبط. كلمة المرور بتتقرا من البيئة
           # (`-storepass:env`)، فمفيش سر في سطر أمر أي عملية.
           cert_der="$RUNNER_TEMP/staging-cert.der"
-          keytool -exportcert -keystore "$RUNNER_TEMP/staging.keystore" -alias "$KEY_ALIAS" \
+          keytool -exportcert -keystore "$RUNNER_TEMP/staging.keystore" -alias "$public_alias" \
             -storepass:env KEYSTORE_PASSWORD -file "$cert_der" >/dev/null
           keystore_sha="$(openssl dgst -sha256 -r "$cert_der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
           rm -f "$cert_der"
@@ -144,9 +163,7 @@ jobs:
             echo "::error::the keystore certificate fingerprint could not be computed"
             exit 1
           fi
-          if ! jq -e --arg sha "$keystore_sha" '
-            any(.sha256CertFingerprints[]; (gsub(":"; "") | ascii_upcase) == $sha)
-          ' apps/pos/assetlinks/staging.json >/dev/null; then
+          if ! node scripts/staging/staging-fingerprint-gate.mjs contains "$keystore_sha"; then
             echo "::error::the keystore certificate does not match the approved staging App Links fingerprint; nothing was signed"
             exit 1
           fi
@@ -196,9 +213,7 @@ jobs:
             echo "::error::the APK was not signed with the approved staging keystore certificate"
             exit 1
           fi
-          if ! jq -e --arg sha "$apk_sha" '
-            any(.sha256CertFingerprints[]; (gsub(":"; "") | ascii_upcase) == $sha)
-          ' apps/pos/assetlinks/staging.json >/dev/null; then
+          if ! node scripts/staging/staging-fingerprint-gate.mjs contains "$apk_sha"; then
             echo "::error::the APK certificate does not match the approved staging App Links fingerprint"
             exit 1
           fi

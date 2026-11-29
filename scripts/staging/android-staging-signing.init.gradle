@@ -13,8 +13,11 @@ def requiredEnv = { String name ->
     return value
 }
 
+def wiredProjects = []
+
 allprojects {
     plugins.withId('com.android.application') {
+        wiredProjects << path
         def storeFile = requiredEnv('STAGING_SIGNING_STORE_FILE')
         def storePassword = requiredEnv('STAGING_SIGNING_STORE_PASSWORD')
         def keyAlias = requiredEnv('STAGING_SIGNING_KEY_ALIAS')
@@ -36,4 +39,29 @@ allprojects {
             }
         }
     }
+}
+
+// بعد ما كل المشاريع تتقيّم: التوقيع لازم يكون مربوط بالـflavour `staging` وبس. الفحص ده
+// بيشتغل في كل تشغيل، ومعاه خطوة `--dry-run` بقيم وهمية قبل ما أي سر ينفتح في الـworkflow،
+// فربط ناقص أو بيوقّع `production` بيوقف البناء قبل أي توقيع حقيقي.
+gradle.projectsEvaluated {
+    if (wiredProjects.isEmpty()) {
+        throw new GradleException('the staging signing init script found no Android application project')
+    }
+    rootProject.allprojects.each { project ->
+        def android = project.extensions.findByName('android')
+        if (android == null || !wiredProjects.contains(project.path)) {
+            return
+        }
+        android.productFlavors.each { flavor ->
+            def bound = flavor.signingConfig == null ? null : flavor.signingConfig.name
+            if (flavor.name == 'staging' && bound != 'stagingProtected') {
+                throw new GradleException('the staging flavour is not bound to the protected signing config')
+            }
+            if (flavor.name != 'staging' && bound == 'stagingProtected') {
+                throw new GradleException("the ${flavor.name} flavour must never use the staging signing config")
+            }
+        }
+    }
+    println 'staging signing wiring verified'
 }
