@@ -21,6 +21,7 @@ on:
       - '.github/workflows/mobile-staging-signing.yml'
       - 'scripts/staging/android-staging-signing.init.gradle'
       - 'scripts/staging/staging-apk-signer.mjs'
+      - 'scripts/staging/staging-fingerprint-gate.mjs'
 
 permissions:
   contents: read
@@ -218,7 +219,7 @@ jobs:
           signer_log="$RUNNER_TEMP/apksigner.txt"
           if ! "$apksigner" verify -v --print-certs "$apk" > "$signer_log" 2>&1; then
             echo "::error::apksigner verify failed on $apk"
-            sed -n '1,20p' "$signer_log" | cut -c1-200
+            sed -n '1,20p' "$signer_log" | tr -d '\r' | cut -c1-200 | sed 's/^/apksigner: /'
             exit 1
           fi
           apk_sha="$(node scripts/staging/staging-apk-signer.mjs check "${KEYSTORE_SHA:-}" < "$signer_log")" || {

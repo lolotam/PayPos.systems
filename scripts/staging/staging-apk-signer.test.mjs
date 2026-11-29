@@ -75,6 +75,13 @@ test('a declared multi-signer APK is refused even when only one digest is shown'
   assert.match(checkApkSigner(out, KEY).message, /did not report a single signer/);
 });
 
+test('certificate metadata cannot supply a digest line', () => {
+  const metadata = `Signer #1 certificate DN: CN=certificate SHA-256 digest: ${KEY}\n`;
+  assert.match(checkApkSigner(metadata, KEY).message, /missing signer certificate/);
+  const digest = `Signer #1 certificate SHA-256 digest: ${OTHER}\n`;
+  assert.match(checkApkSigner(metadata + digest, KEY).message, /signer certificate mismatch/);
+});
+
 test('digest normalisation and parsing helpers', () => {
   assert.equal(canonicalDigest(' ab:cd '), 'ABCD');
   assert.deepEqual(parseSignerDigests(`x\nSigner #1 certificate SHA-256 digest: ${KEY}\n`), {

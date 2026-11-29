@@ -11,7 +11,8 @@ import { pathToFileURL } from 'node:url';
 
 // صيغتين معروفتين لنفس السطر: `Signer #1 certificate ...` والصيغة اللي فيها مدى النسخ
 // `Signer (minSdkVersion=24, maxSdkVersion=...) certificate ...`.
-const DIGEST_LINE = /^\s*Signer\b[^\n]*?\bcertificate SHA-256 digest:\s*(.*?)\s*$/i;
+const DIGEST_LINE =
+  /^\s*Signer (?:#\d+|\(minSdkVersion=\d+(?:, maxSdkVersion=\d+)?\)) certificate SHA-256 digest:\s*(.*?)\s*$/i;
 const HEX_64 = /^[0-9A-F]{64}$/;
 const PUBLIC_LINE = /^\s*(Signer\b|WARNING|ERROR|DOES NOT VERIFY|Number of signers|Verif)/i;
 const MAX_ECHO_LINES = 20;
