@@ -75,7 +75,9 @@ VITE_API_URL=https://api.pospay.systems FLAVOUR=production pnpm turbo run sync:p
 بيسمّيه باسم المشروع) بيتحفظ في `apps/business/.secrets/` بس، والمجلد ده git مش بيتابعه، لأن مفيش
 ignore pattern يقدر يخمّن اسم الملف ده.
 
-الأسماء دي **مقترحة**: sub-PR اللي بيكتب stage C (ADR-0055 قرار 6) هو اللي بيثبّتها.
+الأسماء دي **مقترحة**: sub-PR اللي بيكتب stage C (ADR-0055 قرار 6) هو اللي بيثبّتها. الاستثناء
+الوحيد تثبّت بالفعل هو أسرار التوقيع الأربعة بتاعة `staging` (شوف القسم اللي بعده)، لأنها
+اللي شغلانة التوقيع الموقّعة بتقراها دلوقتي.
 
 | الاسم | القيمة |
 | --- | --- |
@@ -86,11 +88,64 @@ ignore pattern يقدر يخمّن اسم الملف ده.
 | `IOS_DISTRIBUTION_CERTIFICATE_PASSWORD` | |
 | `IOS_PROVISIONING_PROFILE_STAGING` | |
 | `IOS_PROVISIONING_PROFILE_PRODUCTION` | |
-| `ANDROID_UPLOAD_KEYSTORE_BASE64` | |
-| `ANDROID_UPLOAD_KEYSTORE_PASSWORD` | |
-| `ANDROID_UPLOAD_KEY_ALIAS` | |
 | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_STAGING` | |
 | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_PRODUCTION` | |
+
+## ربط التطبيق: ملفات الارتباط على الـPOS host (#1398، O-6)
+
+لينك الموظفة (`https://<pos host>/personal?...`) بيفتح التطبيق بس لو الـhost قدّم ملف ارتباط
+(`/.well-known/assetlinks.json` لأندرويد). الملف ده **إعداد عام مش سري**، وهو موجود في
+`apps/pos/assetlinks/` — اقرأ `apps/pos/assetlinks/README.md` للتفاصيل.
+
+### 1. البيئة `mobile-staging` (إعداد المالك في GitHub)
+
+الاسم متطابق مع قرار ADR-0055 (5): `mobile-staging` هي بيئة **`main` بس** ومن غير reviewer.
+خطوات الإعداد:
+
+1. **Settings → Environments → New environment**، الاسم `mobile-staging`.
+2. **Deployment branches → Selected branches**، ضيف `main` بس. (ده اللي بيمنع أي شغلانة على
+   فرع تاني تفتح السر، حتى لو الـworkflow اتغيّر.)
+3. **مفيش required reviewer** على البيئة دي (قرار ADR-0055 5) — الحماية هي حصر الفروع.
+4. **Environment secrets** — الأسماء الأربعة دي بالظبط، وقيمها من جهاز المالك:
+
+| الاسم | القيمة |
+| --- | --- |
+| `ANDROID_STAGING_KEYSTORE_BASE64` | ملف الـkeystore كامل بترميز base64 |
+| `ANDROID_STAGING_KEYSTORE_PASSWORD` | كلمة مرور الـkeystore |
+| `ANDROID_STAGING_KEY_ALIAS` | اسم الـalias |
+| `ANDROID_STAGING_KEY_PASSWORD` | كلمة مرور مفتاح التوقيع |
+
+**مفيش وكيل بيعمل المفتاح ولا بيقراه ولا بيخزّنه.** المفتاح بيتعمل على جهاز المالك وبيتسلّم
+كـsecret في البيئة، والشغلانة الموقّعة (اللي جواها `environment: mobile-staging`) هي
+اللي بتستهلكه: بينزل في مجلد مؤقت على الـrunner بره المستودع، بصلاحيات 600، وبيتشال قبل
+أي artifact. ما بينكتبش في log أبدًا.
+
+### 2. البصمة المعتمدة في الإعداد العام
+
+الملف: **`apps/pos/assetlinks/staging.json`** → `sha256CertFingerprints`.
+
+- **من فين البصمة:** من الـCI — شغلانة `android staging (signed)` في workflow «Mobile staging
+  signing» بتطبع سطر `signing certificate SHA-256: ...` — أو من جهاز المالك:
+  `keytool -list -v -keystore <الملف> -alias <الاسم>`، سطر `SHA256:`.
+- **شرط القبول (cert-match):** البصمة في الملف لازم **تطابق** شهادة البناء اللي اتثبّت على
+  الجهاز. لو اختلفت، الرابط هيفتح صفحة الويب مش التطبيق. عشان كده الفحص في الـCI بيقارن
+  بصمة الشهادة اللي وقّعت النسخة ببصمة المفتاح وبيفشل لو اختلفوا.
+- **الفرق بين تشغيلين** (زي `46083272276` و`46196685018`) = البصمة القديمة ما بتغطّي البناء
+  الجديد. لازم نفس المفتاح يتوقّع كل مرة، والبصمة في الملف تتحدّث معاه.
+- **`production.json`:** شهادة **Play App Signing** بس. ممنوع بصمة مفتاح debug أو أي مفتاح
+  رفع مؤقت.
+
+### 3. النشر محتاج موافقة
+
+تعديل `deploy/pos-nginx.conf` (اللي بيقدّم ملف الارتباط) **محتاج موافقة وليد قبل أي نشر**،
+والتوقيع على production (وAASA) بيستنى Team ID بتاع O-6 في M-2.
+
+### 4. الفحص
+
+`node scripts/staging/pos-assetlinks-image-smoke.mjs` بيبني `deploy/pos-nginx.conf` في صورة
+nginx حقيقية بــfixture اصطناعية، وبيسأل نفس الأسئلة اللي Android وiOS بيسألوها: JSON من
+غير redirect، 404 لكل المسارات الغايمة في `/.well-known/`، و`/personal` لسه بيرجع لصفحة
+التطبيق. الفحص ده بيشتغل في CI كـ`node --test`.
 
 ## الأيقونات وشاشة الفتح (M-1e)
 

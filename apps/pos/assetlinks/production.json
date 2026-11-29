@@ -1,0 +1,7 @@
+{
+  "packageName": "systems.pospay.business",
+  "bundleId": "systems.pospay.business",
+  "sha256CertFingerprints": [],
+  "appleTeamId": "",
+  "applePaths": ["/personal", "/personal/*"]
+}

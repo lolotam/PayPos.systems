@@ -619,3 +619,93 @@ restart`) and sign-out step (`Sign-out should show staff sign-in`) on `main`.
 decision 3 (a native token in the iOS Keychain) still applies only if that restart step fails on `main`**, and it keeps
 its own conditions: its own ADR-0055 addendum, an ADR-0019 addendum and the web manager's agreement. Nothing in the
 API, `packages/auth` or the cookie attributes changes, and the personal-session cookie stays untouched until M-1c-ii.
+
+
+## Addendum 2026-11-29 (g) - the app-link files on the POS host: the nginx change, the public staging config and the gated signing workflow (#1398, O-6)
+
+**Context.** Issue #1398 (MOB-14, plan step O-6) reports the owner Android test 8: opening a
+staff join link from another app opens the web phone-entry screen instead of «PosPay Business».
+The diagnosis in the issue is confirmed by an HTTPS GET: on `pos.staging.pospay.systems` both
+association URLs answer 200 `text/html`, because the file is missing and the SPA fallback of
+`deploy/pos-nginx.conf` serves `index.html` for every path; on `pos.pospay.systems` they answer
+404. The Android manifest already declares `android:autoVerify="true"` for the HTTPS `/personal`
+path and injects the right host per flavour, and iOS declares `applinks:$(POS_HOST)`, so the
+manifest side needs nothing. Two staging runs (`46083272276` and `46196685018`) produced
+different APK fingerprints, so no single fingerprint covers both builds. The Apple side still
+waits for the Team ID (APP-Q3, the O-6 part of M-2).
+
+**Decision.**
+
+1. **The POS image serves the association documents.** `deploy/pos-nginx.conf` gains a `map $host`
+   that resolves the request host to one document per kind (`assetlinks.<flavour>.json` and
+   `apple-app-site-association.<flavour>.json`), an exact-match location for
+   `/.well-known/assetlinks.json` and one for `/.well-known/apple-app-site-association` that
+   answer `application/json` without a redirect, and a `location ^~ /.well-known/` that answers
+   404 for every other well-known path. The `/personal` SPA fallback is unchanged, and a missing
+   document answers 404 instead of the app shell. The document's media type is set explicitly,
+   because the verifier that fetches it does not follow a redirect and must receive the document
+   itself.
+2. **The approved fingerprint lives in public build config, never in a secret.**
+   `apps/pos/assetlinks/<flavour>.json` is tracked and reviewed like any other change: a
+   certificate fingerprint is public by nature, because it travels inside every signed APK. The
+   renderer `apps/pos/scripts/render-assetlinks.mjs` turns each config into the served document
+   at build time (`apps/pos`'s `build` script runs it after `vite build`, and
+   `deploy/Dockerfile.pos` copies the result into the image root). A config with no approved
+   fingerprint publishes nothing, and the absence of the file is what makes the host answer 404.
+   The renderer refuses a config that names another application id, because a wrong id would
+   authorize a different application on the POS host.
+3. **Production waits for Play App Signing.** `apps/pos/assetlinks/production.json` ships empty
+   and stays 404 until the Play certificate is approved. A debug identity is never authorized on
+   production.
+4. **The Apple document waits for the Team ID.** `appleTeamId` is empty, so no AASA is published
+   and the path answers 404 until APP-Q3 and M-2. Its paths are `/personal` and `/personal/*`, so
+   the Universal Links stay on the employee screens.
+5. **The staging signature is gated by the environment.** A separate workflow
+   `.github/workflows/mobile-staging-signing.yml` runs on a push to `main` only - there is no
+   `pull_request` trigger and no job that depends on a pull request - and its job declares
+   `environment: mobile-staging`. It reads exactly four secrets:
+   `ANDROID_STAGING_KEYSTORE_BASE64`, `ANDROID_STAGING_KEYSTORE_PASSWORD`,
+   `ANDROID_STAGING_KEY_ALIAS` and `ANDROID_STAGING_KEY_PASSWORD`. The keystore is written into
+   the runner's temporary directory, outside the repository, with mode 600, and a step that always
+   runs removes it; it is never printed and never uploaded as an artifact. The ordinary debug
+   builds of `mobile.yml` are untouched, keep their own trigger, and never see a secret.
+6. **The environment is the owner's configuration.** `mobile-staging` restricts its deployment
+   branches to `main`, which is the second half of the gate: even if the workflow changed, no
+   other branch could open the secrets. The four secret values are entered by the account holder
+   on their own machine. No agent creates, reads or stores the key.
+7. **The certificate match is the acceptance rule.** The workflow compares the SHA-256 of the
+   certificate that signed the APK with the SHA-256 of the keystore certificate and fails when
+   they differ; the owner copies that same fingerprint into
+   `apps/pos/assetlinks/staging.json`. A published fingerprint that does not match the installed
+   build makes the link open the web page, which is exactly the failure the issue reports.
+   The fingerprint therefore belongs to the key, not to a run: one staging key keeps every
+   staging build verifiable, and a key rotation updates the public config in the same change.
+8. **The check is a real image check.** `scripts/staging/pos-assetlinks-image-smoke.mjs` builds
+   the repository's own `deploy/pos-nginx.conf` into `nginxinc/nginx-unprivileged:1.30.5-alpine`
+   with a synthetic fixture - the fixture goes through the same renderer, so the check covers the
+   whole chain from the public config to the answer the host gives - and then asks the running
+   container what the Android and iOS verifiers ask: the staging host answers the document as
+   JSON without a redirect, a host with no approved document answers 404, every other well-known
+   path answers 404, and `/personal` still falls back to the app shell. The fixture is synthetic on
+   purpose, so neither an approved fingerprint nor one observed from a throwaway build is ever
+   published by a test. The script runs in CI through the existing `node --test` glob of
+   `scripts/staging/`, so no shared CI workflow changes.
+9. **Nothing is deployed before the owner approves the nginx diff.** The change to
+   `deploy/pos-nginx.conf` and the rollout of the new POS image are an operations change of
+   decision 3, and they wait for Waleed's decision. The O-6 question stays open until then.
+
+**Consequences.**
+
+- The staging host answers 404 for `/.well-known/assetlinks.json` until the owner pastes an
+  approved fingerprint into `apps/pos/assetlinks/staging.json`. That is the intended state: the
+  file's absence is the 404, and the file appears only with an approved value in it.
+- The build of `apps/pos` gains one step, so the association documents are part of the same
+  artifact as the rest of the PWA; a document that is no longer approved stops being served,
+  because the renderer empties the directory before it writes.
+- The signing workflow spends ubuntu minutes on every push to `main`. The repository is public,
+  so the runners are free, and no store account is touched.
+- iOS stays on the web until the Team ID and the AASA exist; this addendum unblocks the Android
+  path on staging only, and it does not decide the production association.
+- The owner setup steps, the exact path of the public config, the certificate-match acceptance
+  rule and the deployment approval are written in `apps/business/README.md` and
+  `apps/pos/assetlinks/README.md`.
