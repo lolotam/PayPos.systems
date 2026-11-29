@@ -1,0 +1,4 @@
+-- pospay:data-step service-session-rating-request-days
+COMMENT ON COLUMN "service_sessions"."rating_request_day" IS 'First computed rating request day for the visit; set once and immutable thereafter (PP-286 T-3).';
+COMMENT ON COLUMN "service_sessions"."rating_recorded_cutoff" IS 'Trusted recording cutoff of the visit own branch, fixed with the first rating_request_day and immutable thereafter; the backfill takes it only from the persisted send_deadline of a proven same-branch request, and null means no trusted cutoff and no eligibility (PP-286 T-3).';
+COMMENT ON COLUMN "service_sessions"."rating_pre_cutover" IS 'Pre-cutover cohort marker: true for every visit that existed when migration 0273 ran, false for every visit recorded after it; a pre-cutover visit whose request day could not be proven stays without a day and without any rating request or attribution (PP-286 T-3).';

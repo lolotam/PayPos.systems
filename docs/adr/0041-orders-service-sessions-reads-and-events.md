@@ -534,6 +534,21 @@ nothing: such a visit keeps its own computed day. The locked recheck applies the
 predicate as the initial lookup, so a cancelled previous-day request fails the recheck and the day is
 resolved again in a fresh transaction.
 
+*Backfill.* The `0274` data step never attaches a visit recorded after the claim, and never infers a
+current-day assignment from a previous-day claim alone; when neither request proves the visit, the session
+stays unstamped and resolves conservatively at runtime (a visit recorded before the cutover stays unresolved for
+good — see the 2026-11-29 addendum). The step mirrors the live overnight rule rather than
+approximating it: the request must belong to the visit's own branch and carry a stored deadline; a claimed
+request proves coverage only for a visit recorded at or before `claimed_at`, while an unclaimed request proves
+coverage only when its stored `due_at` is not capped at the close and the visit was **recorded** no later than
+that instant. A capped due time on an unclaimed request proves nothing, so such a visit keeps its own computed day.
+Cancelled requests are no evidence at all: the step loads only `SENT`, `SENDING` and `SCHEDULED` requests, so a
+cancelled previous-day or current-day request can neither prove a day nor furnish a bound. A claimed
+*current-day* request is no proof of the visit's day either: the claim shows only that the visit was recorded
+before the claim, while the same branch-day rule excluded overnight-tail visits from that request's day state.
+A visit in the previous day's overnight tail therefore stays unstamped instead of being stamped with the next
+civil day.
+
 **Addendum 2026-11-29 — PP-286 T-3 per-visit trusted recording cutoff (`service_sessions.rating_recorded_cutoff`).**
 
 The request-wide recording cutoff above is scoped to the request's own branch, and the request stores the branch of
@@ -547,8 +562,8 @@ frozen on the visit itself.
 `BEFORE INSERT OR UPDATE OF rating_recorded_cutoff`. The trigger allows the cutoff only in the same statement that
 sets `rating_request_day` for the first time (`OLD.rating_request_day IS NULL AND NEW.rating_request_day IS NOT
 NULL`), refuses it without a request day (`requires rating_request_day`), and refuses any later change or clear
-(`is immutable once set`). `0273` is amended in place: it was never applied to a shared environment
-and the manager approved the amendment without a new migration number.
+(`is immutable once set`). `0273` and `0274` are amended in place: neither was ever applied to a shared
+environment and the manager approved the amendment without a new migration number.
 
 **Atomicity and first writer.** `assignSessionRequestDay` (`orders/persistence/session-request-day.writer.ts`) writes
 the day and the cutoff in one statement, conditioned on `rating_request_day IS NULL`, so an already stamped visit
@@ -566,6 +581,14 @@ cutoff from `ActiveLine.ratingRecordedCutoff` and applies it to that visit only;
 recording timestamp and never borrowed from another branch. A `NULL` cutoff grants no additional eligibility: the
 visit falls back to the current hours and to the branch-scoped request cutoff alone.
 
+**Legacy backfill.** The `0274` data step writes the cutoff only with evidence, and the evidence is a persisted
+artifact rather than present-day hours: the cutoff is the `send_deadline` stored on the request that proved the
+visit's day, and only when that request belongs to the *visit's own* branch. A request of another branch proves
+the day but not the bound, a request with no stored deadline proves neither, and the branch's present-day
+`opening_hours` prove nothing about a visit that already happened — so the cutoff stays `NULL` and grants no
+eligibility. An unstamped visit keeps both day and cutoff `NULL`. The cutoff is written in the same bulk
+statement as the day, so the backfill never creates a cutoff without a day.
+
 **No new index.** No query filters on `rating_recorded_cutoff`; it is read only for sessions already selected by
 the existing day-state queries, so no index is added.
 
@@ -579,7 +602,7 @@ clearing them no longer widens the day to the next local midnight. The request-s
 current hours apply only to a visit that carries no stored cutoff, and a null cutoff still grants no additional eligibility.
 
 *Inclusion evidence replaces due-time arithmetic.* An unclaimed request no longer proves coverage from its due
-time alone. `isCoveredByPreviousDayOvernightRequest` now requires the visit to have been
+time alone. `isCoveredByPreviousDayOvernightRequest` and the `0274` data step now require the visit to have been
 **recorded** at or before the request's scheduling instant — the latest session the request was computed from,
 `due_at` minus the rating delay — and only when the stored `due_at` is not capped at the close. The visit's
 occurrence time proves nothing: a visit first recorded after the request was computed was never part of that
@@ -594,6 +617,18 @@ recording cutoff instead of a cutoff recomputed from the edited hours: the prove
 made the visit eligible, so the next claim keeps the visit and its performers. The deadline is never taken from
 `updated_at`, never from the recording timestamp, and never from another branch; a request of another branch may
 prove the day but never the bound.
+
+*Ambiguous overnight stays unstamped in the backfill.* The `0274` data step distinguishes an ambiguous historical
+overnight from a definite mismatch: when the previous day's request could have covered the visit but cannot prove
+it (a capped due time, or an unclaimed request), the visit is not stamped with the next civil day on the
+strength of the next request's timing. Its row stays unstamped: a visit recorded after the cutover resolves at
+runtime with the branch's actual hours, and a visit recorded before the cutover stays without a day for good
+(2026-11-29 addendum).
+
+*Evidence reads lock the request rows.* The `0274` data step locks the candidate `rating_requests` rows it reads
+as evidence (`FOR SHARE OF r`, ordered by `r.id`) before it locks any `service_sessions` row. The deadline it
+writes is immutable, so it must not be read without a lock that keeps it stable, and the request-then-visit lock
+order matches the live path, which also locks requests before sessions.
 
 **Addendum 2026-11-29 — PP-286 T-3 pre-cutover cohort marker (`service_sessions.rating_pre_cutover`).**
 
@@ -610,9 +645,8 @@ old default for the rows that already carry it, across `VACUUM FULL` and other r
 The marker is sealed against updates by the `BEFORE UPDATE OF rating_pre_cutover` trigger
 (`enforce_service_session_rating_pre_cutover_immutable`), and no runtime role holds `UPDATE` on the column at all: the
 cohort of an existing visit is read, never written. An insert may still name the column, so the runtime's insert path —
-which never names it, and takes the column default — is what keeps a new visit out of the old cohort. The runtime's
-only DML on the visit remains the column-level `UPDATE` on `rating_request_day` and `rating_recorded_cutoff` that
-`0273` grants.
+which never names it, and takes the column default — is what keeps a new visit out of the old cohort. The runtime's only DML on the visit remains the column-level `UPDATE` on
+`rating_request_day` and `rating_recorded_cutoff` that `0273` grants.
 
 *One eligibility predicate.* A visit is eligible for rating scheduling when it is not a pre-cutover visit without a
 stored day, which is exactly `(rating_pre_cutover = false OR rating_request_day IS NOT NULL)`. The predicate is
