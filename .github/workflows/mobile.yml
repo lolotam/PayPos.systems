@@ -56,7 +56,7 @@ jobs:
 
       # خطوات الحارس هنا بتشغّل سكريبتات Node.js 24: النسخة من .nvmrc زي باقي الشغلانات، من
       # غير تثبيت dependencies ولا cache. والـ workflow كله لسه من غير أي حق كتابة على الـ PR.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version-file: .nvmrc
 

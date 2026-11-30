@@ -341,8 +341,22 @@ describe('the exact generation of the claims (#1408)', () => {
       config: config({ now: () => times[Math.min(reads++, times.length - 1)] }),
     }).admit();
     assert.equal(result.admitted, false);
-    assert.match(result.reason ?? '', /reused slot 1 has too little lease left/);
+    assert.match(result.reason ?? '', /slot 1 has too little lease left/);
     assert.equal(io.slots.get(1)?.released, undefined);
+  });
+
+  it('refuses a freshly created hold whose lease ran short before the verification', async () => {
+    // الحجز الجديد بيتكتب بإيجار 120 دقيقة؛ التحقق بعد 90 دقيقة (متبقي 30 < 45): بيترفض ويتحرر.
+    const times = [NOW, NOW + 90 * 60_000];
+    let reads = 0;
+    const io = createIo({});
+    const result = await createGuard({
+      io,
+      config: config({ now: () => times[Math.min(reads++, times.length - 1)] }),
+    }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /slot 1 has too little lease left/);
+    assert.equal(io.slots.get(1)?.released, true);
   });
 
   it('admits a reuse with enough lease left and writes nothing', async () => {
@@ -366,6 +380,9 @@ describe('the exact generation of the claims (#1408)', () => {
     assert.match(result.reason ?? '', /is not held after the admission/);
     assert.equal(io.slots.get(1)?.owner, FOREIGN);
     assert.equal(io.slots.get(1)?.released, undefined);
+    // الرجوع قرا المرجع، لقاه مش على الـ sha بتاعنا، فما بنى commit تحرير ولا حرّك حاجة.
+    assert.equal(io.calls.filter((call) => call.startsWith('createCommit')).length, 1);
+    assert.ok(!io.calls.some((call) => call.startsWith('moveSlot')));
   });
 
   it('releases only the created claim of a batch and keeps the reused hold', async () => {

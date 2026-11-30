@@ -547,3 +547,34 @@ holds, and this addendum does not claim one. The known limits are:
 - **No extension of policy.** None of this changes the allowance, the slots or the permissions.
   The cumulative ledger of alternative A remains the prerequisite to making the repository
   private.
+
+## 12. The third consolidated review correction on #1435 (2026-11-30)
+
+The owner decision (alternative E), the allowance, the slots, the permissions, the mixed
+timestamp rule, Stage B and the workflow scanner are unchanged. Only these points change.
+
+- **A short last page of runs must add up.** The run list was accepted whenever a page held
+  fewer than 100 runs. It now also requires the number of distinct run ids it saw to equal the
+  total GitHub reported, and refuses otherwise: a page that shifted under the reader can repeat
+  one run and skip another, which no longer passes as a complete read. The one exception is the
+  intentional stop at the creation bound, where the older runs left unread cannot hold minutes
+  inside the cycle, so no count is expected there. A single short page with no reported total is
+  unchanged.
+- **A job id is a positive safe integer.** A job id that is missing, zero, negative, fractional,
+  a string or unsafe refuses the read, the same rule the run ids already follow.
+- **Every claim must still cover the job, new or re-used.** The remaining-lease check at the
+  verification now applies to a reservation this attempt just created as well, with the time
+  read again then, because the history read can take minutes.
+- **The rollback checks the ref before it writes.** To release a reservation it created, the
+  attempt first reads the slot and proceeds only when the ref is still at the commit it wrote;
+  otherwise it leaves the ref alone. The update itself is fast-forward only (`force: false`).
+  This is not an atomic equality check, because the GitHub API has no compare-and-swap on the
+  current ref value: a ref force-reset to an ancestor of that commit between the read and the
+  update (through the API or `git push --force`, which needs write access to the repository)
+  could still be overwritten. The guard does not claim atomic equality.
+- **The `changes` job uses the same verified `setup-node` pin as the other jobs** in
+  `mobile.yml` (the full commit SHA, `# v7`), instead of the moving `@v7` tag.
+- **The Xcode phase test probes Node the same way the phase does.** A real `node` at
+  `/usr/local/bin` or `/opt/homebrew/bin`, outside the test's control, now counts as present
+  only when it reports a supported version (24 or newer), and never on Windows. An unsupported
+  system `node` therefore no longer changes which fixture case runs.

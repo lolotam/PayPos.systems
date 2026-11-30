@@ -37,7 +37,8 @@ function macosJobs(count, firstId = 0) {
     conclusion: 'success',
     started_at: started,
     completed_at: completed,
-    id: firstId + index,
+    // المعرّف الموجب فقط مقبول (الصفر مرفوض).
+    id: 1 + firstId + index,
   }));
 }
 
@@ -305,8 +306,34 @@ describe('reading the macOS jobs', () => {
       };
     });
     const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
-    await assert.rejects(() => io.listMacosJobs(), /has no id/);
+    await assert.rejects(() => io.listMacosJobs(), /has an invalid id/);
   });
+
+  for (const [label, id] of [
+    ['a null id', null],
+    ['a zero id', 0],
+    ['a negative id', -4],
+    ['a fractional id', 2.5],
+    ['a string id', '9'],
+    ['an unsafe integer id', 2 ** 53],
+  ]) {
+    it(`refuses a job with ${label}`, async () => {
+      const stamp = new Date().toISOString();
+      const { impl } = fakeFetch((call) =>
+        call.url.includes('/actions/workflows/mobile.yml/runs')
+          ? {
+              status: 200,
+              body: { workflow_runs: [{ id: 5, created_at: stamp, updated_at: stamp }] },
+            }
+          : {
+              status: 200,
+              body: { jobs: [{ id, labels: ['macos-latest'], conclusion: 'success' }] },
+            },
+      );
+      const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+      await assert.rejects(() => io.listMacosJobs(), /has an invalid id/);
+    });
+  }
 });
 
 describe('the wall-clock bound of the history read (#1395)', () => {

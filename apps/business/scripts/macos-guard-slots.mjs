@@ -78,8 +78,8 @@ export async function verifySnapshotGeneration({ io, config, snapshot, claims })
 /**
  * هل الخانة لسه ماسكها المالك على الجيل بالظبط اللي الحجز سجّله؟ حجز اتعمل في المحاولة
  * دي لازم يبقى على الـ sha اللي أنشأناه، وحجز اتعاد استخدامه لازم يبقى على الـ sha اللي
- * شافته اللقطة وبمهلة متبقية تكفي مدة الشغلانة (نفس شرط `accept`، بالوقت وقت التحقق مش
- * وقت اللقطة).
+ * شافته اللقطة. والاتنين لازم مهلتهم المتبقية تكفي مدة الشغلانة (نفس شرط `accept`، بالوقت
+ * وقت التحقق مش وقت اللقطة): الحجز الجديد كمان، لأن قراءة التاريخ ممكن تاخد دقايق.
  *
  * @returns {string | null} سبب الرفض، أو null لو الخانة سليمة
  */
@@ -91,15 +91,14 @@ function claimGenerationProblem(claim, current, { timeoutMinutes, now }) {
   if (held.sha !== (claim.createdSha ?? claim.reusedSha)) {
     return `the slot ${claim.slot} of ${claim.owner} moved after it was claimed, so the admission cannot be trusted`;
   }
-  if (claim.createdSha !== null) return null;
   let leaseEnd;
   try {
     leaseEnd = parseTimestamp(held.leaseEnd, `the slot ${claim.slot} leaseEnd`);
   } catch {
-    return `the reused slot ${claim.slot} has an invalid lease timestamp`;
+    return `the slot ${claim.slot} has an invalid lease timestamp`;
   }
   if (leaseEnd - now < timeoutMinutes * MINUTE_MS) {
-    return `the reused slot ${claim.slot} has too little lease left for the job timeout (${timeoutMinutes} minutes)`;
+    return `the slot ${claim.slot} has too little lease left for the job timeout (${timeoutMinutes} minutes)`;
   }
   return null;
 }
@@ -291,11 +290,18 @@ export async function releaseSlot({ io, config, owner }) {
 }
 
 /**
- * تحرير حجز أنشأناه نحن بالظبط (على الـ sha اللي كتبناه) لما الحجز بيتراجع. التحرير
- * compare-and-swap من الجيل ده: لو المرجع اتحرك أو اتبدّل (حد تاني حجزه أو استرده)
- * بنسيبه زي ما هو. ومفيش قراءة بالمالك ولا لمس لحجز اتعاد استخدامه.
+ * تحرير حجز أنشأناه نحن بالظبط (على الـ sha اللي كتبناه) لما الحجز بيتراجع. قبل ما نبني
+ * commit التحرير بنقرا المرجع ونتأكد إنه لسه على الـ sha ده بالظبط؛ لو اتحرك أو اتبدّل
+ * (حد تاني حجزه أو استرده) بنسيبه زي ما هو. بعدها التحديث fast-forward بس (`force: false`).
+ * ومفيش لمس لحجز اتعاد استخدامه.
  *
- * @param {{ createCommit: Function, moveSlot: Function }} io واجهة GitHub
+ * حد معروف: الـ API ما بيدّيش compare-and-swap على قيمة المرجع الحالية، فالفحص والتحديث
+ * مش ذرّيين. التحديث fast-forward بيرفض أي حركة لابن تاني، لكن مرجع اتعمله force-reset
+ * (من الـ API أو بـ git push --force) لسلف الـ sha بتاعنا بين القراءة والتحديث ممكن يتكتب
+ * عليه. ده مش معروض لأي حد غير اللي عنده حق كتابة على المستودع، والحارس ما بيدّعيش
+ * مساواة ذرّية.
+ *
+ * @param {{ readSlot: Function, createCommit: Function, moveSlot: Function }} io واجهة GitHub
  * @param {{ slot: number, owner: string, createdSha: string | null }} claim الحجز
  * @returns {Promise<{ released: boolean, failed: boolean, reason: string | null }>}
  */
@@ -304,6 +310,10 @@ export async function releaseCreatedSlot({ io, claim }) {
     return { released: false, failed: false, reason: 'the slot was reused, not created here' };
   }
   try {
+    const current = await io.readSlot(claim.slot);
+    if (current === null || current === undefined || current.sha !== claim.createdSha) {
+      return { released: false, failed: false, reason: 'not mine any more' };
+    }
     const sha = await io.createCommit({ version: 1, released: true }, claim.createdSha);
     await io.moveSlot(claim.slot, sha);
     return { released: true, failed: false, reason: null };

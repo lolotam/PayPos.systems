@@ -38,9 +38,12 @@ describe('the Xcode phase picks a supported Node.js (#1409)', () => {
 
   /** شجرة وهمية + مجلد bin فيه node مزيف (قديم أو مدعوم) + HOME فاضي. */
   // المسارات المعروفة المطلقة بره سيطرة الاختبار: لو فيها node على الجهاز مفيش حالة «مفيش node».
-  const systemNode = ['/usr/local/bin/node', '/opt/homebrew/bin/node'].some((path) =>
-    existsSync(path),
-  );
+  const systemNode =
+    process.platform !== 'win32' &&
+    ['/usr/local/bin/node', '/opt/homebrew/bin/node'].some((path) => {
+      const version = spawnSync(path, ['--version'], { encoding: 'utf8' });
+      return version.status === 0 && Number(/^v(\d+)\./.exec(version.stdout)?.[1]) >= 24;
+    });
 
   function setup(root) {
     const srcRoot = join(root, 'ios', 'App');

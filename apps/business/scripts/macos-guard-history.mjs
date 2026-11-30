@@ -94,6 +94,7 @@ async function listRecentRuns(context, { now = Date.now(), timeoutMinutes } = {}
   const cycleStart = cycleStartMs(now);
   const bound = creationBoundMs(now, timeoutMinutes);
   const runs = new Map();
+  const seen = new Set();
   const state = { total: null };
   for (let page = 1; page <= MAX_RUN_PAGES; page += 1) {
     const response = await context.request(
@@ -110,13 +111,18 @@ async function listRecentRuns(context, { now = Date.now(), timeoutMinutes } = {}
     });
     for (const run of list) {
       assertRunId(run);
+      seen.add(run.id);
       const createdAt = parseTimestamp(run.created_at, 'run.created_at');
       const updatedAt = parseTimestamp(run.updated_at, 'run.updated_at');
       if (isRelevantRun(run, updatedAt, cycleStart) && !runs.has(run.id)) {
         runs.set(run.id, { ...run, createdAt, updatedAt });
       }
     }
-    if (list.length < 100) return [...runs.values()];
+    if (list.length < 100) {
+      assertRunScanComplete(seen, state.total);
+      return [...runs.values()];
+    }
+    // وقفة مقصودة عند حدّ الإنشاء: الباقي أقدم من أي دقيقة ممكن تتحسب، فمفيش فحص عدّ هنا.
     if (parseTimestamp(list[list.length - 1].created_at, 'run.created_at') < bound) {
       return [...runs.values()];
     }
@@ -125,6 +131,20 @@ async function listRecentRuns(context, { now = Date.now(), timeoutMinutes } = {}
   throw new Error(
     `the run history is too long to read (${MAX_RUN_PAGES} pages of 100 runs, the cap is ${MAX_RUN_PAGES})`,
   );
+}
+
+/**
+ * قراءة وصلت لآخر صفحة (قصيرة) لازم تكون شافت كل تشغيل بيعدّه GitHub: لو عدد المعرّفات
+ * المختلفة اللي اتشافت مش بيساوي العدّ الكلي المُبلَّغ فالصفحات فوّتت تشغيل (أو كرّرت
+ * واحد بعد ما الصفحات اتزحزحت)، فالتاريخ ناقص ومش مثبت — بنرفض بدل ما نعدّ ناقص.
+ *
+ * @param {Set<number>} seen معرّفات التشغيلات المختلفة اللي اتشافت
+ * @param {number | null} total العدّ الكلي من GitHub، أو null لو ما اتبعتش (صفحة واحدة)
+ */
+function assertRunScanComplete(seen, total) {
+  if (total !== null && seen.size !== total) {
+    throw new Error(`the run history is incomplete (${seen.size} distinct runs of ${total})`);
+  }
 }
 
 /**
@@ -180,8 +200,8 @@ function jobRecord(run, job) {
  * @returns {string} معرّف الشغلانة
  */
 function jobIdOf(run, job) {
-  if (job.id === null || job.id === undefined) {
-    throw new Error(`a job of the run ${run.id} has no id`);
+  if (!Number.isSafeInteger(job.id) || job.id <= 0) {
+    throw new Error(`a job of the run ${run.id} has an invalid id`);
   }
   return String(job.id);
 }

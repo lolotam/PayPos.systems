@@ -29,7 +29,8 @@ function macosJobs(count, firstId = 0) {
     conclusion: 'success',
     started_at: started,
     completed_at: completed,
-    id: firstId + index,
+    // المعرّف الموجب فقط مقبول (الصفر مرفوض).
+    id: 1 + firstId + index,
   }));
 }
 
@@ -73,11 +74,51 @@ describe('the completeness of the paged history', () => {
     const { impl, calls } = fakeFetch((call) => {
       if (!isRunList(call)) return { status: 200, body: { jobs: macosJobs(1) } };
       const page = call.url.includes('page=2') ? 2 : 1;
-      const list = page === 1 ? runs(100, createdAt, 0) : runs(2, createdAt, 99);
+      // الصفحة 2 بتبدأ بتشغيل 100 اللي اتزحزح (مكرر)، وبعده 101 و102: كل الـ102 اتشافوا.
+      const list = page === 1 ? runs(100, createdAt, 0) : runs(3, createdAt, 99);
       return { status: 200, body: { workflow_runs: list, total_count: 102 } };
     });
     await io(impl).listMacosJobs();
-    assert.equal(calls.filter((call) => call.url.includes('/jobs')).length, 101);
+    assert.equal(calls.filter((call) => call.url.includes('/jobs')).length, 102);
+  });
+
+  it('refuses a short last page whose distinct runs fall short of the total', async () => {
+    const createdAt = new Date().toISOString();
+    const { impl } = fakeFetch((call) => {
+      if (!isRunList(call)) return { status: 200, body: { jobs: macosJobs(1) } };
+      const page = call.url.includes('page=2') ? 2 : 1;
+      // الزحزحة كررت تشغيل 100 وفوّتت واحد: 101 معرّف مختلف من 102.
+      const list = page === 1 ? runs(100, createdAt, 0) : runs(2, createdAt, 99);
+      return { status: 200, body: { workflow_runs: list, total_count: 102 } };
+    });
+    await assert.rejects(
+      () => io(impl).listMacosJobs(),
+      /run history is incomplete \(101 distinct runs of 102\)/,
+    );
+  });
+
+  it('refuses a single short page that reports more runs than it lists', async () => {
+    const createdAt = new Date().toISOString();
+    const { impl } = fakeFetch((call) =>
+      isRunList(call)
+        ? { status: 200, body: { workflow_runs: runs(3, createdAt), total_count: 5 } }
+        : { status: 200, body: { jobs: [] } },
+    );
+    await assert.rejects(
+      () => io(impl).listMacosJobs(),
+      /run history is incomplete \(3 distinct runs of 5\)/,
+    );
+  });
+
+  it('does not require the total at the intentional creation cutoff', async () => {
+    const bound = creationBoundMs(Date.now());
+    const { impl } = fakeFetch((call) => {
+      if (!isRunList(call)) return { status: 200, body: { jobs: [] } };
+      // الصفحة الكاملة بتعدّي حدّ الإنشاء، والعدّ الكلي أكبر بكتير (تشغيلات أقدم مش مطلوبة).
+      const old = new Date(bound - 60 * 60_000).toISOString();
+      return { status: 200, body: { workflow_runs: runs(100, old), total_count: 5000 } };
+    });
+    await io(impl).listMacosJobs();
   });
 
   it('refuses a run history that shrank while it was read', async () => {
@@ -190,7 +231,13 @@ describe('validating the run ids before they are de-duplicated (#1410)', () => {
   async function readWith(runList) {
     const { impl } = fakeFetch((call) =>
       isRunList(call)
-        ? { status: 200, body: { workflow_runs: runList, total_count: runList.length } }
+        ? {
+            status: 200,
+            body: {
+              workflow_runs: runList,
+              total_count: new Set(runList.map((run) => run.id)).size,
+            },
+          }
         : { status: 200, body: { jobs: macosJobs(1) } },
     );
     const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
