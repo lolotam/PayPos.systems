@@ -24,6 +24,14 @@ import {
   splitKey,
 } from './macos-guard-yaml.mjs';
 
+/** مفاتيح الـ schema اللي الفاحص بيعتمد على كتابتها بالحروف الصغيرة بالظبط. */
+const SCHEMA_KEYS = new Set(['jobs', 'runs-on', 'uses', 'steps']);
+
+/** المفتاح هو اسم مفتاح schema مكتوب بحروف مختلفة (`Runs-On`)؟ ده مش مفهوم، فبيتقفل. */
+function isCaseVariantKey(key) {
+  return SCHEMA_KEYS.has(key.toLowerCase()) && !SCHEMA_KEYS.has(key);
+}
+
 /** نهاية جسم الشغلانة: أول سطر فيه محتوى بمسافة بادئة أصغر من أو تساوي مسافة الشغلانة. */
 function findJobBodyEnd(lines, from, jobIndent) {
   for (let index = from; index < lines.length; index += 1) {
@@ -55,6 +63,8 @@ function reusableCall(context, lineIndex) {
 function scanJobBody(context, start, end, childIndent) {
   const { lines } = context;
   const findings = [];
+  let runnerKeys = 0;
+  let usesKeys = 0;
   let index = start;
   while (index < end) {
     const entry = lines[index];
@@ -74,21 +84,27 @@ function scanJobBody(context, start, end, childIndent) {
       continue;
     }
     const parsed = splitKey(entry.text.trim());
-    if (parsed === null || !isPlainKey(parsed.key)) {
+    if (parsed === null || !isPlainKey(parsed.key) || isCaseVariantKey(parsed.key)) {
       findings.push(unreadable(context, index, 'job key'));
       index += 1;
     } else if (parsed.key === 'steps') {
       index = skipSteps(lines, index, end, childIndent);
     } else if (parsed.key === 'uses') {
+      usesKeys += 1;
       findings.push(reusableCall(context, index));
       index += 1;
     } else if (parsed.key === 'runs-on') {
+      runnerKeys += 1;
+      if (runnerKeys > 1) findings.push(unreadable(context, index, 'duplicate runner selector'));
       const scanned = scanRunnerBlock(context, index, end, childIndent);
       findings.push(...scanned.findings);
       index = Math.max(scanned.next, index + 1);
     } else {
       index += 1;
     }
+  }
+  if (runnerKeys === 0 && usesKeys === 0) {
+    findings.push(unreadable(context, start - 1, 'job without a runner selector'));
   }
   return findings;
 }
@@ -131,14 +147,22 @@ function scanJobFlow(context, index, end, offset) {
     return [unreadable(context, index, 'job')];
   }
   const findings = [];
+  let runnerKeys = 0;
+  let usesKeys = 0;
   for (const member of parsed.node.entries) {
-    if (!member.keyValid || !isPlainKey(member.key)) {
+    if (!member.keyValid || !isPlainKey(member.key) || isCaseVariantKey(member.key)) {
       findings.push(unreadable(context, index, 'job key'));
     } else if (member.key === 'uses') {
+      usesKeys += 1;
       findings.push(reusableCall(context, index));
     } else if (member.key === 'runs-on') {
+      runnerKeys += 1;
+      if (runnerKeys > 1) findings.push(unreadable(context, index, 'duplicate runner selector'));
       findings.push(...scanFlowRunner(context, index, member.value));
     }
+  }
+  if (runnerKeys === 0 && usesKeys === 0) {
+    findings.push(unreadable(context, index, 'job without a runner selector'));
   }
   return findings;
 }
@@ -190,7 +214,7 @@ function scanTopLevel(context) {
     seenContent = true;
     if (isSequenceItem(text) || (isFirst && text === '---')) continue;
     const parsed = splitKey(text);
-    if (parsed === null || !isPlainKey(parsed.key)) {
+    if (parsed === null || !isPlainKey(parsed.key) || isCaseVariantKey(parsed.key)) {
       findings.push(unreadable(context, index, 'top-level key'));
     } else if (parsed.key === 'jobs' && jobsIndex !== -1) {
       findings.push(unreadable(context, index, 'second jobs key'));
@@ -234,6 +258,27 @@ function scanJobs(context, jobsIndex) {
 }
 
 /**
+ * فواصل سطور مش LF أو CRLF (CR لوحده، أو NEL أو U+2028 أو U+2029) وTab في المسافة
+ * البادئة: YAML parsers مختلفة بتفهمها بشكل مختلف عن الفاحص، فالملف كله بيتقفل.
+ *
+ * @param {string} filename اسم الملف للتقرير
+ * @param {string} content نص ملف YAML
+ * @returns {{ filename: string, lineNumber: number, line: string, reason: string } | null}
+ */
+function findAmbiguousWhitespace(filename, content) {
+  const match = /\r(?!\n)|[\u0085\u2028\u2029]|^ *\t/m.exec(content);
+  if (match === null) return null;
+  const lineNumber = content.slice(0, match.index).split('\n').length;
+  const line = content.split('\n')[lineNumber - 1].replace(/\r$/, '');
+  return {
+    filename,
+    lineNumber,
+    line,
+    reason: `${filename}:${lineNumber} has an ambiguous line separator or tab indentation the guard cannot read`,
+  };
+}
+
+/**
  * بيفحص محتوى ملف workflow واحد ويرجع السطور اللي تقدر تشغل macOS بره الحارس، وأي
  * شكل مش مفهوم. ملف من غير محتوى مفيهوش حاجة يشغّلها.
  *
@@ -242,6 +287,8 @@ function scanJobs(context, jobsIndex) {
  * @returns {{ filename: string, lineNumber: number, line: string, reason: string }[]}
  */
 export function findUnguardedMacosWorkflowLines(filename, content) {
+  const ambiguous = findAmbiguousWhitespace(filename, content);
+  if (ambiguous !== null) return [ambiguous];
   const context = { filename, lines: readLines(content) };
   const firstContent = nextContentIndex(context.lines, 0, context.lines.length);
   if (firstContent === -1) return [];

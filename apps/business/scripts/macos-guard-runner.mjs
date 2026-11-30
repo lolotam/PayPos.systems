@@ -79,6 +79,8 @@ function runnerTokens(text) {
       ? { tokens: [], understood: false }
       : { tokens: [decoded], understood: true };
   }
+  const unquoted = trimmed.replace(/"[^"]*"|'[^']*'/g, '""');
+  if (/^\[\s*,|,\s*,/.test(unquoted)) return { tokens: [], understood: false };
   const parsed = parseFlowValue(trimmed, 0);
   if (!parsed.complete || parsed.node.type !== 'seq') return { tokens: [], understood: false };
   if (trimmed.slice(parsed.end).trim() !== '') return { tokens: [], understood: false };
@@ -102,7 +104,9 @@ function runnerTokens(text) {
  * @returns {object[]} الملاحظات
  */
 function checkRunnerTokens(context, tokens, understood, lineIndex) {
-  if (!understood) return [unreadable(context, lineIndex, 'runner selector')];
+  if (!understood || tokens.length === 0) {
+    return [unreadable(context, lineIndex, 'runner selector')];
+  }
   const { filename, lines } = context;
   const findings = [];
   for (const token of tokens) {
@@ -176,7 +180,11 @@ function scanRunnerSequence(context, keyIndex, start, end) {
       if (entry.indent > itemIndent) understood = false;
       else if (entry.indent !== itemIndent || !isSequenceItem(entry.text.trim())) break;
       else {
-        const value = runnerTokens(entry.text.trim().slice(1));
+        const item = entry.text.trim().slice(1).trimStart();
+        if (item.startsWith('[')) {
+          return { findings: [unreadable(context, index, 'nested runner list')], next: index + 1 };
+        }
+        const value = runnerTokens(item);
         understood = value.understood;
         tokens.push(...value.tokens);
       }
@@ -189,20 +197,18 @@ function scanRunnerSequence(context, keyIndex, start, end) {
   };
 }
 
-/** block scalar تحت `runs-on`: محتواه هو القيمة نفسها. */
+/**
+ * block scalar تحت `runs-on`: مقفول دايمًا. مؤشرات الـ chomping والـ folding (`|-` و`>+`
+ * وغيرها) بتغيّر القيمة اللي GitHub بيقراها، والفاحص مش بيحاكيها، فمفيش شكل منها بيتحسب
+ * اختيار runner مفهوم. سطور محتواه بتتخطى عشان ما تتقراش كمفاتيح.
+ */
 function scanRunnerScalarBlock(context, index, end, childIndent) {
   const { lines } = context;
-  const tokens = [];
   let cursor = index + 1;
-  while (cursor < end) {
-    const entry = lines[cursor];
-    if (isContent(entry)) {
-      if (entry.indent <= childIndent) break;
-      tokens.push(entry.text.trim());
-    }
+  while (cursor < end && (!isContent(lines[cursor]) || lines[cursor].indent > childIndent)) {
     cursor += 1;
   }
-  return { findings: checkRunnerTokens(context, tokens, tokens.length > 0, index), next: cursor };
+  return { findings: checkRunnerTokens(context, [], false, index), next: cursor };
 }
 
 /**
