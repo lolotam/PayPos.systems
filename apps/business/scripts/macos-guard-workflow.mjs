@@ -14,7 +14,6 @@ import { join } from 'node:path';
 
 import { finding, scanFlowRunner, scanRunnerBlock, unreadable } from './macos-guard-runner.mjs';
 import {
-  indentOf,
   isContent,
   isPlainKey,
   isSequenceItem,
@@ -23,8 +22,8 @@ import {
   parseFlowValue,
   readLines,
   splitKey,
-  stripYamlComment,
 } from './macos-guard-yaml.mjs';
+import { findAmbiguousWhitespace } from './macos-guard-whitespace.mjs';
 
 /** مفاتيح الـ schema اللي الفاحص بيعتمد على كتابتها بالحروف الصغيرة بالظبط. */
 const SCHEMA_KEYS = new Set(['jobs', 'runs-on', 'uses', 'steps']);
@@ -257,59 +256,6 @@ function scanJobs(context, jobsIndex) {
     index = nextContentIndex(lines, bodyEnd, lines.length);
   }
   return findings;
-}
-
-/** رأس block scalar (`|` أو `>` مع chomping أو رقم إزاحة) في آخر قيمة السطر. */
-const BLOCK_SCALAR_HEADER = /(?:^|[:-]\s+)[|>](?:[+-]?[1-9]?|[1-9][+-])\s*$/;
-
-/**
- * أول سطر فيه Tab في المسافة البادئة البنيوية. محتوى block scalar (`run: |`) مش بنية
- * YAML: السطور الأعمق من سطر الرأس بتتخطى، فـTab جوه سكريبت مقبول. أي Tab في مسافة سطر
- * مش أعمق من الرأس (أو قبل أي رأس) بيفضل مقفول.
- *
- * @param {string[]} rawLines سطور الملف
- * @returns {number} رقم السطر (من 1)، أو -1 لما مفيش
- */
-function findTabIndentedLine(rawLines) {
-  let blockIndent = -1;
-  for (let index = 0; index < rawLines.length; index += 1) {
-    const raw = rawLines[index];
-    const indent = indentOf(raw);
-    if (blockIndent >= 0) {
-      if (raw.trim() === '' || indent > blockIndent) continue;
-      blockIndent = -1;
-    }
-    if (raw[indent] === '\t') return index + 1;
-    if (BLOCK_SCALAR_HEADER.test(stripYamlComment(raw).trimEnd())) blockIndent = indent;
-  }
-  return -1;
-}
-
-/**
- * فواصل سطور مش LF أو CRLF (CR لوحده، أو NEL أو U+2028 أو U+2029) وTab في المسافة
- * البادئة البنيوية: YAML parsers مختلفة بتفهمها بشكل مختلف عن الفاحص، فالملف كله بيتقفل.
- * محتوى block scalar الحرفي مش بنية، فالـTab جواه مقبول.
- *
- * @param {string} filename اسم الملف للتقرير
- * @param {string} content نص ملف YAML
- * @returns {{ filename: string, lineNumber: number, line: string, reason: string } | null}
- */
-function findAmbiguousWhitespace(filename, content) {
-  const rawLines = content.split('\n').map((raw) => raw.replace(/\r$/, ''));
-  const separator = /\r(?!\n)|[\u0085\u2028\u2029]/.exec(content);
-  const separatorLine =
-    separator === null ? -1 : content.slice(0, separator.index).split('\n').length;
-  const lineNumber = [separatorLine, findTabIndentedLine(rawLines)]
-    .filter((n) => n > 0)
-    .sort((x, y) => x - y)[0];
-  if (lineNumber === undefined) return null;
-  const line = rawLines[lineNumber - 1];
-  return {
-    filename,
-    lineNumber,
-    line,
-    reason: `${filename}:${lineNumber} has an ambiguous line separator or tab indentation the guard cannot read`,
-  };
 }
 
 /**

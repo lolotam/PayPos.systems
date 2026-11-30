@@ -151,7 +151,7 @@ describe('defensive corrections of the workflow scanner (#1411)', () => {
 
   it('still accepts ordinary hosted jobs', () => {
     assert.deepEqual(job('runs-on: ubuntu-latest', 'steps:', '  - run: echo ok'), []);
-    assert.deepEqual(job('runs-on: [ubuntu-latest, windows-2022]'), []);
+    assert.deepEqual(job('runs-on: [ubuntu-latest, ubuntu-24.04]'), []);
     assert.deepEqual(job('runs-on:', '  - ubuntu-24.04'), []);
     assert.deepEqual(scan('jobs:', '  build: { runs-on: ubuntu-latest, steps: [] }'), []);
   });

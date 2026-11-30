@@ -128,7 +128,21 @@ function checkRunnerTokens(context, tokens, understood, lineIndex) {
       );
     }
   }
+  if (findings.length === 0 && new Set(tokens.map(osFamily)).size > 1) {
+    findings.push(
+      finding(
+        context,
+        lineIndex,
+        `${filename}:${lines[lineIndex].line} combines runner labels of different operating systems, which no GitHub-hosted runner satisfies`,
+      ),
+    );
+  }
   return findings;
+}
+
+/** عائلة نظام التشغيل من اسم label معتمد (`ubuntu-24.04` → `ubuntu`). */
+function osFamily(label) {
+  return label.split('-')[0];
 }
 
 /**
