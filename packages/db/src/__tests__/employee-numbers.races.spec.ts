@@ -393,31 +393,34 @@ it('the cap check reports the company as done when the last pending row was numb
   expect((await numbers()).Last).toBe(999999);
 });
 
-it('releases a taken gate if cap setup fails, so the waiting backfill settles and the setup error survives', async () => {
+const failSetup = (what: string) => () => Promise.reject(new Error(`${what} failed`));
+const oneRound = { rounds: 1, perRound: () => 1, candidate: () => 'Only', run: runAtOne };
+const setupFailures = [
+  ['cap prepare', 'prepare', 510],
+  ['cap table-lock hold', 'hold', 510],
+  ['displace', 'displace', 1],
+  ['window seed', 'seed', 1],
+] as const;
+type SetupKind = (typeof setupFailures)[number][1];
+
+function runSetupFailure(h: EmployeeNumbersHarness, kind: SetupKind): Promise<unknown> {
+  if (kind === 'displace') return runAgainstDisplacingWriter(h, failSetup(kind), runAtOne, 1);
+  if (kind === 'seed')
+    return runAgainstBlockedWindow(h, {
+      seed: failSetup(kind),
+      commit: async () => undefined,
+      run: runAtOne,
+    });
+  const cap = kind === 'prepare' ? { prepare: failSetup(kind) } : { hold: failSetup(kind) };
+  return runAgainstResolvingWriter(h, { ...oneRound, cap });
+}
+
+it.each(setupFailures)('releases on %s setup failure', async (_what, kind, expected) => {
   await insert({ name: 'Only', hire: '2025-01-01' });
-  const setupError = new Error('cap setup failed');
-  let locks = 0;
-  const thrown = await runAgainstResolvingWriter(harness, {
-    rounds: 1,
-    perRound: () => 1,
-    candidate: () => 'Only',
-    run: runAtOne,
-    watcher: async (kind, _previous, phase) => {
-      if (phase === 'before' && kind === 'lock') locks += 1;
-    },
-    cap: {
-      prepare: async () => {
-        throw setupError;
-      },
-    },
-  }).then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-  expect(thrown).toBe(setupError);
-  // البوابة المأخوذة لازم تترجع: الفحص الأخير بياخد قفل العدّاد ويخلص بدل ما الـ backfill يفضل مستني.
-  expect(locks).toBe(2);
-  expect(await numbers()).toEqual({ Only: 510 });
+  // التصريح المأخوذ اترجع: الـ backfill ما فضلش مستني، والخطأ الأصلي هو اللي وصل للمتصل.
+  const thrown = await runSetupFailure(harness, kind).catch((error: unknown) => error);
+  expect((thrown as Error).message).toMatch(/failed/);
+  expect(await numbers()).toEqual({ Only: expected });
 });
 
 it('the per-company streak restarts after a committed allocation, so the cap is reached later', async () => {

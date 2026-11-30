@@ -1,4 +1,4 @@
-import { EMPLOYEE_NUMBER_MAX, firstFreeEmployeeNumber } from '@pospay/domain';
+import { firstFreeEmployeeNumber, hasEmployeeNumberRangeCapacity } from '@pospay/domain';
 import { sql } from 'drizzle-orm';
 import type postgres from 'postgres';
 
@@ -148,8 +148,9 @@ type CompanyState =
  * والدفعة اللي ما اتطبقتش لأن صفوفها سبق ترقيمها من معاملة تانية بتُعاد جدولتها على أساس التقدّم
  * الحقيقي: لو فضل في الشركة صفوف بلا رقم، تنتهي المعاملة وتتحرر الأقفال قبل الدفعة التالية. بعد
  * MAX_BATCH_ATTEMPTS دفعات متتالية بلا تخصيص، تفحص الخطوة حالة الشركة من لقطة واحدة. لو اكتملت تنتهي
- * بنجاح، ولو الشغل باقٍ ترجع رفضاً قابلاً لإعادة التشغيل، ولو النطاق امتلأ ترجع خطأ الامتلاء — من غير
- * ما الخطوة تطلع من الشركة دي قبل ما تكمّل باقي الشركات، لأن مسار الامتلاء في الدفعة نفسها بيكمل كمان.
+ * بنجاح، ولو الشغل باقٍ ترجع رفضاً قابلاً لإعادة التشغيل. لو النطاق امتلأ، الخطوة بتسجّل الامتلاء
+ * وبتكمّل باقي الشركات قبل إعلان خطأ الامتلاء. بعد التأكّد من الامتلاء، رفض التزاحم في شركة لاحقة
+ * يسمح بالانتقال للشركة اللي بعدها. أي خطأ تاني يُرمى فوراً كما هو.
  * أي دفعة خصّصت أرقاماً واتعمل لها commit بتصفّر العدّاد.
  *
  * ولو قفل المرشّحين سقط أي مرشّح (معاملة تانية رقّمته أو مسحته بين قراءتنا وقفلنا)، بتراجع المحاولة
@@ -181,33 +182,42 @@ export async function assignEmployeeNumbers(
     // واحد بتاخد ميزانية جديدة كل مرة، فكان ممكن السطر يدور على نفسه من غير ما يرجع أبداً. الحدّ
     // هو MAX_BATCH_ATTEMPTS نفسه، من غير رقم أو إعداد جديد.
     let rescheduledBatches = 0;
-    for (;;) {
-      const batch = await app.withTenant(companyId, (tx) =>
-        numberOneBatch(tx, companyId, batchSize, tracked, maxTracked),
-      );
-      counts.read += batch.read;
-      counts.assigned += batch.assigned;
-      counts.exhausted += batch.exhausted;
-      if (batch.done || batch.exhausted > 0) break;
-      if (batch.assigned > 0) {
-        // دفعة اتكتبت واتلزمت: ميزانية إعادة الجدولة بتبدأ من جديد.
-        rescheduledBatches = 0;
-        continue;
+    try {
+      for (;;) {
+        const batch = await app.withTenant(companyId, (tx) =>
+          numberOneBatch(tx, companyId, batchSize, tracked, maxTracked),
+        );
+        counts.read += batch.read;
+        counts.assigned += batch.assigned;
+        counts.exhausted += batch.exhausted;
+        if (batch.done || batch.exhausted > 0) break;
+        if (batch.assigned > 0) {
+          // دفعة اتكتبت واتلزمت: ميزانية إعادة الجدولة بتبدأ من جديد.
+          rescheduledBatches = 0;
+          continue;
+        }
+        // دفعة معادة جدولةً وما كتبتش رقم: العدّاد بيزيد، والحدّ هو MAX_BATCH_ATTEMPTS.
+        rescheduledBatches += 1;
+        if (rescheduledBatches < MAX_BATCH_ATTEMPTS) continue;
+        // الحدّ اتبلّغ: قبل الرفض لازم نعرف الشركة خلصت فعلاً ولا النطاق امتلأ، فالرفض القابل
+        // لإعادة التشغيل ما ينفعش يختفي سبب حقيقي.
+        const state = await app.withTenant(companyId, (tx) => inspectCompanyState(tx, companyId));
+        if (state.kind === 'done') break;
+        if (state.kind === 'exhausted') {
+          // نفس مسار الامتلاء العادي: الشركة خلصت من حقها والنطاق امتلأ، والباقي شركات بتتعمل قبل
+          // ما الخطأ يتعلن في الآخر. الرفض القابل لإعادة التشغيل مخصوص للشغل اللي فاضل.
+          counts.exhausted += state.exhausted;
+          break;
+        }
+        throw new EmployeeNumbersBatchAbandonedError();
       }
-      // دفعة معادة جدولةً وما كتبتش رقم: العدّاد بيزيد، والحدّ هو MAX_BATCH_ATTEMPTS.
-      rescheduledBatches += 1;
-      if (rescheduledBatches < MAX_BATCH_ATTEMPTS) continue;
-      // الحدّ اتبلّغ: قبل الرفض لازم نعرف الشركة خلصت فعلاً ولا النطاق امتلأ، فالرفض القابل
-      // لإعادة التشغيل ما ينفعش يختفي سبب حقيقي.
-      const state = await app.withTenant(companyId, (tx) => inspectCompanyState(tx, companyId));
-      if (state.kind === 'done') break;
-      if (state.kind === 'exhausted') {
-        // نفس مسار الامتلاء العادي: الشركة خلصت من حقها والنطاق امتلأ، والباقي شركات بتتعمل قبل
-        // ما الخطأ يتعلن في الآخر. الرفض القابل لإعادة التشغيل مخصوص للشغل اللي فاضل.
-        counts.exhausted += state.exhausted;
-        break;
+    } catch (error) {
+      // خطأ تزاحم معروف بس: لو امتلاء شركة اتأكد بالفعل، نتجاوز الشركة دي ونكمّل الباقي، وبعدين
+      // الامتلاء الدائم هو اللي يتعلن. أي خطأ تاني (قاعدة بيانات، مفتاح فريد، أو خطأ قاتل) يُرمى
+      // كما هو من غير ما يتحوّل لرفض قابل لإعادة التشغيل.
+      if (!(error instanceof EmployeeNumbersBatchAbandonedError) || counts.exhausted === 0) {
+        throw error;
       }
-      throw new EmployeeNumbersBatchAbandonedError();
     }
   }
   if (counts.exhausted > 0) throw new EmployeeNumbersExhaustedError();
@@ -348,8 +358,9 @@ async function finishSkippedBatch(
  * الامتلاء بيتّشت من **عدد** الأرقام المشغولة مقارنةً بسعة النطاق، مش من قائمة الأرقام: سعة النطاق من
  * العدّاد لآخر رقم مسموح هي `EMPLOYEE_NUMBER_MAX - العدّاد + 1`، والمشغول هو عدد الموظفين اللي أرقامهم
  * من العدّاد فما فوق. الفهرس الفريد غير الجزئي على (company_id, employee_number) بيضمن إن كل رقم
- * مشغول مرة واحدة، وconstraint النطاق بيضمن إن كل رقم مشغول داخل 1..999999، فالفرق بين السعة
- * والمشغول هو بالظبط عدد الأرقام الحرة في النطاق — من غير ما نولّد مليون صف ولا نبني قائمة أرقام.
+ * مشغول مرة واحدة، وconstraint النطاق بيضمن إن كل رقم مشغول داخل 1..999999. خطوة DB بتمرّر العدّاد
+ * والمشغول بس لقرار `hasEmployeeNumberRangeCapacity` في نواة domain — من غير ما نولّد مليون صف ولا
+ * نبني قائمة أرقام، ومن غير ما تتكرّر قاعدة الامتلاء خارج النواة.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
@@ -360,18 +371,28 @@ async function inspectCompanyState(tx: Tx, companyId: string): Promise<CompanySt
   const counter = await lockCounter(tx, companyId);
   if (counter === null) return { kind: 'done' };
   const [state] = await tx.execute<{ pending: number; occupied: number }>(sql`
-    SELECT
-      (SELECT count(*)::int FROM employees e
-        WHERE e.company_id = ${companyId} AND e.employee_number IS NULL) AS pending,
-      (SELECT count(*)::int FROM employees e
-        WHERE e.company_id = ${companyId} AND e.employee_number >= ${counter}) AS occupied`);
-  const pending = state?.pending ?? 0;
-  const occupied = state?.occupied ?? 0;
+    WITH pending AS (
+      SELECT count(*)::int AS count FROM employees e
+      WHERE e.company_id = ${companyId} AND e.employee_number IS NULL
+    )
+    SELECT pending.count AS pending,
+      CASE WHEN pending.count > 0 THEN (
+        SELECT count(*)::int FROM employees e
+        WHERE e.company_id = ${companyId} AND e.employee_number >= ${counter}
+      ) ELSE 0 END AS occupied
+    FROM pending`);
+  // اللقطة لازم ترجع صف واحد. الغياب معناه إن الفحص نفسه ما اتنفّذش، فالتعامل معاه كـ «خلص» يخفي
+  // شغل حقيقي؛ لذلك الخطوة تفشل مغلق بدل ما تعلن نجاحاً أو امتلاءً من غير دليل.
+  if (state === undefined) throw new Error('employee-number cap inspection returned no row');
+  const { pending, occupied } = state;
   // الخلوص له الأولوية: مفيش صف بلا رقم في اللقطة دي، فالشركة خلصت — حتى لو النطاق ممتلئ.
   if (pending === 0) return { kind: 'done' };
-  const capacity = Math.max(0, EMPLOYEE_NUMBER_MAX - counter + 1);
-  // الصفوف بلا رقم كلها مش هتاخد رقم: النطاق ممتلئ. عددها هو عدد الصفوف اللي ما اتقدرش ترقم.
-  if (occupied >= capacity) return { kind: 'exhausted', exhausted: pending };
+  // قرار السعة حسابي خالص في نواة domain: DB بيمرّر الأدلة من اللقطة الواحدة فقط، من غير ما يولّد
+  // أرقاماً أو يحسب قاعدة الامتلاء تاني.
+  if (!hasEmployeeNumberRangeCapacity(counter, occupied)) {
+    // الصفوف بلا رقم كلها مش هتاخد رقم: النطاق ممتلئ. عددها هو عدد الصفوف اللي ما اتقدرش ترقم.
+    return { kind: 'exhausted', exhausted: pending };
+  }
   return { kind: 'work' };
 }
 
@@ -568,11 +589,14 @@ async function countPendingCandidates(
   rows: readonly { id: string }[],
 ): Promise<number> {
   if (rows.length === 0) return 0;
-  const pending = await tx.execute<{ id: string }>(sql`
-    SELECT e.id FROM employees e
+  // بنحتاج عدد المرشّحين لقياس التقدّم، فبنرجّع العدد من الاستعلام نفسه.
+  const [row] = await tx.execute<{ pending: number }>(sql`
+    SELECT count(*)::int AS pending FROM employees e
     JOIN jsonb_to_recordset(${candidatePayload(rows.map((row) => row.id))}::jsonb) AS v(id uuid, ord integer) ON e.id = v.id
     WHERE e.company_id = ${companyId} AND e.employee_number IS NULL`);
-  return pending.length;
+  // صف المجمّع مفروض موجود دايماً؛ غيابه معناه إن الفحص ما اتنفّذش، فبنفشل مغلق بدل ما نفترض تقدّماً.
+  if (row === undefined) throw new Error('pending-candidate inspection returned no row');
+  return row.pending;
 }
 
 /**

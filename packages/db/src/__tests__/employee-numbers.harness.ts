@@ -229,6 +229,7 @@ export async function waitForBlockedBackend(
  */
 export class TransactionGate {
   private readonly waiting: Array<() => void> = [];
+  private readonly taken: Array<() => void> = [];
   private open: () => void = () => {};
   private signalled: Promise<void> = new Promise<void>((resolve) => {
     this.open = resolve;
@@ -248,7 +249,10 @@ export class TransactionGate {
   async take(): Promise<() => void> {
     for (;;) {
       const open = this.waiting.shift();
-      if (open !== undefined) return open;
+      if (open !== undefined) {
+        this.taken.push(open);
+        return open;
+      }
       this.signalled = new Promise<void>((resolve) => {
         this.open = resolve;
       });
@@ -257,10 +261,10 @@ export class TransactionGate {
     }
   }
 
-  /** يفتح البوابة للكل: المعاملات اللي بعد الجولات الأخيرة ما بتنتظرش تصريح. */
+  /** يفتح البوابة للكل: التصاريح المأخوذة لازم ترجع حتى لو التجهيز فشل، والجولات الباقية ما تنتظرش. */
   release(): void {
     this.released = true;
-    for (const resolve of this.waiting.splice(0)) resolve();
+    for (const resolve of [...this.taken.splice(0), ...this.waiting.splice(0)]) resolve();
   }
 }
 
@@ -309,18 +313,12 @@ export async function runCapRound(
   cap: CapRound,
 ): Promise<void> {
   const open = await takeGate(gate, settled, 'the cap round');
-  try {
-    await cap.prepare?.(owner);
-    await locker.begin(async (tx) => {
-      await cap.hold?.(tx);
-      open();
-      await waitForBlockedBackend(owner, pid);
-    });
-  } catch (error) {
-    // التصريح المأخوذ لازم يترجع حتى لو التجهيز فشل قبل ما المعاملة تفتح، وإلا الـ backfill يفضل مستنيه.
+  await cap.prepare?.(owner);
+  await locker.begin(async (tx) => {
+    await cap.hold?.(tx);
     open();
-    throw error;
-  }
+    await waitForBlockedBackend(owner, pid);
+  });
 }
 
 /**
@@ -431,8 +429,12 @@ function statementText(query: unknown): string {
 function statementKind(query: unknown): StatementKind {
   const text = statementText(query);
   if (text.includes('employee_number_sequences') && text.includes('FOR UPDATE')) return 'lock';
+  // UPDATE بيستخدم نفس حمولة الـ JSON وشرط `IS NULL`، لكنه كتابة مش دليل البتر. لازم يتفرّز الأول
+  // عشان مراقب الترتيب ما يعتبرش جملة التحديث دليلاً على إن البتر حصل.
+  if (text.includes('UPDATE employees')) return 'other';
   if (text.includes('ORDER BY hire_date') || text.includes('count(*)::int')) return 'read';
   if (
+    text.includes('SELECT e.id FROM employees e') &&
     text.includes('jsonb_to_recordset') &&
     text.includes('IS NULL') &&
     !text.includes('FOR NO KEY UPDATE')

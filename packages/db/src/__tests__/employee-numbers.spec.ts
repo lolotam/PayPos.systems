@@ -335,15 +335,13 @@ it('refuses a migration role that is neither superuser nor BYPASSRLS, with a fix
   }
 });
 
+const dup = (s: EmployeeSeed) => expect(insert(A, s)).rejects.toMatchObject({ code: '23505' });
+
 it('the unique index rejects a repeat inside one company, deleted employees included, and allows it across companies', async () => {
   await insert(A, { name: 'Alive', hire: '2025-01-01', number: 7 });
-  await expect(insert(A, { name: 'Twin', hire: '2025-01-01', number: 7 })).rejects.toMatchObject({
-    code: '23505',
-  });
+  await dup({ name: 'Twin', hire: '2025-01-01', number: 7 });
   await insert(A, { name: 'Gone', hire: '2025-01-01', number: 8, deleted: true });
-  await expect(insert(A, { name: 'Reuse', hire: '2025-01-01', number: 8 })).rejects.toMatchObject({
-    code: '23505',
-  });
+  await dup({ name: 'Reuse', hire: '2025-01-01', number: 8 });
   await expect(insert(B, { name: 'Elsewhere', hire: '2025-01-01', number: 7 })).resolves.toBeTypeOf(
     'string',
   );
@@ -365,20 +363,35 @@ it('the migration sanitiser keeps the fixed batch-abandoned refusal and still fi
   expect(filtered.message).toBe('Migration data step employee-numbers failed (sqlstate=unknown)');
 });
 
+it('confirmed exhaustion outranks contention after a later tenant commits a batch', async () => {
+  await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},1000000)`;
+  await insert(A, { name: 'Stuck', hire: '2025-01-01' });
+  await insert(B, { name: 'Later', hire: '2025-01-01' });
+  let calls = 0;
+  const faulting = {
+    withTenant: async (id, work, options) =>
+      id === B.company && ++calls > 1
+        ? Promise.reject(new EmployeeNumbersBatchAbandonedError())
+        : app.withTenant(id, work, options),
+  } as Parameters<typeof assignEmployeeNumbers>[1];
+  const failure = await assignEmployeeNumbers(owner, faulting).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(EmployeeNumbersExhaustedError);
+  expect({ rows: await numbers(B), calls }).toEqual({ rows: { Later: 1 }, calls: 2 });
+});
+
 it('employee_number_sequences is FORCE RLS: cross-tenant read, insert, update and delete all fail', async () => {
   const [flags] =
     await owner`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'employee_number_sequences'`;
   expect(flags).toMatchObject({ relrowsecurity: true, relforcerowsecurity: true });
   await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${B.company},5)`;
   const asA = <T>(work: (tx: Tx) => Promise<T>) => app.withTenant(A.company, work);
+  const rejectsA = (work: (tx: Tx) => Promise<unknown>) => expect(asA(work)).rejects.toThrow();
   expect(
     await asA((tx) => tx.execute(sql`SELECT next_number FROM employee_number_sequences`)),
   ).toHaveLength(0);
-  await expect(
-    asA((tx) =>
-      tx.execute(sql`INSERT INTO employee_number_sequences(company_id) VALUES (${B.company})`),
-    ),
-  ).rejects.toThrow();
+  await rejectsA((tx) =>
+    tx.execute(sql`INSERT INTO employee_number_sequences(company_id) VALUES (${B.company})`),
+  );
   expect(
     await asA((tx) =>
       tx.execute(
@@ -386,16 +399,12 @@ it('employee_number_sequences is FORCE RLS: cross-tenant read, insert, update an
       ),
     ),
   ).toHaveLength(0);
-  await expect(
-    asA((tx) => tx.execute(sql`DELETE FROM employee_number_sequences`)),
-  ).rejects.toThrow();
-  await expect(
-    asA((tx) =>
-      tx.execute(
-        sql`UPDATE employee_number_sequences SET company_id = ${A.company} WHERE company_id = ${B.company}`,
-      ),
+  await rejectsA((tx) => tx.execute(sql`DELETE FROM employee_number_sequences`));
+  await rejectsA((tx) =>
+    tx.execute(
+      sql`UPDATE employee_number_sequences SET company_id = ${A.company} WHERE company_id = ${B.company}`,
     ),
-  ).rejects.toThrow();
+  );
   expect(await counter(B)).toBe(5);
 });
 
