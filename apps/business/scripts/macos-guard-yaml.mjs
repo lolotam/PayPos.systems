@@ -323,50 +323,68 @@ function parseQuoted(text, start) {
   return { node: { type: 'scalar', text: value, offset: start, valid: false }, end: index };
 }
 
-function parseFlowSequence(text, start) {
-  const elements = [];
-  let index = start + 1;
-  while (index < text.length) {
-    const ch = text[index];
-    if (ch === ']')
-      return { node: { type: 'seq', items: elements }, end: index + 1, complete: true };
-    if (ch === ',' || /\s/.test(ch)) {
-      index += 1;
-      continue;
-    }
-    const before = index;
-    const parsed = parseFlowValue(text, index);
-    elements.push(parsed.node);
-    index = parsed.end > before ? parsed.end : before + 1;
-  }
-  return { node: { type: 'seq', items: elements }, end: index, complete: false };
+function skipFlowSpaces(text, from) {
+  let index = from;
+  while (index < text.length && /\s/.test(text[index])) index += 1;
+  return index;
 }
 
+/** عنصر flow متداخل ناقص: عدم الاكتمال بيتعمّم على الأب (fail closed). */
+function isBrokenChild(parsed) {
+  return parsed.complete === false;
+}
+
+/**
+ * قائمة flow `[...]`. العناصر لازم تتفصل بفاصلة واحدة بالظبط: فاصلة في الأول أو فاصلتين
+ * ورا بعض أو عنصرين من غير فاصلة بينهم بيخلّوا القائمة `complete: false` (مش مفهومة)،
+ * أما الفاصلة الأخيرة قبل `]` فمسموحة زي ما YAML بيسمح بيها.
+ */
+function parseFlowSequence(text, start) {
+  const items = [];
+  let index = skipFlowSpaces(text, start + 1);
+  while (index < text.length) {
+    if (text[index] === ']') {
+      return { node: { type: 'seq', items }, end: index + 1, complete: true };
+    }
+    if (text[index] === ',') break;
+    const parsed = parseFlowValue(text, index);
+    if (isBrokenChild(parsed) || parsed.end <= index) break;
+    items.push(parsed.node);
+    index = skipFlowSpaces(text, parsed.end);
+    if (text[index] === ',') index = skipFlowSpaces(text, index + 1);
+    else if (text[index] !== ']') break;
+  }
+  return { node: { type: 'seq', items }, end: index, complete: false };
+}
+
+/**
+ * خريطة flow `{...}`: نفس قاعدة الفواصل بتاعة القوائم. المفتاح من غير قيمة (`{a}`) مقبول
+ * وقيمته null.
+ */
 function parseFlowMapping(text, start) {
   const entries = [];
-  let index = start + 1;
+  let index = skipFlowSpaces(text, start + 1);
   while (index < text.length) {
-    const ch = text[index];
-    if (ch === '}') return { node: { type: 'map', entries }, end: index + 1, complete: true };
-    if (ch === ',' || /\s/.test(ch)) {
-      index += 1;
-      continue;
+    if (text[index] === '}') {
+      return { node: { type: 'map', entries }, end: index + 1, complete: true };
     }
-    const before = index;
+    if (text[index] === ',') break;
     const key = parseFlowScalar(text, index, true);
-    index = key.end > before ? key.end : before + 1;
-    while (index < text.length && /\s/.test(text[index])) index += 1;
+    if (key.end <= index) break;
+    index = skipFlowSpaces(text, key.end);
     let childNode = null;
     if (text[index] === ':') {
-      index += 1;
-      while (index < text.length && /\s/.test(text[index])) index += 1;
+      index = skipFlowSpaces(text, index + 1);
       if (index < text.length && text[index] !== ',' && text[index] !== '}') {
         const parsed = parseFlowValue(text, index);
+        if (isBrokenChild(parsed) || parsed.end <= index) break;
         childNode = parsed.node;
-        index = parsed.end > index ? parsed.end : index + 1;
+        index = skipFlowSpaces(text, parsed.end);
       }
     }
     entries.push({ key: key.node.text, keyValid: key.node.valid, value: childNode });
+    if (text[index] === ',') index = skipFlowSpaces(text, index + 1);
+    else if (text[index] !== '}') break;
   }
   return { node: { type: 'map', entries }, end: index, complete: false };
 }

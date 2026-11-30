@@ -330,4 +330,94 @@ describe('the third correction of the workflow scanner (#1395)', () => {
     ].join('\n');
     assert.deepEqual(findUnguardedMacosWorkflowLines('other.yml', sample), []);
   });
+
+  describe('flow separators (#1411)', () => {
+    const bad = [
+      '[ubuntu-latest,, windows-latest]',
+      '[, ubuntu-latest]',
+      '["ubuntu-latest" "windows-latest"]',
+      '[ubuntu-latest, windows-latest',
+      '[[ubuntu-latest] [windows-latest]]',
+    ];
+    for (const value of bad) {
+      it('fails closed on direct runs-on ' + value, () => {
+        const sample = ['jobs:', '  a:', '    runs-on: ' + value].join('\n');
+        const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
+        assert.equal(findings.length, 1);
+        assert.match(findings[0].reason, /cannot read/);
+      });
+      it('fails closed on flow-mapped job runs-on ' + value, () => {
+        const sample = ['jobs:', '  a: { runs-on: ' + value + ', steps: [] }'].join('\n');
+        const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
+        assert.equal(findings.length, 1);
+        assert.match(findings[0].reason, /cannot read/);
+      });
+    }
+
+    it('fails closed on a flow map missing a comma between entries', () => {
+      const sample = ['jobs:', '  a: { runs-on: ubuntu-latest steps: [] }'].join('\n');
+      assert.equal(findUnguardedMacosWorkflowLines('other.yml', sample).length, 1);
+    });
+
+    it('accepts well-formed lists, including a trailing comma, direct and flow-mapped', () => {
+      const sample = [
+        'jobs:',
+        '  a:',
+        '    runs-on: [ubuntu-latest, windows-latest,]',
+        '  b: { runs-on: [ubuntu-24.04,], steps: [] }',
+        '  c: { runs-on: [ ubuntu-latest , windows-latest ], steps: [], }',
+      ].join('\n');
+      assert.deepEqual(findUnguardedMacosWorkflowLines('other.yml', sample), []);
+    });
+  });
+
+  describe('tab handling (#1411)', () => {
+    it('accepts a tab inside literal and folded block script content', () => {
+      const sample = [
+        'jobs:',
+        '  a:',
+        '    runs-on: ubuntu-24.04',
+        '    steps:',
+        '      - run: |',
+        '          printf a',
+        '          \tindented-with-tab',
+        '',
+        '        \tdeeper',
+        '      - run: >-',
+        '          \tfolded tab',
+      ].join('\n');
+      assert.deepEqual(findUnguardedMacosWorkflowLines('other.yml', sample), []);
+    });
+
+    it('still rejects structural tab indentation, also right after a block scalar ends', () => {
+      const structural = ['jobs:', '  a:', '\truns-on: macos-latest'].join('\n');
+      assert.equal(findUnguardedMacosWorkflowLines('other.yml', structural).length, 1);
+      const afterBlock = [
+        'jobs:',
+        '  a:',
+        '    runs-on: ubuntu-24.04',
+        '    steps:',
+        '      - run: |',
+        '          echo ok',
+        '  \tb:',
+        '    runs-on: macos-latest',
+      ].join('\n');
+      const findings = findUnguardedMacosWorkflowLines('other.yml', afterBlock);
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].lineNumber, 7);
+      assert.match(findings[0].reason, /tab indentation/);
+    });
+
+    it('rejects a column-zero tab even right below a block scalar header', () => {
+      const sample = [
+        'jobs:',
+        '  a:',
+        '    runs-on: ubuntu-24.04',
+        '    steps:',
+        '      - run: |',
+        '\tnot-content',
+      ].join('\n');
+      assert.equal(findUnguardedMacosWorkflowLines('other.yml', sample).length, 1);
+    });
+  });
 });

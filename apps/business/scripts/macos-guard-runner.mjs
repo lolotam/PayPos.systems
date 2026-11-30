@@ -79,8 +79,6 @@ function runnerTokens(text) {
       ? { tokens: [], understood: false }
       : { tokens: [decoded], understood: true };
   }
-  const unquoted = trimmed.replace(/"[^"]*"|'[^']*'/g, '""');
-  if (/^\[\s*,|,\s*,/.test(unquoted)) return { tokens: [], understood: false };
   const parsed = parseFlowValue(trimmed, 0);
   if (!parsed.complete || parsed.node.type !== 'seq') return { tokens: [], understood: false };
   if (trimmed.slice(parsed.end).trim() !== '') return { tokens: [], understood: false };
