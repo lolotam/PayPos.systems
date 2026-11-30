@@ -117,7 +117,7 @@ jobs:
 
       # قواعد الحارس الست لازم تتثبت على كل تشغيل للـ workflow ده، مش بس بإيد واحدة.
       - name: macOS guard tests
-        run: node --test apps/business/scripts/macos-guard.test.mjs apps/business/scripts/macos-guard-github.test.mjs apps/business/scripts/macos-guard-runner.test.mjs apps/business/scripts/macos-guard-workflow.test.mjs apps/business/scripts/macos-guard-flow-whitespace.test.mjs apps/business/scripts/native-flavour.test.mjs
+        run: node --test apps/business/scripts/macos-guard.test.mjs apps/business/scripts/macos-guard-accounting.test.mjs apps/business/scripts/macos-guard-admission.test.mjs apps/business/scripts/macos-guard-github.test.mjs apps/business/scripts/macos-guard-hardening.test.mjs apps/business/scripts/macos-guard-history.test.mjs apps/business/scripts/macos-guard-runner.test.mjs apps/business/scripts/macos-guard-slots.test.mjs apps/business/scripts/macos-guard-time.test.mjs apps/business/scripts/macos-guard-workflow.test.mjs apps/business/scripts/macos-guard-flow-whitespace.test.mjs apps/business/scripts/native-flavour.test.mjs
 
   android:
     name: android ${{ matrix.flavour }}
@@ -200,10 +200,10 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # قرار القبول بيتاخد على Ubuntu قبل أي runner على macOS (ADR-0055 قرار 6). المستودع العام
-  # مفيش دقايق مجانية بتفتّح، فمفيش حجز ولا عدّ؛ المستودع الخاص بيحجز خانة من K.
+  # قرار القبول بيتاخد على Ubuntu قبل أي runner على macOS (ADR-0055 قرار 6). بيقرأ التاريخ مرة واحدة
+  # للنسختين مع بعض عشان نحدّ طلبات GitHub API (#618).
   macos-preflight:
-    name: macOS admission ${{ matrix.flavour }}
+    name: macOS admission
     needs: changes
     if: needs.changes.outputs.app == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -211,10 +211,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        flavour: [staging, production]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -226,14 +222,14 @@ jobs:
       - name: Admit
         env:
           MACOS_GUARD_MODE: ${{ toJSON(github.event.repository.private) == 'false' && inputs.guard != 'enforce' && 'public' || 'enforce' }}
-          MACOS_GUARD_FLAVOUR: ${{ matrix.flavour }}
+          MACOS_GUARD_FLAVOURS: staging,production
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node apps/business/scripts/macos-guard.mjs admit
 
   # نفس القرار على الـ PR، بس من غير حق الكتابة: فالمستودع العام بيمشي، والخاص بيرفض
   # (فحص iOS على الـ PR بيتعمل بispatch على فرع الـ PR).
   macos-preflight-pr:
-    name: macOS admission (PR) ${{ matrix.flavour }}
+    name: macOS admission (PR)
     needs: changes
     if: needs.changes.outputs.app == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.ios_pr == 'true'
     runs-on: ubuntu-latest
@@ -241,10 +237,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        flavour: [staging, production]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -253,7 +245,7 @@ jobs:
       - name: Admit
         env:
           MACOS_GUARD_MODE: ${{ toJSON(github.event.repository.private) == 'false' && inputs.guard != 'enforce' && 'public' || 'enforce' }}
-          MACOS_GUARD_FLAVOUR: ${{ matrix.flavour }}
+          MACOS_GUARD_FLAVOURS: staging,production
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node apps/business/scripts/macos-guard.mjs admit
 

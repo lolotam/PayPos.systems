@@ -39,6 +39,17 @@ function iosFlavourPhaseScript() {
   return match[1].replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"');
 }
 
+/** مدخلات الـ build phase كما هي معلنة في ملف المشروع. */
+function iosFlavourPhaseInputs() {
+  const pbxproj = readFileSync(scriptPath('../ios/App/App.xcodeproj/project.pbxproj'), 'utf8');
+  const match = /inputPaths = \(([\s\S]*?)\n\s*\);/.exec(pbxproj);
+  assert.ok(match !== null, 'the Xcode project declares no input paths');
+  return match[1]
+    .split('\n')
+    .map((line) => line.trim().replace(/,$/, '').replace(/^"|"$/g, ''))
+    .filter((line) => line !== '');
+}
+
 describe('the synced flavour decision (#565)', () => {
   it('accepts a synced app id that matches the native id', () => {
     assert.deepEqual(checkSyncedAppId({ syncedAppId: STAGING_ID, expectedAppId: STAGING_ID }), {
@@ -137,6 +148,61 @@ describe('the iOS build phase on a synthetic tree (#565)', () => {
       }
     },
   );
+
+  it(
+    'finds node through NODE_BINARY when the PATH has none (#1409)',
+    {
+      skip: isWindows ? 'the Xcode build phase runs in a POSIX shell' : false,
+    },
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
+      try {
+        const srcRoot = syntheticTree(root, STAGING_ID);
+
+        const result = spawnSync('sh', ['-c', iosFlavourPhaseScript()], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: '',
+            NODE_BINARY: process.execPath,
+            SRCROOT: srcRoot,
+            PRODUCT_BUNDLE_IDENTIFIER: STAGING_ID,
+          },
+        });
+        assert.equal(result.status, 0, result.stderr);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'refuses clearly when NODE_BINARY points at nothing (#1409)',
+    {
+      skip: isWindows ? 'the Xcode build phase runs in a POSIX shell' : false,
+    },
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
+      try {
+        const srcRoot = syntheticTree(root, STAGING_ID);
+
+        const result = spawnSync('sh', ['-c', iosFlavourPhaseScript()], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: '',
+            NODE_BINARY: join(root, 'no-node-here'),
+            SRCROOT: srcRoot,
+            PRODUCT_BUNDLE_IDENTIFIER: STAGING_ID,
+          },
+        });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /NODE_BINARY points at/);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe('the native build wiring (#565)', () => {
@@ -151,7 +217,26 @@ describe('the native build wiring (#565)', () => {
     // `SRCROOT` عند Xcode هو `apps/business/ios/App` (المجلد اللي فيه `App.xcodeproj`)،
     // فالسكربت المشترك على `apps/business/scripts` محتاج مستويين فوقه.
     assert.match(phase, /\$SRCROOT\/\.\.\/\.\.\/scripts\/native-flavour\.mjs/);
-    assert.match(phase, /--expected "\$PRODUCT_BUNDLE_IDENTIFIER"/);
+    assert.match(phase, /--expected "\$\{PRODUCT_BUNDLE_IDENTIFIER\}"/);
+  });
+
+  it('declares the script and the synced config as the build phase inputs (#1409)', () => {
+    // من غير المدخلات المعلنة، Xcode مش بيبقى عارف phase بيعتمد على إيه، والبناء اللي
+    // محمي (user script sandboxing) مش بيقدر يقرا الملفات بره المجلد من غيرها.
+    const inputs = iosFlavourPhaseInputs();
+    assert.ok(inputs.includes('$(SRCROOT)/../../scripts/native-flavour.mjs'));
+    assert.ok(inputs.includes('$(SRCROOT)/App/capacitor.config.json'));
+  });
+
+  it('resolves node for the GUI and the CI build paths (#1409)', () => {
+    const phase = iosFlavourPhaseScript();
+    // `NODE_BINARY` متى كان محدد هو المرجع، وبعده الـPATH وبعده المسارات المعروفة.
+    assert.match(phase, /NODE_BINARY/);
+    assert.match(phase, /command -v node/);
+    assert.match(phase, /\/opt\/homebrew\/bin\/node/);
+    assert.match(phase, /\.nvm\/versions\/node/);
+    // ورفض واضح لما مفيش node خالص.
+    assert.match(phase, /node is required to check the synced flavour/);
   });
 });
 
