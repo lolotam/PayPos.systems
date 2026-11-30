@@ -363,19 +363,19 @@ it('the migration sanitiser keeps the fixed batch-abandoned refusal and still fi
   expect(filtered.message).toBe('Migration data step employee-numbers failed (sqlstate=unknown)');
 });
 
-it('confirmed exhaustion outranks contention after a later tenant commits a batch', async () => {
+it.each([true, false])('handles later errors after exhaustion (retry=%s)', async (retry) => {
   await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},1000000)`;
   await insert(A, { name: 'Stuck', hire: '2025-01-01' });
   await insert(B, { name: 'Later', hire: '2025-01-01' });
+  const cause = retry ? new EmployeeNumbersBatchAbandonedError() : new Error('unexpected failure');
   let calls = 0;
   const faulting = {
     withTenant: async (id, work, options) =>
-      id === B.company && ++calls > 1
-        ? Promise.reject(new EmployeeNumbersBatchAbandonedError())
-        : app.withTenant(id, work, options),
+      id === B.company && ++calls > 1 ? Promise.reject(cause) : app.withTenant(id, work, options),
   } as Parameters<typeof assignEmployeeNumbers>[1];
-  const failure = await assignEmployeeNumbers(owner, faulting).catch((error: unknown) => error);
-  expect(failure).toBeInstanceOf(EmployeeNumbersExhaustedError);
+  const backfill = assignEmployeeNumbers(owner, faulting);
+  if (retry) await expect(backfill).rejects.toBeInstanceOf(EmployeeNumbersExhaustedError);
+  else await expect(backfill).rejects.toBe(cause);
   expect({ rows: await numbers(B), calls }).toEqual({ rows: { Later: 1 }, calls: 2 });
 });
 

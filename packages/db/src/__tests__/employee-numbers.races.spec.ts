@@ -396,10 +396,10 @@ it('the cap check reports the company as done when the last pending row was numb
 const failSetup = (what: string) => () => Promise.reject(new Error(`${what} failed`));
 const oneRound = { rounds: 1, perRound: () => 1, candidate: () => 'Only', run: runAtOne };
 const setupFailures = [
-  ['cap prepare', 'prepare', 510],
-  ['cap table-lock hold', 'hold', 510],
-  ['displace', 'displace', 1],
-  ['window seed', 'seed', 1],
+  ['cap helper prepare', 'prepare'],
+  ['cap helper table-lock hold', 'hold'],
+  ['displace', 'displace'],
+  ['window seed', 'seed'],
 ] as const;
 type SetupKind = (typeof setupFailures)[number][1];
 
@@ -415,12 +415,12 @@ function runSetupFailure(h: EmployeeNumbersHarness, kind: SetupKind): Promise<un
   return runAgainstResolvingWriter(h, { ...oneRound, cap });
 }
 
-it.each(setupFailures)('releases on %s setup failure', async (_what, kind, expected) => {
+it.each(setupFailures)('releases on %s setup failure', async (_path, kind) => {
   await insert({ name: 'Only', hire: '2025-01-01' });
-  // التصريح المأخوذ اترجع: الـ backfill ما فضلش مستني، والخطأ الأصلي هو اللي وصل للمتصل.
-  const thrown = await runSetupFailure(harness, kind).catch((error: unknown) => error);
-  expect((thrown as Error).message).toMatch(/failed/);
-  expect(await numbers()).toEqual({ Only: expected });
+  await insertEmployee(owner, B, { name: 'After failure', hire: '2025-01-01' });
+  await expect(runSetupFailure(harness, kind)).rejects.toMatchObject({ message: `${kind} failed` });
+  // الشركة B لازم تكمّل الترقيم بعد رجوع التصريح، حتى لو كان الكاتب خلّص الشركة A قبل الفشل.
+  expect(await employeeNumbers(owner, B)).toEqual({ 'After failure': 1 });
 });
 
 it('the per-company streak restarts after a committed allocation, so the cap is reached later', async () => {
