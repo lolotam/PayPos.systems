@@ -6,8 +6,9 @@
 import { pathToFileURL } from 'node:url';
 
 import { createGithubIo, SLOT_REF_PREFIX } from './macos-guard-github.mjs';
+import { findUnguardedMacosWorkflowLines, scanWorkflowDirectory } from './macos-guard-workflow.mjs';
 
-export { SLOT_REF_PREFIX };
+export { findUnguardedMacosWorkflowLines, scanWorkflowDirectory, SLOT_REF_PREFIX };
 
 export const DEFAULT_SLOTS = 2;
 export const DEFAULT_TIMEOUT_MINUTES = 45;
@@ -285,7 +286,17 @@ function fail(message) {
   process.exit(1);
 }
 
-async function main(command) {
+// فحص ملفات الـ workflows الباقية (#615، #1411): مالوش علاقة بالحجز ولا بـ GitHub API، فبيشتغل
+// قبل ما نبني io، وأي ملاحظة بتوقّف الـ job.
+function runWorkflowScan(directory = '.github/workflows') {
+  const findings = scanWorkflowDirectory(directory);
+  for (const item of findings) process.stderr.write(`::error::${item.reason}
+`);
+  if (findings.length > 0) process.exit(1);
+}
+
+async function main(command, argument) {
+  if (command === 'scan-workflows') return runWorkflowScan(argument);
   const config = configFromEnv(process.env);
   const io = createGithubIo({
     token: process.env.GITHUB_TOKEN,
@@ -315,10 +326,10 @@ async function main(command) {
     return;
   }
 
-  process.stderr.write('Usage: node macos-guard.mjs <admit|accept|release>\n');
+  process.stderr.write('Usage: node macos-guard.mjs <admit|accept|release|scan-workflows>\n');
   process.exit(2);
 }
 
 const isMain =
   process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) await main(process.argv[2]);
+if (isMain) await main(process.argv[2], process.argv[3]);
