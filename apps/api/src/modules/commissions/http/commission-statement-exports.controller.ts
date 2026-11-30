@@ -15,6 +15,7 @@ import {
 import {
   commissionEstimatePeriod,
   commissionStatementExportRequest,
+  DOCUMENT_XLSX_MIME_TYPE,
   id,
   type CommissionStatementExportRequest,
 } from '@pospay/contracts';
@@ -120,7 +121,7 @@ export class CommissionStatementExportsController {
     const actor = commissionEstimateActor(request);
     const result = await this.collect.execute({ ...actor, businessId, period, renderId });
     bindVerifiedCompany(actor.companyId);
-    reply.header('Content-Type', result.mimeType);
+    reply.header('Content-Type', DOCUMENT_XLSX_MIME_TYPE);
     reply.header('Content-Disposition', contentDisposition(result.filename));
     reply.header('Cache-Control', 'no-store');
     reply.header('X-Content-Type-Options', 'nosniff');

@@ -1,3 +1,4 @@
+import type { MarkCommissionStatementPaidResponse } from '@pospay/contracts';
 import type { StatementStatus } from '@pospay/db';
 
 /** هوية صاحب طلب الصرف: الشركة والنشاط والشهر، لأن الصرف يقيَّد بصلاحية المستخدم على نشاط الكشف. */
@@ -34,6 +35,27 @@ export interface StatementPaymentWrite {
   readonly paidOn: string;
   readonly paidMethod: 'WITH_SALARY' | 'BANK_TRANSFER' | 'CASH';
   readonly paidNote: string | null;
+  readonly payments: readonly {
+    readonly employeeId: string;
+    readonly exactPayable: string;
+    readonly paidAmount: string;
+  }[];
+}
+
+/**
+ * نتيجة الصرف قبل ما تتشكل لشكل الرد العام: أعمدة الدفع وصف دفع لكل موظفة مجمّدة.
+ * البنية دي جوه الوحدة، والشكل العام بيتشيك منه في persistence جوّه المعاملة نفسها.
+ */
+export interface MarkStatementPaidOutcome {
+  readonly businessId: string;
+  readonly period: string;
+  readonly status: 'PAID';
+  readonly paidBy: string;
+  readonly paidAt: string;
+  readonly paidOn: string;
+  readonly paidMethod: 'WITH_SALARY' | 'BANK_TRANSFER' | 'CASH';
+  readonly paidNote: string | null;
+  readonly paidTotal: string;
   readonly payments: readonly {
     readonly employeeId: string;
     readonly exactPayable: string;
@@ -96,13 +118,14 @@ export interface CommissionStatementPayTransactions {
   /**
    * ينفذ فحص الصلاحية وقفل الشهر والكتابة والتدقيق مع مطالبة idempotent في معاملة شركة واحدة.
    * لو انتهى انتظار المطالبة بخطأ الانشغال فالمعاملة بتتلغي، والصلاحية بتتقرى مرة كمان قبل الرد.
+   * التحقق من شكل الرد بيحصل جوّه نفس المعاملة، فالرد المخزن للإعادة هو رد الشاشة نفسه.
    *
    * @param command هوية الفاعل والطلب ومفتاح إعادة الإرسال
    * @param work خطوات حالة الاستخدام على المعاملة
    * @returns رد تسجيل الصرف أو جسم الرد المخزن
    */
-  run<T>(
+  run(
     command: MarkStatementPaidCommand,
-    work: (scope: MarkStatementPaidScope) => Promise<T>,
-  ): Promise<T>;
+    work: (scope: MarkStatementPaidScope) => Promise<MarkStatementPaidOutcome>,
+  ): Promise<MarkCommissionStatementPaidResponse>;
 }

@@ -2,7 +2,10 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 
 import { statementExportReaders } from '../../../../test/statement-export-readers.ts';
 import { StatementExportError } from '../use-cases/statement-export-error.ts';
-import { createStatementExportTransactions } from '../persistence/statement-export-transactions.ts';
+import {
+  bindStatementExportTransport,
+  createStatementExportTransactions,
+} from '../persistence/statement-export-transactions.ts';
 import { CollectStatementExportUseCase } from '../use-cases/collect-statement-export/collect-statement-export.usecase.ts';
 import { RequestStatementExportUseCase } from '../use-cases/request-statement-export/request-statement-export.usecase.ts';
 import { customRoleMember, ids, permissionOverride } from './commission-estimate.fixture.ts';
@@ -100,6 +103,8 @@ it('a business-wide reader gets BUSINESS with no arrays, and the PDF renderer is
     branch_ids: null,
     employee_ids: null,
   });
+  // نوع الـ bytes مش بيحتاج رندرر، فالنبض بيتخطّى من غير ما يُفحص.
+  expect(s.memory.state.rendererChecks).toBe(0);
 });
 
 it('a month that is not approved, or has no statement, is refused and writes nothing; a PAID month is accepted', async () => {
@@ -270,4 +275,53 @@ it('P2-2: refuses request with FEATURE_DISABLED and refuses READY collect with F
     await f.h
       .owner`DELETE FROM company_feature_overrides WHERE company_id=${f.company} AND flag='commissions'`;
   }
+});
+
+it('calls a class-backed export transport and its shutdown hooks on the original instance', async () => {
+  class Transport {
+    #calls: string[] = [];
+
+    get calls(): readonly string[] {
+      return this.#calls;
+    }
+
+    async rendererAlive() {
+      this.#calls.push('rendererAlive');
+      return true;
+    }
+
+    async queue() {
+      this.#calls.push('queue');
+    }
+
+    async markFailed() {
+      this.#calls.push('markFailed');
+      return false;
+    }
+
+    async close() {
+      this.#calls.push('close');
+    }
+
+    async onModuleDestroy() {
+      this.#calls.push('onModuleDestroy');
+    }
+  }
+
+  const base = new Transport();
+  const bound = bindStatementExportTransport(base);
+  // الخطافان لازم يفضلوا نفس عمليات النقل العام على النقل المربوط، عشان Nest ينادي `onModuleDestroy`
+  // على المزوّد المسجّل بـ `useValue` ويقفل طابور BullMQ واتصاله وقت إيقاف التطبيق (مراجعة #1430).
+  expect(await bound.rendererAlive()).toBe(true);
+  await bound.queue({
+    companyId: 'company',
+    renderId: 'render',
+    kind: bound.kind,
+    requestedBy: 'requester',
+    filename: 'statement.xlsx',
+  });
+  expect(await bound.markFailed('company', 'render')).toBe(false);
+  await bound.close?.();
+  await bound.onModuleDestroy?.();
+  expect(base.calls).toEqual(['rendererAlive', 'queue', 'markFailed', 'close', 'onModuleDestroy']);
 });
