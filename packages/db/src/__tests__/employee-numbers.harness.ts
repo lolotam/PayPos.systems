@@ -31,7 +31,7 @@ export interface EmployeeSeed {
 }
 
 /** شركة من fixture الاختبار: A أو B. */
-export type EmployeeTenant = (typeof TENANT)[keyof typeof TENANT];
+export type EmployeeTenant = Readonly<Record<keyof typeof A, string>>;
 
 /**
  * يضيف موظف بلا رقم وظيفي: شركة العقد بتتخفّى مؤقتاً عشان الصف يدخل، والصفوف الباقية ما بتتأثرش.
@@ -162,6 +162,20 @@ export async function within<T>(promise: Promise<T>, what: string): Promise<T> {
   }
 }
 
+/** يدي الترقيم مهلة للتصريف، وأي تجاوز يظهر في نتائج الاختبار من غير ما يغطي الخطأ الأصلي. */
+export async function drainBackfill(settled: Promise<unknown>): Promise<void> {
+  await within(settled, 'the backfill to settle').catch(() => {
+    console.warn('employee-number test backfill is still running after cleanup');
+  });
+}
+
+/** معرّف الاتصال اللي ماسك القفل داخل معاملة الكاتب الحالية. */
+export async function writerBackendPid(tx: postgres.TransactionSql): Promise<number> {
+  const [row] = await tx<{ pid: number }[]>`SELECT pg_backend_pid()::int AS pid`;
+  if (row === undefined) throw new Error('could not read the writer backend pid');
+  return row.pid;
+}
+
 /**
  * يقفل اتصال PostgreSQL بمهلة: `end()` بيستنى الجلسات تخلص، وبلا مهلة ممكن الاختبار يعلق. الإغلاق
  * العنيف بعد ثانية بيمنع جلسة معلّقة من فضل شغالة، والفشل في القفل ما بيكتمش الخطأ الأصلي.
@@ -279,46 +293,15 @@ export class TransactionGate {
  */
 export async function takeGate(
   gate: TransactionGate,
-  settled: Promise<unknown>,
+  settled: ReturnType<typeof settledBackfill>,
   what: string,
 ): Promise<() => void> {
-  const open = await within(Promise.race([gate.take(), settled.then(() => undefined)]), what);
+  const stopped = settled.then((result) => {
+    if (!result.ok) throw result.error;
+  });
+  const open = await within(Promise.race([gate.take(), stopped]), what);
   if (open === undefined) throw new Error(`the backfill stopped before ${what}`);
   return open;
-}
-
-/** شغل جولة الفحص: تمهيد ملتزم قبل الفحص، وشغل محتجَز أثناءه. */
-export interface CapRound {
-  readonly prepare?: (connection: postgres.Sql) => Promise<unknown>;
-  readonly hold?: (tx: postgres.TransactionSql) => Promise<unknown>;
-}
-
-/**
- * جولة الفحص: شغل ملتزم قبل ما الفحص يبدأ (الفحص بيشوفه في لقظته)، وقفل بيوقّف التطبيق على أول
- * جملة بتمسّ جدول الموظفين لحد ما الفحص يتقفل.
- *
- * @param locker اتصال الفحص المحتجَز
- * @param gate بوابة المعاملات
- * @param settled نتيجة الـ backfill (مش بترفض أبداً)
- * @param owner اتصال المالك
- * @param pid معرّف عملية التطبيق
- * @param cap شغل الجولة: تمهيد ملتزم قبل الفحص، وشغل محتجَز أثناءه
- */
-export async function runCapRound(
-  locker: postgres.Sql,
-  gate: TransactionGate,
-  settled: Promise<unknown>,
-  owner: postgres.Sql,
-  pid: number,
-  cap: CapRound,
-): Promise<void> {
-  const open = await takeGate(gate, settled, 'the cap round');
-  await cap.prepare?.(owner);
-  await locker.begin(async (tx) => {
-    await cap.hold?.(tx);
-    open();
-    await waitForBlockedBackend(owner, pid);
-  });
 }
 
 /**
@@ -377,7 +360,7 @@ export async function runAgainstHeldLock(
         await release();
       } finally {
         // الخطأ الأصلي (لو في) هو المهم: مهلة الانتظار هنا ما بتلغيش السبب.
-        await within(settled, 'the backfill to settle').catch(() => undefined);
+        await drainBackfill(settled);
       }
     }
   } finally {
@@ -528,14 +511,14 @@ export async function runAgainstDisplacingWriter(
       await locker.begin(async (tx) => {
         await displace(tx, round);
         open();
-        await waitForBlockedBackend(owner, pidRow);
+        await waitForBlockedBackend(owner, pidRow, await writerBackendPid(tx));
       });
     }
     gate.release();
     return await within(settled, 'the backfill');
   } finally {
     gate.release();
-    await within(settled, 'the backfill to settle').catch(() => undefined);
+    await drainBackfill(settled);
     await closeWithTimeout(locker, 'the locker');
   }
 }

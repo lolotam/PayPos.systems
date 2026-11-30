@@ -1,4 +1,5 @@
 import { systemUuidV7 } from '@pospay/ids';
+import { sql } from 'drizzle-orm';
 import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 
@@ -15,16 +16,14 @@ import {
 import {
   appBackendPid,
   closeWithTimeout,
-  type CapRound,
   deferred,
+  drainBackfill,
   displaceFirstBatch,
   employeeNumbers,
   gatedApp,
-  EMPLOYEES_TABLE,
   insertEmployee,
   resetEmployeeNumberFixture,
   runAgainstDisplacingWriter,
-  runCapRound,
   runAgainstHeldLock,
   sequenceCounter,
   settledBackfill,
@@ -35,7 +34,13 @@ import {
   type StatementWatcher,
   TransactionGate,
   within,
+  writerBackendPid,
 } from './employee-numbers.harness.ts';
+import {
+  type CapRound,
+  runAgainstBlockedWindow,
+  runCapRound,
+} from './employee-numbers.race-support.ts';
 
 const { A, B } = TENANT;
 
@@ -125,13 +130,13 @@ async function openResolvingWriters(
     const numbered = options.resolve?.(round, index) ?? name;
     const number = 500 + round * 10 + index;
     const settled = pool.begin(async (tx) => {
-      const [pidRow] = await tx`SELECT pg_backend_pid()::int AS pid`;
+      const pid = await writerBackendPid(tx);
       await tx`SELECT id FROM employees WHERE company_id = ${A.company} AND name_en = ${name} FOR UPDATE`;
       await tx`UPDATE employees SET employee_number = ${number}
         WHERE company_id = ${A.company} AND name_en = ${numbered} AND employee_number IS NULL`;
       // الزرع بيحصل مرة واحدة في الجولة: تكرار الاسم في نفس الشركة مرفوض.
       if (options.seed !== undefined && index === 0) await options.seed(tx, round);
-      locked.resolve(pidRow?.pid ?? 0);
+      locked.resolve(pid);
       await release.promise;
     });
     // نراقب الرفض من أول لحظة، ويظل الوعد الأصلي هو المرجع لفشل الالتزام.
@@ -210,63 +215,8 @@ async function runAgainstResolvingWriter(
     return await within(settled, 'the backfill');
   } finally {
     gate.release();
-    await within(settled, 'the backfill to settle').catch(() => undefined);
+    await drainBackfill(settled);
     await closeWithTimeout(pool, 'the writers');
-    await closeWithTimeout(locker, 'the locker');
-  }
-}
-
-/**
- * يشغّل الـ backfill أمام نافذة قراءة: جولة بتسيب صفاً متتبَّعاً بلا رقم، وبعدها قفل ACCESS EXCLUSIVE
- * بيوقّف الـ backfill على أول جملة بتمسّ الجدول، فالجملة المعلّقة دليل ترتيب البتر قبل قراءة المرشّحين.
- * @param harness داتابيز الاختبار والاتصالان
- * @param options خيارات الجولات
- * @returns عدّادات الـ backfill ونصّ الجملة اللي اتقفل عليها
- */
-export async function runAgainstBlockedWindow(
-  harness: EmployeeNumbersHarness,
-  options: {
-    /** شغل جوه معاملة الكاتب المحتجَزة قبل ما الـ backfill يشتغل. */
-    readonly seed: (tx: postgres.TransactionSql) => Promise<unknown>;
-    /** شغل جوه نفس المعاملة بعد ما الـ backfill اتقفل — هو اللي بيقع في نافذة القراءة. */
-    readonly commit: (tx: postgres.TransactionSql) => Promise<unknown>;
-    /** الـ backfill المراد تشغيله. */
-    readonly run: (gated: DataStepApp) => Promise<EmployeeNumbersCounts>;
-  },
-): Promise<{
-  /** عدّادات الـ backfill بعد ما خلص. */
-  readonly counts: EmployeeNumbersCounts;
-  /** نصّ الجملة اللي اتقفل عليها الـ backfill: الدليل على ترتيب الجمل داخل الجولة. */
-  readonly blockedStatement: string;
-}> {
-  const { app, owner, testDb } = harness;
-  const locker = postgres(testDb.ownerUrl, { max: 1, onnotice: () => undefined });
-  const gate = new TransactionGate();
-  const gated = gatedApp(app, gate);
-  const pidRow = await appBackendPid(app);
-  const settled = settledBackfill(options.run, gated);
-  let blockedStatement = '';
-  try {
-    const openFirst = await takeGate(gate, settled, 'the first batch');
-    await locker.begin(async (tx) => {
-      await options.seed(tx);
-      openFirst();
-      await waitForBlockedBackend(owner, pidRow);
-    });
-    const openSecond = await takeGate(gate, settled, 'the second batch');
-    await locker.begin(async (tx) => {
-      await tx.unsafe(`LOCK TABLE ${EMPLOYEES_TABLE} IN ACCESS EXCLUSIVE MODE`);
-      openSecond();
-      blockedStatement = await waitForBlockedBackend(owner, pidRow);
-      await options.commit(tx);
-    });
-    gate.release();
-    const result = await within(settled, 'the backfill');
-    if (!result.ok) throw result.error;
-    return { counts: result.counts, blockedStatement };
-  } finally {
-    gate.release();
-    await within(settled, 'the backfill to settle').catch(() => undefined);
     await closeWithTimeout(locker, 'the locker');
   }
 }
@@ -393,7 +343,7 @@ it('the cap check reports the company as done when the last pending row was numb
   expect((await numbers()).Last).toBe(999999);
 });
 
-const failSetup = (what: string) => () => Promise.reject(new Error(`${what} failed`));
+const failSetup = (error: Error) => () => Promise.reject(error);
 const oneRound = { rounds: 1, perRound: () => 1, candidate: () => 'Only', run: runAtOne };
 const setupFailures = [
   ['cap helper prepare', 'prepare'],
@@ -403,24 +353,45 @@ const setupFailures = [
 ] as const;
 type SetupKind = (typeof setupFailures)[number][1];
 
-function runSetupFailure(h: EmployeeNumbersHarness, kind: SetupKind): Promise<unknown> {
-  if (kind === 'displace') return runAgainstDisplacingWriter(h, failSetup(kind), runAtOne, 1);
+function runSetupFailure(
+  h: EmployeeNumbersHarness,
+  kind: SetupKind,
+  error: Error,
+): Promise<unknown> {
+  if (kind === 'displace') return runAgainstDisplacingWriter(h, failSetup(error), runAtOne, 1);
   if (kind === 'seed')
     return runAgainstBlockedWindow(h, {
-      seed: failSetup(kind),
+      seed: failSetup(error),
       commit: async () => undefined,
       run: runAtOne,
     });
-  const cap = kind === 'prepare' ? { prepare: failSetup(kind) } : { hold: failSetup(kind) };
+  const cap = kind === 'prepare' ? { prepare: failSetup(error) } : { hold: failSetup(error) };
   return runAgainstResolvingWriter(h, { ...oneRound, cap });
 }
 
 it.each(setupFailures)('releases on %s setup failure', async (_path, kind) => {
   await insert({ name: 'Only', hire: '2025-01-01' });
   await insertEmployee(owner, B, { name: 'After failure', hire: '2025-01-01' });
-  await expect(runSetupFailure(harness, kind)).rejects.toMatchObject({ message: `${kind} failed` });
+  const error = new Error(`${kind} failed`);
+  await expect(runSetupFailure(harness, kind, error)).rejects.toBe(error);
   // الشركة B لازم تكمّل الترقيم بعد رجوع التصريح، حتى لو كان الكاتب خلّص الشركة A قبل الفشل.
   expect(await employeeNumbers(owner, B)).toEqual({ 'After failure': 1 });
+});
+
+it('preserves the original backfill error before the second gate', async () => {
+  const employeeId = await insert({ name: 'Blocked', hire: '2025-01-01' });
+  const error = new Error('backfill query failed');
+  await expect(
+    runAgainstBlockedWindow(harness, {
+      seed: (tx) => tx`SELECT id FROM employees WHERE id = ${employeeId} FOR UPDATE`,
+      commit: async () => undefined,
+      run: (gated) =>
+        gated.withTenant(A.company, async (tx) => {
+          await tx.execute(sql`SELECT id FROM employees WHERE id = ${employeeId} FOR UPDATE`);
+          throw error;
+        }),
+    }),
+  ).rejects.toBe(error);
 });
 
 it('the per-company streak restarts after a committed allocation, so the cap is reached later', async () => {

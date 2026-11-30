@@ -13,7 +13,6 @@ import {
   EmployeeNumbersBatchAbandonedError,
   EmployeeNumbersExhaustedError,
   EmployeeNumbersRoleRefusedError,
-  type EmployeeNumbersCounts,
 } from '../data-steps/employee-numbers.ts';
 import {
   displaceFirstBatch,
@@ -28,6 +27,11 @@ import {
   sequenceCounter,
   suspendEmployeeNumberContract,
 } from './employee-numbers.harness.ts';
+import {
+  dropFollowingTenant,
+  runLastTwoNumbersInRange,
+  seedFollowingTenant,
+} from './employee-numbers.race-support.ts';
 
 const { A, B } = TENANT;
 type Tenant = typeof A | typeof B;
@@ -43,38 +47,13 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   await resetEmployeeNumberFixture(owner);
+  await dropFollowingTenant(owner);
 });
 afterAll(async () => {
   await app?.close();
   await owner?.end();
   await testDb?.drop();
 });
-
-/**
- * سيناريو آخر رقمين في النطاق: مرشّحان بلا رقم، والعدّاد عند 999998، فآخر رقمين في النطاق هما 999998
- * و999999. الرقم الأقل (999998) مشغول في الأول، ومتحرّر في اللحظة اللي الـ backfill بيقفل فيها صف
- * المرشّح، فالمفروض الاتنين ياخدوا الرقمين بالترتيب والعدّاد يوصل 1000000.
- *
- * @param harness داتابيز الاختبار والاتصالان
- * @returns عدّادات الـ backfill
- */
-async function runLastTwoNumbersInRange(
-  harness: EmployeeNumbersHarness,
-): Promise<EmployeeNumbersCounts> {
-  const { app, owner } = harness;
-  await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},999998)`;
-  await insertEmployee(owner, A, { name: 'Occupier', hire: '2024-01-01', number: 999998 });
-  await insertEmployee(owner, A, { name: 'First', hire: '2025-01-01' });
-  await insertEmployee(owner, A, { name: 'Second', hire: '2025-02-01' });
-  return await runAgainstHeldLock(
-    harness,
-    async (tx) =>
-      tx`SELECT id FROM employees WHERE company_id = ${A.company} AND name_en = 'Second' FOR UPDATE`,
-    () => assignEmployeeNumbers(owner, app),
-    () =>
-      owner`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'Occupier'`,
-  );
-}
 
 const insert = (tenant: Tenant, seed: EmployeeSeed) => insertEmployee(owner, tenant, seed);
 const numbers = (tenant: Tenant) => employeeNumbers(owner, tenant);
@@ -367,6 +346,7 @@ it.each([true, false])('handles later errors after exhaustion (retry=%s)', async
   await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},1000000)`;
   await insert(A, { name: 'Stuck', hire: '2025-01-01' });
   await insert(B, { name: 'Later', hire: '2025-01-01' });
+  const following = await seedFollowingTenant(owner);
   const cause = retry ? new EmployeeNumbersBatchAbandonedError() : new Error('unexpected failure');
   let calls = 0;
   const faulting = {
@@ -377,6 +357,7 @@ it.each([true, false])('handles later errors after exhaustion (retry=%s)', async
   if (retry) await expect(backfill).rejects.toBeInstanceOf(EmployeeNumbersExhaustedError);
   else await expect(backfill).rejects.toBe(cause);
   expect({ rows: await numbers(B), calls }).toEqual({ rows: { Later: 1 }, calls: 2 });
+  expect(await employeeNumbers(owner, following)).toEqual({ 'After contention': retry ? 1 : null });
 });
 
 it('employee_number_sequences is FORCE RLS: cross-tenant read, insert, update and delete all fail', async () => {
