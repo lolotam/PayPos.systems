@@ -10,6 +10,10 @@
     "test": {
       "dependsOn": ["^build", "build"]
     },
+    "@pospay/business#test": {
+      "dependsOn": ["^build", "build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.github/workflows/mobile.yml"]
+    },
     "@pospay/auth#test": {
       "dependsOn": ["^build", "build", "@pospay/db#test"]
     },
