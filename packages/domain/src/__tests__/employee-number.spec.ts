@@ -5,6 +5,7 @@ import {
   allocateEmployeeNumberBatch,
   employeeNumberCounterAfterStart,
   firstFreeEmployeeNumber,
+  hasEmployeeNumberRangeCapacity,
   nextEmployeeNumberCounter,
   parseEmployeeNumber,
 } from '../employee-number.js';
@@ -143,5 +144,36 @@ describe('allocateEmployeeNumberBatch', () => {
   it('throws RangeError on negative or fractional count', () => {
     expect(() => allocateEmployeeNumberBatch(1, -1, [])).toThrow(RangeError);
     expect(() => allocateEmployeeNumberBatch(1, 1.5, [])).toThrow(RangeError);
+  });
+});
+
+describe('hasEmployeeNumberRangeCapacity', () => {
+  it('counts capacity from the first counter without generating numbers', () => {
+    expect(hasEmployeeNumberRangeCapacity(1, EMPLOYEE_NUMBER_MAX - 1)).toBe(true);
+    expect(hasEmployeeNumberRangeCapacity(1, EMPLOYEE_NUMBER_MAX)).toBe(false);
+  });
+
+  it('allows the last free number and refuses once that number is occupied', () => {
+    expect(hasEmployeeNumberRangeCapacity(EMPLOYEE_NUMBER_MAX, 0)).toBe(true);
+    expect(hasEmployeeNumberRangeCapacity(EMPLOYEE_NUMBER_MAX, 1)).toBe(false);
+  });
+
+  it('treats the exhausted counter sentinel as zero capacity', () => {
+    expect(hasEmployeeNumberRangeCapacity(1_000_000, 0)).toBe(false);
+    expect(hasEmployeeNumberRangeCapacity(1_000_000, 999_999)).toBe(false);
+  });
+
+  it('compares occupancy to the capacity remaining at the counter', () => {
+    expect(hasEmployeeNumberRangeCapacity(10, 9)).toBe(true);
+    expect(hasEmployeeNumberRangeCapacity(10, EMPLOYEE_NUMBER_MAX - 10)).toBe(true);
+    expect(hasEmployeeNumberRangeCapacity(10, EMPLOYEE_NUMBER_MAX - 9)).toBe(false);
+  });
+
+  it.each([0, -1, 1.5, Number.NaN])('fails closed on invalid counter %s', (counter) => {
+    expect(hasEmployeeNumberRangeCapacity(counter, 0)).toBe(false);
+  });
+
+  it.each([-1, 1.5, Number.NaN])('fails closed on invalid occupancy %s', (occupied) => {
+    expect(hasEmployeeNumberRangeCapacity(1, occupied)).toBe(false);
   });
 });
