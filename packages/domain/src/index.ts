@@ -87,6 +87,7 @@ export {
   allocateEmployeeNumberBatch,
   employeeNumberCounterAfterStart,
   firstFreeEmployeeNumber,
+  hasEmployeeNumberRangeCapacity,
   nextEmployeeNumberCounter,
   parseEmployeeNumber,
   type EmployeeNumberBatch,
