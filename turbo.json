@@ -12,7 +12,11 @@
     },
     "@pospay/business#test": {
       "dependsOn": ["^build", "build"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.github/workflows/mobile.yml"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.github/workflows/mobile.yml",
+        "$TURBO_ROOT$/.github/workflows/ci.yml"
+      ]
     },
     "@pospay/auth#test": {
       "dependsOn": ["^build", "build", "@pospay/db#test"]
