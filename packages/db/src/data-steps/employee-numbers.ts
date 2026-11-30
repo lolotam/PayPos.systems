@@ -1,4 +1,4 @@
-import { firstFreeEmployeeNumber } from '@pospay/domain';
+import { EMPLOYEE_NUMBER_MAX, firstFreeEmployeeNumber } from '@pospay/domain';
 import { sql } from 'drizzle-orm';
 import type postgres from 'postgres';
 
@@ -124,7 +124,10 @@ type PlanResult =
   | { readonly kind: 'exhausted'; readonly exhausted: number };
 
 /** حالة الشركة قبل الرفض القابل لإعادة التشغيل: خلصت، ولا النطاق امتلأ، ولا لسه فيها شغل. */
-type CompanyState = 'done' | 'exhausted' | 'work';
+type CompanyState =
+  | { readonly kind: 'done' }
+  | { readonly kind: 'exhausted'; readonly exhausted: number }
+  | { readonly kind: 'work' };
 
 /**
  * يرقّم الموظفين الذين بلا رقم وظيفي داخل كل شركة بالترتيب: تاريخ التعيين ثم وقت الإنشاء ثم المعرف، والمحذوفون
@@ -144,9 +147,10 @@ type CompanyState = 'done' | 'exhausted' | 'work';
  *
  * والدفعة اللي ما اتطبقتش لأن صفوفها سبق ترقيمها من معاملة تانية بتُعاد جدولتها على أساس التقدّم
  * الحقيقي: لو فضل في الشركة صفوف بلا رقم، تنتهي المعاملة وتتحرر الأقفال قبل الدفعة التالية. بعد
- * MAX_BATCH_ATTEMPTS دفعات متتالية بلا تخصيص، تفحص الخطوة حالة الشركة. لو اكتملت تنتهي بنجاح،
- * ولو النطاق امتلأ ترجع خطأ الامتلاء، ولو الشغل باقٍ ترجع رفضاً قابلاً لإعادة التشغيل. أي دفعة
- * خصّصت أرقاماً واتعمل لها commit بتصفّر العدّاد.
+ * MAX_BATCH_ATTEMPTS دفعات متتالية بلا تخصيص، تفحص الخطوة حالة الشركة من لقطة واحدة. لو اكتملت تنتهي
+ * بنجاح، ولو الشغل باقٍ ترجع رفضاً قابلاً لإعادة التشغيل، ولو النطاق امتلأ ترجع خطأ الامتلاء — من غير
+ * ما الخطوة تطلع من الشركة دي قبل ما تكمّل باقي الشركات، لأن مسار الامتلاء في الدفعة نفسها بيكمل كمان.
+ * أي دفعة خصّصت أرقاماً واتعمل لها commit بتصفّر العدّاد.
  *
  * ولو قفل المرشّحين سقط أي مرشّح (معاملة تانية رقّمته أو مسحته بين قراءتنا وقفلنا)، بتراجع المحاولة
  * للـ savepoint وبتقرأ المرشّحين كاملين بالترتيب تاني قبل أي إسناد، عشان الأقدم في التعيين ياخد
@@ -196,8 +200,13 @@ export async function assignEmployeeNumbers(
       // الحدّ اتبلّغ: قبل الرفض لازم نعرف الشركة خلصت فعلاً ولا النطاق امتلأ، فالرفض القابل
       // لإعادة التشغيل ما ينفعش يختفي سبب حقيقي.
       const state = await app.withTenant(companyId, (tx) => inspectCompanyState(tx, companyId));
-      if (state === 'done') break;
-      if (state === 'exhausted') throw new EmployeeNumbersExhaustedError();
+      if (state.kind === 'done') break;
+      if (state.kind === 'exhausted') {
+        // نفس مسار الامتلاء العادي: الشركة خلصت من حقها والنطاق امتلأ، والباقي شركات بتتعمل قبل
+        // ما الخطأ يتعلن في الآخر. الرفض القابل لإعادة التشغيل مخصوص للشغل اللي فاضل.
+        counts.exhausted += state.exhausted;
+        break;
+      }
       throw new EmployeeNumbersBatchAbandonedError();
     }
   }
@@ -329,21 +338,41 @@ async function finishSkippedBatch(
 /**
  * يفحص حالة الشركة قبل الرفض القابل لإعادة التشغيل: هل خلصت (ولا صف بلا رقم)، ولا النطاق امتلأ؟
  *
- * الفحص بيقفل صف العدّاد وبيرد بنفس قواعد المخطّط، فالقرار بيطلع من نفس القاعدة اللي بتقرر الامتلاء
- * في المحاولة، مش من تقدير تاني.
+ * الفحص بيقفل صف العدّاد (TD-4) وبعدين يقرأ وجود الصفوف بلا رقم وعدد الأرقام المشغولة من العدّاد فما
+ * فوق في **جملة واحدة**، فما فيش نافذة بين قراءة الشغل وقراءة الإشغال في READ COMMITTED. لو كاتب تاني
+ * (مش بياخد قفل العدّاد) رقّم آخر صف بلا رقم بآخر رقم حر في النافذة دي، كانت قراءة منفصلة هتشوف شغلاً
+ * ثم نطاقاً ممتلئاً فتعلن امتلاءً كاذباً والصف كله اترقم فعلاً. الجملة الواحدة بتطلع الحالة من لقطة
+ * واحدة: إما الصف لسه بلا رقم فالمعنى شغل قابل لإعادة التشغيل، إما اترقم فالمعنى خلص. والخلوص له
+ * الأولوية على الامتلاء.
+ *
+ * الامتلاء بيتّشت من **عدد** الأرقام المشغولة مقارنةً بسعة النطاق، مش من قائمة الأرقام: سعة النطاق من
+ * العدّاد لآخر رقم مسموح هي `EMPLOYEE_NUMBER_MAX - العدّاد + 1`، والمشغول هو عدد الموظفين اللي أرقامهم
+ * من العدّاد فما فوق. الفهرس الفريد غير الجزئي على (company_id, employee_number) بيضمن إن كل رقم
+ * مشغول مرة واحدة، وconstraint النطاق بيضمن إن كل رقم مشغول داخل 1..999999، فالفرق بين السعة
+ * والمشغول هو بالظبط عدد الأرقام الحرة في النطاق — من غير ما نولّد مليون صف ولا نبني قائمة أرقام.
  *
  * @param tx معاملة الشركة
  * @param companyId الشركة الجارية
- * @returns حالة الشركة
+ * @returns حالة الشركة: خلصت، ولا النطاق امتلأ (مع عدد الصفوف اللي ما اتقدرش ترقم)، ولا لسه فيها شغل
  */
 async function inspectCompanyState(tx: Tx, companyId: string): Promise<CompanyState> {
   await ensureSequence(tx, companyId);
   const counter = await lockCounter(tx, companyId);
-  if (counter === null) return 'done';
-  const pending = await readNullBatch(tx, companyId, 1);
-  if (pending.length === 0) return 'done';
-  const plan = planAssignments(pending, counter, await readUsed(tx, companyId, counter));
-  return plan.assignments.length === 0 ? 'exhausted' : 'work';
+  if (counter === null) return { kind: 'done' };
+  const [state] = await tx.execute<{ pending: number; occupied: number }>(sql`
+    SELECT
+      (SELECT count(*)::int FROM employees e
+        WHERE e.company_id = ${companyId} AND e.employee_number IS NULL) AS pending,
+      (SELECT count(*)::int FROM employees e
+        WHERE e.company_id = ${companyId} AND e.employee_number >= ${counter}) AS occupied`);
+  const pending = state?.pending ?? 0;
+  const occupied = state?.occupied ?? 0;
+  // الخلوص له الأولوية: مفيش صف بلا رقم في اللقطة دي، فالشركة خلصت — حتى لو النطاق ممتلئ.
+  if (pending === 0) return { kind: 'done' };
+  const capacity = Math.max(0, EMPLOYEE_NUMBER_MAX - counter + 1);
+  // الصفوف بلا رقم كلها مش هتاخد رقم: النطاق ممتلئ. عددها هو عدد الصفوف اللي ما اتقدرش ترقم.
+  if (occupied >= capacity) return { kind: 'exhausted', exhausted: pending };
+  return { kind: 'work' };
 }
 
 /**

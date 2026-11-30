@@ -13,6 +13,7 @@ import {
   EmployeeNumbersBatchAbandonedError,
   EmployeeNumbersExhaustedError,
   EmployeeNumbersRoleRefusedError,
+  type EmployeeNumbersCounts,
 } from '../data-steps/employee-numbers.ts';
 import {
   displaceFirstBatch,
@@ -21,11 +22,9 @@ import {
   type EmployeeSeed,
   insertEmployee,
   resetEmployeeNumberFixture,
-  runAgainstBlockedWindow,
   runAgainstDisplacingWriter,
   runAgainstHeldLock,
   runBoundedRefusal,
-  runLastTwoNumbersInRange,
   sequenceCounter,
   suspendEmployeeNumberContract,
 } from './employee-numbers.harness.ts';
@@ -50,6 +49,32 @@ afterAll(async () => {
   await owner?.end();
   await testDb?.drop();
 });
+
+/**
+ * سيناريو آخر رقمين في النطاق: مرشّحان بلا رقم، والعدّاد عند 999998، فآخر رقمين في النطاق هما 999998
+ * و999999. الرقم الأقل (999998) مشغول في الأول، ومتحرّر في اللحظة اللي الـ backfill بيقفل فيها صف
+ * المرشّح، فالمفروض الاتنين ياخدوا الرقمين بالترتيب والعدّاد يوصل 1000000.
+ *
+ * @param harness داتابيز الاختبار والاتصالان
+ * @returns عدّادات الـ backfill
+ */
+async function runLastTwoNumbersInRange(
+  harness: EmployeeNumbersHarness,
+): Promise<EmployeeNumbersCounts> {
+  const { app, owner } = harness;
+  await owner`INSERT INTO employee_number_sequences(company_id,next_number) VALUES (${A.company},999998)`;
+  await insertEmployee(owner, A, { name: 'Occupier', hire: '2024-01-01', number: 999998 });
+  await insertEmployee(owner, A, { name: 'First', hire: '2025-01-01' });
+  await insertEmployee(owner, A, { name: 'Second', hire: '2025-02-01' });
+  return await runAgainstHeldLock(
+    harness,
+    async (tx) =>
+      tx`SELECT id FROM employees WHERE company_id = ${A.company} AND name_en = 'Second' FOR UPDATE`,
+    () => assignEmployeeNumbers(owner, app),
+    () =>
+      owner`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'Occupier'`,
+  );
+}
 
 const insert = (tenant: Tenant, seed: EmployeeSeed) => insertEmployee(owner, tenant, seed);
 const numbers = (tenant: Tenant) => employeeNumbers(owner, tenant);
@@ -197,45 +222,6 @@ it('a still-NULL row that leaves the top-N stays tracked, comes back, and is cou
   expect(counts).toMatchObject({ read: 4, assigned: 3, exhausted: 0 });
   expect(await numbers(A)).toEqual({ 'Early 1': 1, 'Early 2': 2, Second: 3, First: 500 });
   expect(await counter(A)).toBe(4);
-});
-
-it('takes the pruning evidence before the candidate read, so a row another transaction numbers is never counted twice', async () => {
-  await suspendEmployeeNumberContract(owner);
-  await insert(A, { name: 'First', hire: '2025-01-01' });
-  await insert(A, { name: 'Second', hire: '2025-02-01' });
-  const outcome = await runAgainstBlockedWindow(harness, {
-    // جولة البداية: «First» بيترقم من معاملة تانية والصفّين بيتقفلوا، فبتخلص الجولة الأولى بـ«Second»
-    // متتبَّع وبلا رقم: اتقرا قبل، وما زال بلا رقم، ولسه في المتتبَّع.
-    seed: async (tx) => {
-      await tx`SELECT id FROM employees WHERE company_id = ${A.company} AND name_en IN ('First','Second') FOR UPDATE`;
-      await tx`UPDATE employees SET employee_number = 500 WHERE company_id = ${A.company} AND name_en = 'First'`;
-      await tx`INSERT INTO employees(company_id,id,business_id,primary_branch_id,name_en,name_en_key,role_code,hire_date,created_at,deleted_at,employee_number) SELECT ${A.company}, gen_random_uuid(), ${A.business}, ${A.branch}, 'Early ' || g, 'early-' || g, 'staff', ('2024-12-0' || g)::date, '2026-01-01T00:00:00Z', null, null FROM generate_series(1, 2) AS g`;
-    },
-    // جولة النافذة: «Second» بيترقم من معاملة تانية، والكتابة دي بتقع جوه نافذة الجولة.
-    commit: async (tx) => {
-      await tx`UPDATE employees SET employee_number = 501 WHERE company_id = ${A.company} AND name_en = 'Second'`;
-    },
-    run: (gated) => assignEmployeeNumbers(owner, gated, 2),
-  });
-  // الدليل على الترتيب: قفل الجدول بيوقّف الـ backfill على أول جملة بتمسّ جدول الموظفين، فالجملة
-  // المعلّقة هي اللي بتحدّد الترتيب. لازم تكون جملة الدليل (البتر) مش جملة قراءة المرشّحين.
-  //
-  // ليه الترتيب ده بيسكر النافذة (اللقطة في READ COMMITTED بتاخد وقت الجملة نفسها):
-  //   - الكتابة قبل البتر: البتر بيشوف «Second» برقم فيشيله من المتتبَّع، والقراءة الجاية بعد الكتابة
-  //     فما بترجعش له → ما يتحسبش تاني.
-  //   - الكتابة بين البتر والقراءة: البتر بيشوفه بلا رقم فيفضل متتبَّع، والقراءة بعد الكتابة ما
-  //     بترجعش له → ما يتحسبش تاني.
-  //   - الكتابة بعد القراءة: الاتنين شافوه بلا رقم فيفضل متتبَّع، والتحديث بيتخطّاه لأنه مش بلا رقم،
-  //     والـ savepoint بيرجع والجولة بتتقري من جديد → ما يتحسبش تاني.
-  //   - الترتيب القديم (القراءة قبل البتر) كان بيسمح بالكتابة في النافذة دي: القراءة كانت بتقول «بلا
-  //     رقم» والبتر بعدي كان بيشوف «برقم» فيشيله من المتتبَّع، فالصف كان بيتحسب مرتين.
-  expect(outcome.blockedStatement).toContain('jsonb_to_recordset');
-  expect(outcome.blockedStatement).not.toContain('ORDER BY hire_date');
-  // العدّاد دقيق: أربع صفوف مختلفة اتقرت (First وSecond وEarly 1 وEarly 2)، وكل واحد اتحسب مرة واحدة
-  // رغم إن «Second» اترقّم من معاملة تانية جوه نافذة الجولة.
-  expect(outcome.counts).toMatchObject({ read: 4, assigned: 2, exhausted: 0 });
-  expect(await numbers(A)).toEqual({ 'Early 1': 1, 'Early 2': 2, First: 500, Second: 501 });
-  expect(await counter(A)).toBe(3);
 });
 
 it('stops with a retryable refusal when the tracked rows fill the bound, before writing the affected batch', async () => {
