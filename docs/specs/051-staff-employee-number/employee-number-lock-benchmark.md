@@ -75,9 +75,12 @@ termination. Any change to TD-4 goes to Waleed through the project manager (PP-1
 
 ## Reproduce
 
-Create a private Postgres lane in this worktree following the [runbook](../../runbook.md). The benchmark
-checks the local Docker daemon, usable container, worktree owner label, and effective loopback
-endpoint before applying the normal privileged test setup. From the repository root:
+Use a local Docker Unix socket or Windows named pipe for both lane creation and the benchmark.
+If your Docker context or `DOCKER_HOST` uses TCP or SSH, switch to a local socket-based context
+before running either command. Create a private Postgres lane in this worktree following the
+[runbook](../../runbook.md). The benchmark verifies the Docker transport, usable container,
+worktree owner label, and Postgres loopback endpoint before privileged test setup.
+From the repository root:
 
 ```sh
 node scripts/test-db/lane.mjs up bench-1424

@@ -36,7 +36,11 @@ function localDockerEndpoint(): string {
         ]);
   const localSocket =
     process.platform === 'win32' ? /^npipe:\/\/\/\/\.\/pipe\/[^/\\]+$/ : /^unix:\/\/\/[^/]/;
-  if (!localSocket.test(endpoint)) throw new Error(laneRequired);
+  if (!localSocket.test(endpoint)) {
+    throw new Error(
+      'Benchmark Docker endpoint must use a local Unix socket or Windows named pipe. Switch the Docker context or clear the Docker host override.',
+    );
+  }
   return endpoint;
 }
 
