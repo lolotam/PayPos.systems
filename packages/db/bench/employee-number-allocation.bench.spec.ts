@@ -1,22 +1,19 @@
-import { EMPLOYEE_NUMBER_MAX, nextEmployeeNumberCounter } from '@pospay/domain';
 import { systemUuidV7 } from '@pospay/ids';
-import { sql, type SQL } from 'drizzle-orm';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 
 import { createDatabase, type Database } from '../src/client.ts';
-import {
-  assignEmployeeNumberBatch,
-  EmployeeNumberExhaustedError,
-  lockEmployeeNumberCounter,
-} from '../src/employee-number-allocator.ts';
+import { assignEmployeeNumberBatch } from '../src/employee-number-allocator.ts';
 import { PROVISIONAL_PLAN_ID } from '../src/seed.ts';
 import type { Tx } from '../src/with-tenant.ts';
 import { seedTwoTenants, USER } from '../test/tenancy-fixtures.ts';
 import { createTestDatabase, type TestDatabase } from '../test/test-database.ts';
 
-const dialect = new PgDialect();
+import {
+  allocateByGapQuery,
+  measure,
+  type Measurement,
+} from './employee-number-allocation.runner.ts';
 
 /** Measured samples per implementation. The brief asks for at least 20; 25 keeps the p95 meaningful. */
 const SAMPLES = 25;
@@ -48,6 +45,12 @@ interface BenchCase extends CompanyIds {
   readonly batch: number;
   /** What both implementations must do with this case. */
   readonly outcome: 'allocated' | 'exhausted';
+  readonly expected?: ExpectedAllocation;
+}
+
+interface ExpectedAllocation {
+  readonly numbers: readonly number[];
+  readonly counter: number;
 }
 
 /** A case as it is written down: the name, the counter, the occupied shape, the batch, the outcome. */
@@ -57,6 +60,7 @@ type CaseSpec = readonly [
   occupied: readonly NumberRange[],
   batch: number,
   outcome: 'allocated' | 'exhausted',
+  expected?: ExpectedAllocation,
 ];
 
 /** The ids of the company a case runs in, derived from the case index. */
@@ -77,8 +81,19 @@ const SPARSE_TAIL: readonly NumberRange[] = [
 ];
 
 /** Builds a case and gives it the company ids of its position. */
-function toCase([name, counter, occupied, batch, outcome]: CaseSpec, index: number): BenchCase {
-  return { name, counter, occupied, batch, outcome, ...caseIds(index) };
+function toCase(
+  [name, counter, occupied, batch, outcome, expected]: CaseSpec,
+  index: number,
+): BenchCase {
+  return {
+    name,
+    counter,
+    occupied,
+    batch,
+    outcome,
+    ...(expected && { expected }),
+    ...caseIds(index),
+  };
 }
 
 // The fixtures are benchmark assumptions, not production telemetry: the shapes below are the ones
@@ -89,6 +104,18 @@ const CASE_SPECS: readonly CaseSpec[] = [
   ['dense-prefix-large-batch', 1, DENSE_20K, 500, 'allocated'],
   ['sparse-high-tail-small-batch', 1, SPARSE_TAIL, 1, 'allocated'],
   ['sparse-high-tail-import-batch', 1, SPARSE_TAIL, 500, 'allocated'],
+  [
+    'multiple-free-runs',
+    3,
+    [
+      { from: 1, to: 2 },
+      { from: 4, to: 4, deleted: true },
+      { from: 7, to: 13, step: 3 },
+    ],
+    9,
+    'allocated',
+    { numbers: [3, 5, 6, 8, 9, 11, 12, 14, 15], counter: 16 },
+  ],
   ['range-top-exact', 999_998, [], 2, 'allocated'],
   [
     'range-top-exhausted',
@@ -173,133 +200,6 @@ async function readCounter(companyId: string): Promise<number | undefined> {
   return row?.next_number;
 }
 
-/** The counter lock statement of the allocator; the lock-hold proxy starts when it is acknowledged. */
-function isLockStatement(query: SQL): boolean {
-  const text = dialect.sqlToQuery(query).sql;
-  return text.includes('employee_number_sequences') && text.includes('FOR UPDATE');
-}
-
-/** What one measured run recorded. */
-interface Measurement {
-  /** Client elapsed time of the whole tenant transaction. */
-  elapsedMs: number;
-  /** Lock-hold proxy: the acknowledged counter lock until the acknowledged COMMIT or ROLLBACK. */
-  lockHoldMs: number;
-  /** Statements issued inside the tenant transaction, each one a round trip. */
-  statements: number;
-  /** Result rows the client received for those statements. */
-  rows: number;
-  /** What the run produced. */
-  outcome: 'allocated' | 'exhausted';
-  /** The allocated numbers, empty when the range was exhausted. */
-  numbers: readonly number[];
-  /** When the counter lock was acknowledged, in milliseconds. */
-  lockAt: number | undefined;
-}
-
-/** Wraps the tenant transaction so every statement is counted and the lock moment is kept. */
-function instrument(tx: Tx, trace: Measurement): Tx {
-  return new Proxy(tx, {
-    get(target, property) {
-      if (property === 'execute') {
-        const execute = target.execute.bind(target) as unknown as (
-          query: SQL,
-        ) => Promise<unknown[]>;
-        return async (query: SQL) => {
-          trace.statements += 1;
-          const result = await execute(query);
-          trace.rows += result.length;
-          if (trace.lockAt === undefined && isLockStatement(query))
-            trace.lockAt = performance.now();
-          return result;
-        };
-      }
-      const value = Reflect.get(target, property, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  }) as Tx;
-}
-
-/** The benchmark-only alternative: one set-based gap query instead of the paged reads. */
-function gapStatement(companyId: string, counter: number, count: number): SQL {
-  return sql`
-    WITH occupied AS (
-      SELECT e.employee_number AS n FROM employees e
-      WHERE e.company_id = ${companyId} AND e.employee_number >= ${counter}
-    ),
-    runs AS (
-      SELECT COALESCE(lag(n) OVER (ORDER BY n), ${counter} - 1) + 1 AS lo, n - 1 AS hi FROM occupied
-    ),
-    free_runs AS (
-      SELECT lo, hi FROM runs WHERE hi >= lo
-      UNION ALL
-      SELECT COALESCE((SELECT max(n) FROM occupied), ${counter} - 1) + 1, ${EMPLOYEE_NUMBER_MAX}
-      WHERE COALESCE((SELECT max(n) FROM occupied), ${counter} - 1) + 1 <= ${EMPLOYEE_NUMBER_MAX}
-    ),
-    sized AS (
-      SELECT lo, hi, hi - lo + 1 AS len,
-        sum(hi - lo + 1) OVER (ORDER BY lo ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
-          - (hi - lo + 1) AS before FROM free_runs
-    ),
-    picked AS (
-      SELECT lo, LEAST(len, ${count} - before) AS take FROM sized WHERE before < ${count}
-    )
-    SELECT g.n FROM picked
-    CROSS JOIN LATERAL generate_series(lo::int, (lo + take - 1)::int) AS g(n) ORDER BY g.n`;
-}
-
-/**
- * The candidate allocator. Same role, same transaction, same counter lock and the same
- * next-counter rule as the shipped allocator; only the way the free numbers are found differs.
- */
-async function allocateByGapQuery(
-  tx: Tx,
-  companyId: string,
-  count: number,
-): Promise<readonly number[]> {
-  if (count === 0) return [];
-  const counter = await lockEmployeeNumberCounter(tx, companyId);
-  const rows = await tx.execute<{ n: number }>(gapStatement(companyId, counter, count));
-  const numbers = rows.map((row) => Number(row.n));
-  if (numbers.length < count) throw new EmployeeNumberExhaustedError();
-  const last = numbers.at(-1);
-  if (last === undefined) throw new Error('the gap query returned no number');
-  const nextCounter = nextEmployeeNumberCounter(last);
-  await tx.execute(sql`
-    UPDATE employee_number_sequences
-    SET next_number = GREATEST(next_number, ${nextCounter}), updated_at = now()
-    WHERE company_id = ${companyId}`);
-  return numbers;
-}
-
-/** Runs one implementation in the tenant transaction and measures it. */
-async function measure(
-  companyId: string,
-  run: (tx: Tx) => Promise<readonly number[]>,
-): Promise<Measurement> {
-  const measured: Measurement = {
-    elapsedMs: 0,
-    lockHoldMs: 0,
-    statements: 0,
-    rows: 0,
-    outcome: 'allocated',
-    numbers: [],
-    lockAt: undefined,
-  };
-  const started = performance.now();
-  try {
-    measured.numbers = await app.withTenant(companyId, (tx) => run(instrument(tx, measured)));
-  } catch (error) {
-    if (!(error instanceof EmployeeNumberExhaustedError)) throw error;
-    measured.outcome = 'exhausted';
-  }
-  const settled = performance.now();
-  measured.elapsedMs = settled - started;
-  if (measured.lockAt === undefined) throw new Error('counter lock was not measured');
-  measured.lockHoldMs = settled - measured.lockAt;
-  return measured;
-}
-
 /** One measured run, after the case counter is put back; the reset is outside the timed window. */
 async function sample(
   companyId: string,
@@ -307,7 +207,7 @@ async function sample(
   counter: number,
 ): Promise<Measurement> {
   await setCounter(companyId, counter);
-  return measure(companyId, run);
+  return measure(app, companyId, run);
 }
 
 /** A quantile of a sample set, on the nearest-rank rule. */
@@ -451,15 +351,19 @@ it('gives both implementations the same numbers, the same counter and the same e
   for (const benchCase of CASES) {
     const { old: oldRun, candidate: candidateRun } = runsFor(benchCase);
     await setCounter(benchCase.company, benchCase.counter);
-    const oldOutcome = await measure(benchCase.company, oldRun);
+    const oldOutcome = await measure(app, benchCase.company, oldRun);
     const oldCounter = await readCounter(benchCase.company);
     await setCounter(benchCase.company, benchCase.counter);
-    const candidateOutcome = await measure(benchCase.company, candidateRun);
+    const candidateOutcome = await measure(app, benchCase.company, candidateRun);
     const candidateCounter = await readCounter(benchCase.company);
     expect(oldOutcome.outcome).toBe(benchCase.outcome);
     expect(candidateOutcome.outcome).toBe(oldOutcome.outcome);
     expect(candidateOutcome.numbers).toEqual(oldOutcome.numbers);
     expect(candidateCounter).toBe(oldCounter);
+    if (benchCase.expected) {
+      expect(oldOutcome.numbers).toEqual(benchCase.expected.numbers);
+      expect(oldCounter).toBe(benchCase.expected.counter);
+    }
     if (oldOutcome.outcome === 'exhausted') {
       expect(oldCounter).toBe(benchCase.counter);
       expect(candidateCounter).toBe(benchCase.counter);
