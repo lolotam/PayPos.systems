@@ -45,7 +45,7 @@ with a final counter of 16. Every timed pair also checks matching ordered result
 
 ## Results
 
-The arrows show baseline → candidate for the recorded final run. All times are milliseconds. Ratios are
+The arrows show baseline → candidate for the recorded run. All times are milliseconds. Ratios are
 candidate divided by baseline.
 
 | Workload | Batch | Statements | Returned rows | Elapsed median/p95 | Lock hold median/p95 | Elapsed ratios median/p95 |
@@ -76,8 +76,8 @@ termination. Any change to TD-4 goes to Waleed through the project manager (PP-1
 ## Reproduce
 
 Create a private Postgres lane in this worktree following the [runbook](../../runbook.md). The benchmark
-checks the worktree owner label, running container, and effective loopback endpoint before applying
-the normal privileged test setup. From the repository root:
+checks the local Docker daemon, usable container, worktree owner label, and effective loopback
+endpoint before applying the normal privileged test setup. From the repository root:
 
 ```sh
 node scripts/test-db/lane.mjs up bench-1424
@@ -88,3 +88,6 @@ pnpm --filter @pospay/db exec vitest run --config vitest.benchmark.config.ts --d
 The benchmark emits `EMPLOYEE_NUMBER_ALLOCATION_BENCH` JSON records with the fixture, measurements,
 and runtime versions. The explicit config includes only the benchmark file. The default DB config
 still collects only `src/**/*.spec.ts`; `vitest list --filesOnly` confirmed it excludes this benchmark.
+
+When finished with the disposable benchmark lane, run `node scripts/test-db/lane.mjs down bench-1424`
+to remove its container, volume, and worktree override.

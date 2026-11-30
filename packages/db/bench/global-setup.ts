@@ -12,7 +12,33 @@ const laneEnv = resolve(root, '.env.test.local');
 const laneRequired =
   'Benchmark requires a running private Postgres lane owned by this worktree. Run node scripts/test-db/lane.mjs up <lane> from the repository root.';
 const laneDetails =
-  '{{.State.Running}}\t{{index .Config.Labels "pospay.test-lane"}}\t{{index .Config.Labels "pospay.test-worktree"}}\t{{range index .NetworkSettings.Ports "5432/tcp"}}{{.HostIp}}:{{.HostPort}} {{end}}';
+  '{{and .State.Running (not .State.Paused) (not .State.Restarting)}}\t{{index .Config.Labels "pospay.test-lane"}}\t{{index .Config.Labels "pospay.test-worktree"}}\t{{range index .NetworkSettings.Ports "5432/tcp"}}{{.HostIp}}:{{.HostPort}} {{end}}';
+
+function dockerOutput(args: readonly string[]): string {
+  const result = spawnSync('docker', args, { encoding: 'utf8', timeout: 5000 });
+  if (result.status !== 0) throw new Error(laneRequired);
+  return result.stdout.trim();
+}
+
+/** Docker port mappings describe the Vitest host only when the daemon is local. */
+function localDockerEndpoint(): string {
+  const context = process.env['DOCKER_CONTEXT'];
+  const hostOverride = process.env['DOCKER_HOST'];
+  const endpoint =
+    hostOverride && !context
+      ? hostOverride
+      : dockerOutput([
+          'context',
+          'inspect',
+          '--format',
+          '{{.Endpoints.docker.Host}}',
+          ...(context ? ['--', context] : []),
+        ]);
+  const localSocket =
+    process.platform === 'win32' ? /^npipe:\/\/\/\/\.\/pipe\/[^/\\]+$/ : /^unix:\/\/\/[^/]/;
+  if (!localSocket.test(endpoint)) throw new Error(laneRequired);
+  return endpoint;
+}
 
 /** Check lane ownership and the effective endpoint before the privileged database setup. */
 export default async function setup(project: TestProject): Promise<() => Promise<void>> {
@@ -26,15 +52,17 @@ export default async function setup(project: TestProject): Promise<() => Promise
 
   const path = resolve(root).replaceAll('\\', '/');
   const worktree = process.platform === 'win32' ? path.toLowerCase() : path;
-  const inspection = spawnSync(
-    'docker',
-    ['inspect', '--type', 'container', '--format', laneDetails, `pospay-test-${lane}`],
-    { encoding: 'utf8', timeout: 5000 },
-  );
-  if (
-    inspection.status !== 0 ||
-    inspection.stdout.trim() !== `true\t${lane}\t${worktree}\t${host}:${port}`
-  ) {
+  const inspection = dockerOutput([
+    '--host',
+    localDockerEndpoint(),
+    'inspect',
+    '--type',
+    'container',
+    '--format',
+    laneDetails,
+    `pospay-test-${lane}`,
+  ]);
+  if (inspection !== `true\t${lane}\t${worktree}\t${host}:${port}`) {
     throw new Error(laneRequired);
   }
   return setupDatabase(project);
