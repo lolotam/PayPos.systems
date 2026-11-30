@@ -43,7 +43,8 @@ function macosJobs(count, firstId = 0) {
 
 function runs(count, createdAt, firstId = 0, updatedAt = createdAt) {
   return Array.from({ length: count }, (_, index) => ({
-    id: firstId + index,
+    // المعرّف الموجب فقط مقبول (الصفر مرفوض).
+    id: 1 + firstId + index,
     run_attempt: 1,
     status: 'completed',
     created_at: createdAt,
@@ -208,7 +209,7 @@ describe('reading the macOS jobs', () => {
     const jobCalls = calls.filter((call) => call.url.includes('/jobs'));
     assert.equal(runCalls.length, 2);
     assert.equal(jobCalls.length, 1);
-    assert.ok(jobs.some((job) => job.runId === '199'));
+    assert.ok(jobs.some((job) => job.runId === '200'));
   });
 
   it('refuses when the page cap is reached and the window never ends', async () => {

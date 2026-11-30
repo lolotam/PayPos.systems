@@ -54,6 +54,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # خطوات الحارس هنا بتشغّل سكريبتات Node.js 24: النسخة من .nvmrc زي باقي الشغلانات، من
+      # غير تثبيت dependencies ولا cache. والـ workflow كله لسه من غير أي حق كتابة على الـ PR.
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
       # Fails closed: أي base مش معروف أو أي خطأ في git بيتحسب تغيير، زي ci.yml بالظبط.
       - id: diff
         env:

@@ -37,6 +37,11 @@ describe('the Xcode phase picks a supported Node.js (#1409)', () => {
   };
 
   /** شجرة وهمية + مجلد bin فيه node مزيف (قديم أو مدعوم) + HOME فاضي. */
+  // المسارات المعروفة المطلقة بره سيطرة الاختبار: لو فيها node على الجهاز مفيش حالة «مفيش node».
+  const systemNode = ['/usr/local/bin/node', '/opt/homebrew/bin/node'].some((path) =>
+    existsSync(path),
+  );
+
   function setup(root) {
     const srcRoot = join(root, 'ios', 'App');
     mkdirSync(join(srcRoot, 'App'), { recursive: true });
@@ -50,20 +55,32 @@ describe('the Xcode phase picks a supported Node.js (#1409)', () => {
     const home = join(root, 'home');
     mkdirSync(bin, { recursive: true });
     mkdirSync(join(home, '.local', 'bin'), { recursive: true });
-    return { srcRoot, bin, home };
+    return { srcRoot, bin, home, marker: join(root, 'ran') };
   }
 
-  function fakeNode(path, supported) {
+  /**
+   * node مزيف بيسجّل اسمه في ملف العلامات لما يتشغّل عليه سكريبت الفحص نفسه (مش فحص
+   * النسخة `-e`)، فالاختبار بيثبت أنهي node شغّل السكريبت فعلاً، مش بس إن الـ phase نجحت.
+   * اللي بيقبل نسخة مدعومة بيشغّل node الحقيقي، واللي مش مدعوم بيفشل في فحص النسخة.
+   */
+  function fakeNode(path, supported, label) {
+    const record = `case "$1" in *native-flavour.mjs) echo "${label}" >> "$FAKE_NODE_MARKER" ;; esac`;
     const body = supported ? `exec "${process.execPath}" "$@"` : 'exit 1';
-    writeFileSync(path, ['#!/bin/sh', body, ''].join('\n'), { mode: 0o755 });
+    writeFileSync(path, ['#!/bin/sh', record, body, ''].join('\n'), { mode: 0o755 });
   }
 
-  function runPhase({ srcRoot, bin, home }, extraEnv = {}) {
+  /** أسماء الـ node اللي شغّلت السكريبت، بالترتيب. */
+  function whoRan({ marker }) {
+    return existsSync(marker) ? readFileSync(marker, 'utf8').trim().split('\n') : [];
+  }
+
+  function runPhase({ srcRoot, bin, home, marker }, extraEnv = {}) {
     return spawnSync('/bin/sh', ['-c', iosFlavourPhaseScript()], {
       encoding: 'utf8',
       env: {
         PATH: bin,
         HOME: home,
+        FAKE_NODE_MARKER: marker,
         SRCROOT: srcRoot,
         PRODUCT_BUNDLE_IDENTIFIER: STAGING_ID,
         ...extraEnv,
@@ -75,20 +92,50 @@ describe('the Xcode phase picks a supported Node.js (#1409)', () => {
     const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
     try {
       const tree = setup(root);
-      fakeNode(join(tree.bin, 'node'), false);
-      fakeNode(join(tree.home, '.local', 'bin', 'node'), true);
+      fakeNode(join(tree.bin, 'node'), false, 'path-unsupported');
+      fakeNode(join(tree.home, '.local', 'bin', 'node'), true, 'home-local-bin');
       const result = runPhase(tree);
       assert.ifError(result.error);
       assert.equal(result.status, 0, result.stderr);
+      // الـ node اللي على الـ PATH قديم وما شغّلش السكريبت أبداً. والمكان المعروف بيشغّله إلا
+      // لو فيه node حقيقي على /usr/local/bin أو /opt/homebrew/bin (بيتجرب قبله وبره سيطرتنا).
+      assert.deepEqual(whoRan(tree), systemNode ? [] : ['home-local-bin']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  // المسارات المعروفة المطلقة بره سيطرة الاختبار: لو فيها node على الجهاز مفيش حالة «مفيش node».
-  const systemNode = ['/usr/local/bin/node', '/opt/homebrew/bin/node'].some((path) =>
-    existsSync(path),
-  );
+  it('runs the script with the node on the PATH when that one is supported', posixOnly, () => {
+    const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
+    try {
+      const tree = setup(root);
+      fakeNode(join(tree.bin, 'node'), true, 'path');
+      fakeNode(join(tree.home, '.local', 'bin', 'node'), true, 'home-local-bin');
+      const result = runPhase(tree);
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(whoRan(tree), ['path']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runs the script with an absolute NODE_BINARY ahead of the PATH', posixOnly, () => {
+    const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
+    try {
+      const tree = setup(root);
+      fakeNode(join(tree.bin, 'node'), true, 'path');
+      const chosen = join(tree.home, 'chosen-node');
+      fakeNode(chosen, true, 'node-binary');
+      const result = runPhase(tree, { NODE_BINARY: chosen });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(whoRan(tree), ['node-binary']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   const noNodeAnywhere = {
     skip:
       process.platform === 'win32' || systemNode ? 'a system node exists on this machine' : false,
@@ -98,10 +145,11 @@ describe('the Xcode phase picks a supported Node.js (#1409)', () => {
     const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
     try {
       const tree = setup(root);
-      fakeNode(join(tree.bin, 'node'), false);
+      fakeNode(join(tree.bin, 'node'), false, 'path-unsupported');
       const result = runPhase(tree);
       assert.ifError(result.error);
       assert.equal(result.status, 1);
+      assert.deepEqual(whoRan(tree), []);
       assert.match(result.stderr, /node is required to check the synced flavour \(Node\.js 24/);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -112,10 +160,11 @@ describe('the Xcode phase picks a supported Node.js (#1409)', () => {
     const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
     try {
       const tree = setup(root);
-      fakeNode(join(tree.bin, 'node'), true);
+      fakeNode(join(tree.bin, 'node'), true, 'path');
       const result = runPhase(tree, { NODE_BINARY: 'bin/node' });
       assert.ifError(result.error);
       assert.equal(result.status, 1);
+      assert.deepEqual(whoRan(tree), []);
       assert.match(result.stderr, /NODE_BINARY must be an absolute path/);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -126,12 +175,13 @@ describe('the Xcode phase picks a supported Node.js (#1409)', () => {
     const root = mkdtempSync(join(tmpdir(), 'pospay-native-flavour-'));
     try {
       const tree = setup(root);
-      fakeNode(join(tree.bin, 'node'), true);
+      fakeNode(join(tree.bin, 'node'), true, 'path');
       const old = join(tree.home, 'old-node');
-      fakeNode(old, false);
+      fakeNode(old, false, 'old');
       const result = runPhase(tree, { NODE_BINARY: old });
       assert.ifError(result.error);
       assert.equal(result.status, 1);
+      assert.deepEqual(whoRan(tree), []);
       assert.match(result.stderr, /NODE_BINARY points at .*not an executable Node\.js 24/);
     } finally {
       rmSync(root, { recursive: true, force: true });

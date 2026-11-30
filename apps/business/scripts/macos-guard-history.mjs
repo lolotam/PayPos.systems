@@ -62,6 +62,19 @@ function trackTotal(state, data, { label, multiPage, exact }) {
 }
 
 /**
+ * معرّف التشغيل لازم يكون عدد صحيح موجب آمن قبل أي إزالة تكرار: معرّف ناقص أو عشري أو
+ * نصي كان بيتدمج مع تشغيل تاني تحت نفس المفتاح (`undefined` مثلاً) فتشغيل بيضيع من العدّ.
+ * معرّف مش مفهوم = تاريخ مش مفهوم، فبنرفض القراءة كلها (fail closed).
+ *
+ * @param {{ id?: unknown }} run التشغيل كما جابه GitHub
+ */
+function assertRunId(run) {
+  if (!Number.isSafeInteger(run.id) || run.id <= 0) {
+    throw new Error('a workflow run has an invalid id');
+  }
+}
+
+/**
  * هل التشغيل ده لازم يتقرا؟ التشغيل المنتهي بيتقرا لو اتحدّث جوه الدورة. التشغيل اللي لسه
  * ما خلصش (شغلانات مستنية أو شغالة، أو حالته مش معروفة) بيتقرا دايماً: تحديثه ممكن يكون
  * قبل نص الليل وهو لسه بيستهلك دقايق جوه الدورة، فاستبعاده عدّ ناقص.
@@ -96,6 +109,7 @@ async function listRecentRuns(context, { now = Date.now(), timeoutMinutes } = {}
       exact: false,
     });
     for (const run of list) {
+      assertRunId(run);
       const createdAt = parseTimestamp(run.created_at, 'run.created_at');
       const updatedAt = parseTimestamp(run.updated_at, 'run.updated_at');
       if (isRelevantRun(run, updatedAt, cycleStart) && !runs.has(run.id)) {

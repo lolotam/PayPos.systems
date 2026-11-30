@@ -8,6 +8,8 @@
 
 import { parseTimestamp } from './macos-guard-time.mjs';
 
+const MINUTE_MS = 60_000;
+
 function refusal(config, reason, count = null, owner = config.owner) {
   return { admitted: false, slot: null, owner, count, reason };
 }
@@ -41,22 +43,22 @@ export async function readSlots(io, config) {
  * بيعدّي من غير ما يشوف الآخر (النتيجة الأسوأ رفضهم الاثنين، مش قبولهم الاثنين).
  *
  * @param {{ readSlot: Function }} io واجهة GitHub
- * @param {{ slots: number }} config إعداد الحارس
+ * @param {{ slots: number, timeoutMinutes: number, now: () => number }} config إعداد الحارس
  * @param {object[]} snapshot الخانات كما قرأتها لقطة الاستهلاك
- * @param {Set<string>} owners مفاتيح المالكين اللي حجزنالهم
+ * @param {{ owner: string, slot: number, createdSha: string | null, reusedSha: string | null }[]} claims الحجوزات
  * @returns {Promise<{ ok: boolean, reason: string | null }>}
  */
-export async function verifySnapshotGeneration({ io, config, snapshot, owners }) {
+export async function verifySnapshotGeneration({ io, config, snapshot, claims }) {
   let current;
   try {
     current = await readSlots(io, config);
   } catch (error) {
     return { ok: false, reason: `the slots could not be re-read: ${error.message}` };
   }
+  const claimed = new Set(claims.map((claim) => claim.slot));
   for (let index = 1; index <= config.slots; index += 1) {
+    if (claimed.has(index)) continue;
     const now = current.find((slot) => slot.slot === index);
-    const ours = now !== undefined && now.released !== true && owners.has(now.owner);
-    if (ours) continue;
     const before = snapshot.find((slot) => slot.slot === index);
     if (before?.sha !== now?.sha) {
       return {
@@ -65,12 +67,41 @@ export async function verifySnapshotGeneration({ io, config, snapshot, owners })
       };
     }
   }
-  for (const owner of owners) {
-    if (!current.some((slot) => slot.released !== true && slot.owner === owner)) {
-      return { ok: false, reason: `the slot of ${owner} is not held after the admission` };
-    }
+  const time = { timeoutMinutes: config.timeoutMinutes, now: config.now() };
+  for (const claim of claims) {
+    const problem = claimGenerationProblem(claim, current, time);
+    if (problem !== null) return { ok: false, reason: problem };
   }
   return { ok: true, reason: null };
+}
+
+/**
+ * هل الخانة لسه ماسكها المالك على الجيل بالظبط اللي الحجز سجّله؟ حجز اتعمل في المحاولة
+ * دي لازم يبقى على الـ sha اللي أنشأناه، وحجز اتعاد استخدامه لازم يبقى على الـ sha اللي
+ * شافته اللقطة وبمهلة متبقية تكفي مدة الشغلانة (نفس شرط `accept`، بالوقت وقت التحقق مش
+ * وقت اللقطة).
+ *
+ * @returns {string | null} سبب الرفض، أو null لو الخانة سليمة
+ */
+function claimGenerationProblem(claim, current, { timeoutMinutes, now }) {
+  const held = current.find((slot) => slot.slot === claim.slot);
+  if (held === undefined || held.released === true || held.owner !== claim.owner) {
+    return `the slot of ${claim.owner} is not held after the admission`;
+  }
+  if (held.sha !== (claim.createdSha ?? claim.reusedSha)) {
+    return `the slot ${claim.slot} of ${claim.owner} moved after it was claimed, so the admission cannot be trusted`;
+  }
+  if (claim.createdSha !== null) return null;
+  let leaseEnd;
+  try {
+    leaseEnd = parseTimestamp(held.leaseEnd, `the slot ${claim.slot} leaseEnd`);
+  } catch {
+    return `the reused slot ${claim.slot} has an invalid lease timestamp`;
+  }
+  if (leaseEnd - now < timeoutMinutes * MINUTE_MS) {
+    return `the reused slot ${claim.slot} has too little lease left for the job timeout (${timeoutMinutes} minutes)`;
+  }
+  return null;
 }
 
 /**
@@ -86,15 +117,34 @@ export async function verifySnapshotGeneration({ io, config, snapshot, owners })
  * @returns {Promise<object>} نتيجة الحجز
  */
 export async function claimSlot({ io, config, slots, admission, now, count, owner }) {
-  // نفس المالك ماسك خانة سليمة: بتتعاد استخدامها بدل ما ياخد خانة تانية (وإلا بيمسك اتنين).
+  // نفس المالك ماسك خانة سليمة: بتتعاد استخدامها بدل ما ياخد خانة تانية (وإلا بيمسك اتنين)،
+  // بس لو المهلة المتبقية تكفي الشغلانة؛ وإلا بنرفض بدل ما ناخد خانة تانية أو نمدّ الإيجار.
   const held = slots.find((slot) => isLiveHold(slot, owner, now));
-  if (held !== undefined) return { admitted: true, slot: held.slot, owner, count, reason: null };
+  if (held !== undefined) return reuseHold({ config, held, now, count, owner });
   for (let index = 1; index <= config.slots; index += 1) {
     const existing = slots.find((slot) => slot.slot === index);
     const result = await claimIndex({ io, config, existing, index, admission, now, count, owner });
     if (result !== null) return result;
   }
   return refusal(config, 'every slot is taken', count, owner);
+}
+
+function reuseHold({ config, held, now, count, owner }) {
+  const remaining = parseTimestamp(held.leaseEnd, 'the slot leaseEnd') - now;
+  if (remaining < config.timeoutMinutes * MINUTE_MS) {
+    return refusal(
+      config,
+      `the held slot ${held.slot} has too little lease left for the job timeout (${config.timeoutMinutes} minutes)`,
+      count,
+      owner,
+    );
+  }
+  return admittedClaim({ slot: held.slot, owner, count, createdSha: null, reusedSha: held.sha });
+}
+
+/** نتيجة حجز ناجح وجيله: الـ sha اللي أنشأناه أو الـ sha اللي أعدنا استخدامه (واحد منهم بس). */
+function admittedClaim({ slot, owner, count, createdSha, reusedSha }) {
+  return { admitted: true, slot, owner, count, reason: null, createdSha, reusedSha };
 }
 
 function isLiveHold(slot, owner, now) {
@@ -117,9 +167,6 @@ async function claimIndex({ io, config, existing, index, admission, now, count, 
     leaseEnd = parseTimestamp(existing.leaseEnd, `the slot ${index} leaseEnd`);
   } catch {
     return refusal(config, `the slot ${index} has an invalid lease timestamp`, count, owner);
-  }
-  if (existing.owner === owner && leaseEnd > now) {
-    return { admitted: true, slot: index, owner, count, reason: null };
   }
   if (leaseEnd > now) return null;
   return reclaimSlot(io, config, existing.sha, index, admission, count, owner);
@@ -159,7 +206,7 @@ async function reclaimSlot(io, config, parentSha, index, admission, count, owner
       owner,
     );
   }
-  return { admitted: true, slot: index, owner, count, reason: null };
+  return admittedClaim({ slot: index, owner, count, createdSha: sha, reusedSha: null });
 }
 
 async function attemptCreateSlot(io, index, sha) {
@@ -188,7 +235,9 @@ async function claimFreeSlot(io, config, index, admission, count, owner) {
     return refusal(config, `the slot could not be reserved: ${error.message}`, count, owner);
   }
   const error = await attemptCreateSlot(io, index, sha);
-  if (error === null) return { admitted: true, slot: index, owner, count, reason: null };
+  if (error === null) {
+    return admittedClaim({ slot: index, owner, count, createdSha: sha, reusedSha: null });
+  }
   if (error.code !== 'conflict') {
     return refusal(config, `the slot could not be reserved: ${error.message}`, count, owner);
   }
@@ -238,5 +287,30 @@ export async function releaseSlot({ io, config, owner }) {
       return { released: false, slot: mine.slot, failed: false, reason: 'not mine any more' };
     }
     return { released: false, slot: mine.slot, failed: true, reason: error.message };
+  }
+}
+
+/**
+ * تحرير حجز أنشأناه نحن بالظبط (على الـ sha اللي كتبناه) لما الحجز بيتراجع. التحرير
+ * compare-and-swap من الجيل ده: لو المرجع اتحرك أو اتبدّل (حد تاني حجزه أو استرده)
+ * بنسيبه زي ما هو. ومفيش قراءة بالمالك ولا لمس لحجز اتعاد استخدامه.
+ *
+ * @param {{ createCommit: Function, moveSlot: Function }} io واجهة GitHub
+ * @param {{ slot: number, owner: string, createdSha: string | null }} claim الحجز
+ * @returns {Promise<{ released: boolean, failed: boolean, reason: string | null }>}
+ */
+export async function releaseCreatedSlot({ io, claim }) {
+  if (claim.createdSha === null) {
+    return { released: false, failed: false, reason: 'the slot was reused, not created here' };
+  }
+  try {
+    const sha = await io.createCommit({ version: 1, released: true }, claim.createdSha);
+    await io.moveSlot(claim.slot, sha);
+    return { released: true, failed: false, reason: null };
+  } catch (error) {
+    if (error.code === 'conflict') {
+      return { released: false, failed: false, reason: 'not mine any more' };
+    }
+    return { released: false, failed: true, reason: error.message };
   }
 }

@@ -494,3 +494,56 @@ green.
 This is a narrowing of what the scanner accepts, and it is the same shape as decision 6's
 rule that macOS runners are allowed only in `mobile.yml`: a runner whose operating system
 is not evidenced is refused rather than assumed.
+
+## 11. The second consolidated review correction on #1435 (2026-11-30)
+
+The owner decision (alternative E), the allowance, the slots, the permissions, the mixed
+timestamp rule, Stage B and the workflow scanner are unchanged. Only these points change.
+
+- **The admission tracks the exact generation of every claim.** A reservation the attempt
+  creates records the commit it wrote; a reservation it re-uses records the commit the
+  snapshot saw. The check after the claim requires each claimed slot to be held by the same
+  owner at exactly that commit, so a re-used reservation that moved after the snapshot is
+  refused (before, any slot of the same owner passed whatever its commit).
+- **A refusal releases only what this attempt created.** The release is a compare-and-swap
+  from the commit the attempt wrote, through the same fast-forward move as every other slot
+  write. A re-used reservation is never released, and a ref that was replaced or moved after
+  the attempt created it is left as it is (the release sees a conflict and stops). The release
+  no longer re-reads the slots to find "the slot of this owner".
+- **A re-used reservation must still cover the job.** An owner that holds a live slot re-uses
+  it only when the lease left is at least the job timeout, the rule `accept` already applies.
+  A shorter lease is refused, never extended and never replaced by a second slot. The check runs
+  at the claim and again at the verification, with the time read again then (not the time of
+  the snapshot), because the history read can take minutes.
+- **A run id is validated before it is de-duplicated.** The run list is de-duplicated by id, so
+  a missing, zero, negative, fractional, string or unsafe id would have merged two different
+  runs under one key and dropped one from the count. Any run whose id is not a positive safe
+  integer now refuses the whole read.
+- **The `changes` job runs the guard scripts on the repository's Node.js.** It now sets up
+  Node.js from `.nvmrc` (no `pnpm install`, no cache), as the other jobs do; its permissions
+  stay read-only.
+- **The Xcode phase test asserts which node ran.** The fake nodes now record their name only
+  when they execute the check script (not the `-e` version probe), so the tests prove that an
+  unsupported `PATH` node never runs it, that a supported `PATH` node wins over a known
+  location, and that an absolute `NODE_BINARY` wins over `PATH`. A real `node` at
+  `/usr/local/bin` or `/opt/homebrew/bin`, outside the test's control, is tried before the
+  home directories, so the known-location case then expects that none of the fakes ran.
+
+### 11.1 What alternative E does not cover
+
+Alternative E accepts refusal at the measured volume. It is not a proof that the allowance
+holds, and this addendum does not claim one. The known limits are:
+
+- **Waits on prerequisites.** A job that waits for a prerequisite (the matrix, `needs`, a queue
+  for a runner) is counted by its timeout while it waits. GitHub offers no way to know that a
+  job will not run, and the guard does not shorten the wait or reorder jobs.
+- **Environment approval.** A job held at a deployment environment's required approval is
+  charged the same way and may sit there for a long time. The guard does not read or alter
+  environment protection rules.
+- **Deleted or reordered history.** A deleted run, a deleted job entry, a re-run that rewrites
+  earlier entries, or a page list that shifts between two reads can hide minutes from one read.
+  The total-count checks catch many of these and refuse; they cannot catch a deletion paired
+  with a creation that leaves the total unchanged.
+- **No extension of policy.** None of this changes the allowance, the slots or the permissions.
+  The cumulative ledger of alternative A remains the prerequisite to making the repository
+  private.

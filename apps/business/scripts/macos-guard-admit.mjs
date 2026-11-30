@@ -6,7 +6,7 @@ import { countMacosMinutes } from './macos-guard-accounting.mjs';
 import {
   claimSlot,
   readSlots,
-  releaseSlot,
+  releaseCreatedSlot,
   verifySnapshotGeneration,
 } from './macos-guard-slots.mjs';
 
@@ -70,39 +70,35 @@ function buildAdmission(config, now, owner) {
   };
 }
 
-/** تحرير حجوزات اتعملت لمالكين (لمنع حجز جزئي أو حجز على لقطة مش مضمونة). */
-async function rollbackClaims({ io, config, owners }) {
-  for (const owner of owners) {
+/** تحرير الحجوزات اللي أنشأتها المحاولة دي بالظبط؛ الحجز المعاد استخدامه ما بيتلمسش. */
+async function rollbackClaims({ io, claims }) {
+  for (const claim of claims) {
+    if (claim.createdSha === null) continue;
     try {
-      const rollback = await releaseSlot({ io, config, owner });
+      const rollback = await releaseCreatedSlot({ io, claim });
       if (rollback.failed) {
         process.stderr.write(
-          `macos-guard rollback could not release the slot for ${owner}: ${rollback.reason}\n`,
+          `macos-guard rollback could not release the slot for ${claim.owner}: ${rollback.reason}\n`,
         );
       }
     } catch (error) {
       process.stderr.write(
-        `macos-guard rollback threw while releasing the slot for ${owner}: ${error.message}\n`,
+        `macos-guard rollback threw while releasing the slot for ${claim.owner}: ${error.message}\n`,
       );
     }
   }
 }
 
 /**
- * بعد الحجز: التأكد إن جيل الحجز كله لسه زي لقطة الاستهلاك. لو لأ بنتراجع عن الحجز
- * ونرفض (fail closed)، لأن شغلانة ممكن تكون بدأت أو خلصت بعد القراءة.
+ * بعد الحجز: التأكد إن جيل الحجز كله لسه زي لقطة الاستهلاك. لو لأ بنتراجع عن اللي أنشأناه
+ * بالظبط ونرفض (fail closed)، لأن شغلانة ممكن تكون بدأت أو خلصت بعد القراءة.
  *
  * @returns {Promise<string | null>} سبب الرفض، أو null لو الجيل سليم
  */
-async function checkGenerationAfterClaim({ io, config, snapshot, owners }) {
-  const check = await verifySnapshotGeneration({
-    io,
-    config,
-    snapshot,
-    owners: new Set(owners),
-  });
+async function checkGenerationAfterClaim({ io, config, snapshot, claims }) {
+  const check = await verifySnapshotGeneration({ io, config, snapshot, claims });
   if (check.ok) return null;
-  await rollbackClaims({ io, config, owners });
+  await rollbackClaims({ io, claims });
   return check.reason;
 }
 
@@ -138,7 +134,7 @@ export async function admit({ io, config }) {
     io,
     config,
     snapshot: inputs.slots,
-    owners: [config.owner],
+    claims: [claim],
   });
   return reason === null ? claim : refusal(config, reason, usage.count);
 }
@@ -218,11 +214,16 @@ export async function admitAll({ io, config }) {
   }
   const claimed = await claimEach({ io, config, owners, inputs, now, count: usage.count });
   if (!claimed.complete) {
-    const prior = claimed.admissions.slice(0, -1).filter((item) => item.slot !== null);
-    await rollbackClaims({ io, config, owners: prior.map((item) => item.owner) });
+    const prior = claimed.admissions.slice(0, -1).filter((item) => item.admitted);
+    await rollbackClaims({ io, claims: prior });
     return { admitted: false, admissions: claimed.admissions };
   }
-  const reason = await checkGenerationAfterClaim({ io, config, snapshot: inputs.slots, owners });
+  const reason = await checkGenerationAfterClaim({
+    io,
+    config,
+    snapshot: inputs.slots,
+    claims: claimed.admissions,
+  });
   if (reason === null) return { admitted: true, admissions: claimed.admissions };
   return { admitted: false, admissions: [refusal(config, reason, usage.count)] };
 }

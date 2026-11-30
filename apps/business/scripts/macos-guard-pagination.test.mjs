@@ -35,7 +35,8 @@ function macosJobs(count, firstId = 0) {
 
 function runs(count, createdAt, firstId = 0) {
   return Array.from({ length: count }, (_, index) => ({
-    id: firstId + index,
+    // المعرّف الموجب فقط مقبول (الصفر مرفوض).
+    id: 1 + firstId + index,
     run_attempt: 1,
     status: 'completed',
     created_at: createdAt,
@@ -179,5 +180,54 @@ describe('the monthly history and the request budget (#618)', () => {
       maxHistoryRequests: 100,
     });
     await assert.rejects(() => io.listMacosJobs(), /too large to read/);
+  });
+});
+
+describe('validating the run ids before they are de-duplicated (#1410)', () => {
+  const isRunList = (call) => call.url.includes('/actions/workflows/mobile.yml/runs');
+  const now = new Date().toISOString();
+
+  async function readWith(runList) {
+    const { impl } = fakeFetch((call) =>
+      isRunList(call)
+        ? { status: 200, body: { workflow_runs: runList, total_count: runList.length } }
+        : { status: 200, body: { jobs: macosJobs(1) } },
+    );
+    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
+    return io.listMacosJobs();
+  }
+
+  const base = { status: 'completed', created_at: now, updated_at: now };
+
+  for (const [label, id] of [
+    ['a missing id', undefined],
+    ['a null id', null],
+    ['a zero id', 0],
+    ['a negative id', -3],
+    ['a fractional id', 1.5],
+    ['a string id', '7'],
+    ['an unsafe integer id', 2 ** 53],
+  ]) {
+    it(`refuses the whole read for ${label}`, async () => {
+      // تشغيلين بنفس المعرّف المكسور كانوا بيتدمجوا في واحد وتشغيل بيضيع من العدّ.
+      await assert.rejects(
+        readWith([
+          { ...base, id: 5 },
+          { ...base, id },
+          { ...base, id },
+        ]),
+        /a workflow run has an invalid id/,
+      );
+    });
+  }
+
+  it('still reads valid distinct ids and de-duplicates a repeated valid id', async () => {
+    const jobs = await readWith([
+      { ...base, id: 5 },
+      { ...base, id: 5 },
+      { ...base, id: 6 },
+    ]);
+    assert.equal(jobs.filter((job) => job.runId === '5').length, 1);
+    assert.equal(jobs.filter((job) => job.runId === '6').length, 1);
   });
 });

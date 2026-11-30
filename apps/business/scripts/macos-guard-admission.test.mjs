@@ -273,7 +273,9 @@ describe('the whole reservation generation after the claim (#1408)', () => {
     const result = await createGuard({ io, config: config() }).admit();
     assert.equal(result.admitted, false);
     assert.match(result.reason ?? '', /the slot 2 changed since the usage snapshot/);
-    assert.equal(io.slots.get(1)?.released, true);
+    // الحجز المعاد استخدامه مش من إنشاء المحاولة دي، فالتراجع ما بيلمسوش (مش بيتحرر).
+    assert.equal(io.slots.get(1)?.released, undefined);
+    assert.equal(io.slots.get(1)?.owner, OWNER);
   });
 
   it('refuses the whole batch and frees both claims when a third slot moved', async () => {
@@ -301,5 +303,96 @@ describe('the whole reservation generation after the claim (#1408)', () => {
     const result = await createGuard({ io, config: config() }).admit();
     assert.equal(result.admitted, false);
     assert.match(result.reason ?? '', /could not be re-read/);
+  });
+});
+
+describe('the exact generation of the claims (#1408)', () => {
+  const FOREIGN = '7/1/ios/staging';
+
+  it('refuses a reused hold that moved after the snapshot and leaves it alone', async () => {
+    const io = createIo({
+      slots: new Map([[1, slot(1, OWNER, 60)]]),
+      duringHistory: (slots) => slots.set(1, { ...slots.get(1), sha: 'sha-moved' }),
+    });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /slot 1 of .* moved after it was claimed/);
+    assert.equal(io.slots.get(1)?.sha, 'sha-moved');
+    assert.ok(!io.calls.some((call) => call.startsWith('moveSlot')));
+  });
+
+  it('refuses reusing a hold with less lease left than the job timeout', async () => {
+    // 30 دقيقة متبقية أقل من مهلة الشغلانة (45): مفيش مدّ للإيجار ولا خانة تانية.
+    const io = createIo({ slots: new Map([[1, slot(1, OWNER, 30)]]) });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /too little lease left for the job timeout/);
+    assert.ok(!io.calls.some((call) => /^(createSlot|moveSlot)/.test(call)));
+    assert.equal(io.slots.get(1)?.owner, OWNER);
+  });
+
+  it('refuses a reuse whose lease ran short between the snapshot and the verification', async () => {
+    // اللقطة عند NOW (متبقي 60)، والتحقق بعد 50 دقيقة (متبقي 10): الوقت لازم يتقرا من جديد.
+    const times = [NOW, NOW + 50 * 60_000];
+    let reads = 0;
+    const io = createIo({ slots: new Map([[1, slot(1, OWNER, 60)]]) });
+    const result = await createGuard({
+      io,
+      config: config({ now: () => times[Math.min(reads++, times.length - 1)] }),
+    }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /reused slot 1 has too little lease left/);
+    assert.equal(io.slots.get(1)?.released, undefined);
+  });
+
+  it('admits a reuse with enough lease left and writes nothing', async () => {
+    const io = createIo({ slots: new Map([[1, slot(1, OWNER, 60)]]) });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, true);
+    assert.equal(result.slot, 1);
+    assert.ok(!io.calls.some((call) => /^(createCommit|createSlot|moveSlot)/.test(call)));
+  });
+
+  it('never releases a ref that was replaced after this attempt created it', async () => {
+    const io = createIo({});
+    const create = io.createSlot;
+    io.createSlot = async (index, sha) => {
+      await create(index, sha);
+      // حد تاني بدّل المرجع بعد ما أنشأناه وقبل فحص الجيل.
+      io.slots.set(index, { slot: index, owner: FOREIGN, leaseEnd: lease(60), sha: 'sha-foreign' });
+    };
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /is not held after the admission/);
+    assert.equal(io.slots.get(1)?.owner, FOREIGN);
+    assert.equal(io.slots.get(1)?.released, undefined);
+  });
+
+  it('releases only the created claim of a batch and keeps the reused hold', async () => {
+    const owners = ['100/1/ios/staging', '100/1/ios/production'];
+    const io = createIo({
+      slots: new Map([[1, slot(1, owners[0], 60)]]),
+      duringHistory: (slots) => slots.set(3, slot(3, FOREIGN, 60, 'sha-new')),
+    });
+    const result = await createGuard({ io, config: config({ slots: 3, owners }) }).admitAll();
+    assert.equal(result.admitted, false);
+    // 1 = حجز معاد استخدامه (بيفضل)، 2 = اتنشأ هنا (بيتحرر)، 3 اتحرك بعد اللقطة.
+    assert.equal(io.slots.get(1)?.released, undefined);
+    assert.equal(io.slots.get(1)?.owner, owners[0]);
+    assert.equal(io.slots.get(2)?.released, true);
+  });
+
+  it('keeps a reused hold when a later claim of the same batch is refused', async () => {
+    const owners = ['100/1/ios/staging', '100/1/ios/production'];
+    const io = createIo({
+      slots: new Map([
+        [1, slot(1, owners[0], 60)],
+        [2, slot(2, FOREIGN, 60)],
+      ]),
+    });
+    const result = await createGuard({ io, config: config({ owners }) }).admitAll();
+    assert.equal(result.admitted, false);
+    assert.equal(io.slots.get(1)?.released, undefined);
+    assert.equal(io.slots.get(1)?.owner, owners[0]);
   });
 });
