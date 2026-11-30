@@ -1,4 +1,8 @@
 import {
+  markCommissionStatementPaidResponse,
+  type MarkCommissionStatementPaidResponse,
+} from '@pospay/contracts';
+import {
   IdempotencyKeyReusedError,
   runIdempotent,
   type IdGenerator,
@@ -8,11 +12,38 @@ import {
 import { CommissionStatementPayError } from '../domain/errors.ts';
 import type {
   CommissionStatementPayTransactions,
+  MarkStatementPaidOutcome,
 } from '../ports/commission-statement-pay-transactions.port.ts';
 import { createCommissionStatementPayScope, type CommissionStatementPayReaders } from './commission-statement-pay-scope.ts';
 import { refuseAfterBusyClaim } from './refuse-after-busy-claim.ts';
 
 const OPERATION = 'mark-statement-paid';
+
+/**
+ * يحوّل نتيجة الصرف الداخلية لشكل الرد العام وبيتحقق منه بعقد الشاشة.
+ * الدالة بتتنداء جوّه معاملة الصرف نفسها، فأي فشل في التحقق بيلغي الصرف كله قبل الـ commit.
+ *
+ * @param outcome نتيجة الصرف اللي حسبها الـ domain
+ * @returns رد تسجيل الصرف بعد التحقق منه
+ */
+function toPaidResponse(outcome: MarkStatementPaidOutcome): MarkCommissionStatementPaidResponse {
+  return markCommissionStatementPaidResponse.parse({
+    business_id: outcome.businessId,
+    period: outcome.period,
+    status: outcome.status,
+    paid_by: outcome.paidBy,
+    paid_at: outcome.paidAt,
+    paid_on: outcome.paidOn,
+    paid_method: outcome.paidMethod,
+    paid_note: outcome.paidNote,
+    paid_total: outcome.paidTotal,
+    payments: outcome.payments.map((row) => ({
+      employee_id: row.employeeId,
+      exact_payable: row.exactPayable,
+      paid_amount: row.paidAmount,
+    })),
+  });
+}
 
 export function createCommissionStatementPayTransactions(
   database: TenantWrappers,
@@ -38,7 +69,8 @@ export function createCommissionStatementPayTransactions(
               key: command.key,
               fingerprint: command.fingerprint,
             },
-            async () => ({ status: 200, body: await work(scope) }),
+            // التحقق من شكل الرد جوه الـ handler بتاع runIdempotent: الرد المخزن للإعادة هو رد الشاشة نفسه.
+            async () => ({ status: 200, body: toPaidResponse(await work(scope)) }),
           ).catch(async (error: unknown) => {
             // طلب مختلف على نفس المفتاح بعد الانتظار: الـ 403 الموحّد بيسبق تعارض المفتاح.
             if (error instanceof IdempotencyKeyReusedError) await assertAccess();
@@ -46,7 +78,8 @@ export function createCommissionStatementPayTransactions(
           });
           // الرد المخزّن ممكن يرجع بعد انتظار على نفس المفتاح، فالصلاحية بتتفحص تاني قبل ما نرجّعه.
           if (result.replayed) await assertAccess();
-          return result.body as Awaited<ReturnType<typeof work>>;
+          // الجسم المخزن هو رد الشاشة بعد جولة jsonb، وهو اللي بيرجع زي ما هو في الإعادة.
+          return result.body as MarkCommissionStatementPaidResponse;
         },
         { userId: command.userId },
       ),

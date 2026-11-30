@@ -486,9 +486,44 @@ following uses for the plan-version and service-override input writers and lists
 [CLAUDE.architecture.md §3.1](../../CLAUDE.architecture.md#31-the-import-matrix--enforced-by-eslint-not-by-memory),
 not a general package allowance for other modules or other commissions paths.
 
+**PP-288, 2026-11-30, owner decision «ننقل القيم من الـ3 (المقترح)»** (indexed as PP-288 in
+[the owner-decision index](../owner-decisions.ar.md)).
+Three use cases of this module were importing **runtime** values of `@pospay/contracts` — the paid-statement
+response schema in `mark-statement-paid`, the export document kind and its renderer policy in
+`request-statement-export`, and the workbook MIME type in `collect-statement-export`. The decision moves those
+values out of the use cases, keeps the use cases returning their result only, and documents the files that keep a
+scoped import:
+
+- `use-cases/mark-statement-paid/mark-statement-paid.usecase.ts` now builds a typed internal payment outcome
+  (`MarkStatementPaidOutcome`, in its transactions port). The mapping to the screen shape and the validation
+  against `markCommissionStatementPaidResponse` happen in `persistence/drizzle-commission-statement-pay-transactions.ts`,
+  inside the paying transaction and inside the `runIdempotent` write callback, before the commit and before the
+  replay body is stored. The stored body is therefore the screen response itself, and a replay returns it as it
+  is. `localDate` from `@pospay/i18n` stays the one named value exception of this use case.
+- `use-cases/request-statement-export/request-statement-export.usecase.ts` takes the export document kind and
+  its renderer policy from the `StatementExportTransport` port. Both are bound in the export persistence boundary
+  (`persistence/statement-export-transactions.ts`) from the contract values, and the module wiring file
+  (`commission-statement-export.providers.ts`) only calls that binding, so the bytes-kind renderer bypass, the
+  readiness/rate-limit order and the queue payload are unchanged.
+- `use-cases/collect-statement-export/collect-statement-export.usecase.ts` returns the bytes and the file name
+  only. The workbook MIME type is set by the HTTP boundary
+  (`http/commission-statement-exports.controller.ts`), which the layer matrix already allows to name
+  `@pospay/contracts`.
+
+The owner decision counts the files that keep a scoped import outside the three use cases as **fifteen** (nine
+ports, three persistence files, two controllers and `http/commission-input-errors.ts`) and the three use cases
+beside them, so **eighteen** files in all; the question of 2026-11-30 said fourteen by mistake, and the owner
+corrected that count the same day (2026-11-30 01:40 Kuwait, [the owner-decision index](../owner-decisions.ar.md)).
+The list below carries those fifteen files by file, package, symbol and import kind, exactly like the PP-108.1
+rows, plus the rows the move itself needs: the paying use case's `localDate`, the response schema of the
+persistence mapper that now validates the paid response, and the export document kind with its renderer policy in
+`persistence/statement-export-transactions.ts`. The other two use cases of the three keep no scoped import at
+all, which is the point of the decision.
+
 **Exhaustive file-and-import scope.** Every path below is relative to `apps/api/src/modules/commissions/`.
 Each row permits only its named import in its named file. There are no directory globs, implicit sibling files
-or future-file allowances; this list defines the scoped paths in CLAUDE.architecture.md §3.1.
+or future-file allowances; this list defines the scoped paths in CLAUDE.architecture.md §3.1. A file that names
+two packages has one row per package, and each row is checked on its own.
 
 | File | Additional permitted import |
 | --- | --- |
@@ -506,6 +541,26 @@ or future-file allowances; this list defines the scoped paths in CLAUDE.architec
 | `persistence/commission-service-override-writer.ts` | `commissionServiceOverride` and its `CommissionServiceOverride` type from `@pospay/contracts`, for response-contract validation |
 | `http/commission-plan-versions.controller.ts` | `TenantWrappers` from `@pospay/db`, type-only |
 | `http/commission-service-overrides.controller.ts` | `TenantWrappers` from `@pospay/db`, type-only |
+| `ports/alert-rules.port.ts` | `Tx` from `@pospay/db`, type-only |
+| `ports/commission-statement-pay-access.port.ts` | `Tx` from `@pospay/db`, type-only |
+| `ports/commission-statement-pay-transactions.port.ts` | `StatementStatus` from `@pospay/db`, type-only |
+| `ports/commission-statement-pay-transactions.port.ts` | `MarkCommissionStatementPaidResponse` from `@pospay/contracts`, type-only |
+| `ports/commission-statement-providers.port.ts` | `Tx` from `@pospay/db`, type-only |
+| `ports/commission-statement-review.port.ts` | `Tx` from `@pospay/db`, type-only |
+| `ports/employee-employment.port.ts` | `Tx` from `@pospay/db`, type-only |
+| `ports/pending-commission-events.port.ts` | `Tx` from `@pospay/db`, type-only |
+| `ports/staff-columns.port.ts` | `StaffColumnCode` from `@pospay/contracts`, type-only |
+| `ports/staff-columns.port.ts` | `Tx` from `@pospay/db`, type-only |
+| `ports/statement-export.port.ts` | `DocumentRenderState` from `@pospay/contracts`, type-only |
+| `persistence/commission-service-override-list-readers.ts` | `CommissionOverrideServicePage` from `@pospay/contracts`, type-only |
+| `persistence/drizzle-commission-statement-approve-transactions.ts` | `commissionClosedStatementView` from `@pospay/contracts` |
+| `persistence/own-commission-estimate.reader.ts` | `OwnCommissionEstimate` from `@pospay/contracts`, type-only |
+| `persistence/drizzle-commission-statement-pay-transactions.ts` | `markCommissionStatementPaidResponse` and its `MarkCommissionStatementPaidResponse` type from `@pospay/contracts`, for response-contract validation |
+| `persistence/statement-export-transactions.ts` | `COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND`, `documentKindNeedsRenderer` from `@pospay/contracts`, for the export document kind and its renderer policy |
+| `http/commission-override-services.controller.ts` | `TenantWrappers` from `@pospay/db`, type-only |
+| `http/own-commission-estimate.controller.ts` | `TenantWrappers` from `@pospay/db`, type-only |
+| `http/commission-input-errors.ts` | `IdempotencyKeyBusyError`, `IdempotencyKeyReusedError` and `StatementPeriodClosedError` from `@pospay/db`, for the error-code mapping (CLAUDE.md §5) |
+| `use-cases/mark-statement-paid/mark-statement-paid.usecase.ts` | `localDate` from `@pospay/i18n` |
 
 The DTOs describe writer commands and stored responses; `Tx` types the readers' existing transaction, without
 runtime database access in ports. `localDate` is pure and converts supplied instants using the injected `Clock`
@@ -514,14 +569,19 @@ domain nor use cases. Response-contract checking remains in persistence and adds
 The HTTP wrapper is injected: each list route opens its existing `withTenant` read transaction, without direct
 SQL; the service-override list passes that same `Tx` to its query and root-bound readers.
 
-**Enforcement limit:** current lint rules do **not** CI-enforce this exhaustive file-and-import list. Code review
-must check its scope; a passing lint run does not permit another file or import to claim the allowance. This
-documentation follow-up leaves existing lint gates unchanged and makes no claim of new automatic enforcement.
+**Enforcement limit:** two existing gates cover this list, and each one covers a different part of it. The
+module-map CI test (`scripts/module-map/adr-0054-scoped-imports.test.mjs`, run by the `check` job) enforces this
+exhaustive file-and-import list: for every row it checks the file, the package, the symbol and the import kind,
+and it refuses the same permission in an unlisted sibling of the same layer. The existing ESLint rules enforce the
+coarse layer rules of CLAUDE.architecture.md §3.1 — the infrastructure a layer may not reach, the two restricted
+packages and the database facades — but they do not read this file-and-import list, so a passing lint run does not
+authorize another file or import to claim the allowance. This documentation follow-up leaves existing lint gates
+unchanged and makes no claim of new automatic enforcement.
 
-This addendum does not change code, lint configuration, migrations or the module map. It adds no dependency to
-`domain/`, no SQL or I/O to use cases, no runtime database access to ports and no cross-module import arrow.
-The root-bound readers and transaction ownership in §4 remain unchanged; the five uses above are the complete
-scope of PP-108.1.
+This addendum changes no lint configuration, no migration and no module-map row; PP-288 changes code inside this
+module only, in the files it names above. It adds no dependency to `domain/`, no SQL or I/O to use cases, no
+runtime database access to ports and no cross-module import arrow. The root-bound readers and transaction
+ownership in §4 remain unchanged; the five uses above are the complete scope of PP-108.1.
 
 ### 5. The read use cases (D-7) — the one read-path exception
 

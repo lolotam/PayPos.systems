@@ -160,6 +160,14 @@ export interface StatementExportJob {
 /** نقل المستند للعامل؛ الطابور وRedis مخفيين عن قواعد الطلب. */
 export interface StatementExportTransport {
   /**
+   * نوع المستند اللي بيصدّره النقل ده؛ جزء من حمولة الطابور.
+   */
+  readonly kind: string;
+  /**
+   * هل نوع المستند ده محتاج رندرر PDF؟ نوع الـ bytes لأ، فالعامل مش مطلوب أصلاً.
+   */
+  readonly needsRenderer: boolean;
+  /**
    * يفحص نبض عامل الـ PDF؛ مش مطلوب لنوع bytes زي ده، وبيتنادى بس لو النوع محتاج رندرر.
    *
    * @returns true لو العامل شغال
