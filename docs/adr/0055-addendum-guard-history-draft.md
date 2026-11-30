@@ -382,6 +382,24 @@ Two findings from the fourth round were about the admission's own consistency.
   refused with the reason that the monthly allowance cannot be trusted. The guard fails
   closed on uncertainty, as decision 6 rule 6 requires.
 
+- **The whole reservation generation is validated, not only the slot that was taken.** The
+  compare-and-swap protects the one ref the claim writes. A slot the claim never touches
+  (a live reservation of another job, a released slot, an empty index) and a slot the same
+  owner already held (a re-used reservation) were not protected, although a job can start or
+  finish and release such a slot while the history is being read. After the claim, the guard
+  re-reads every slot and requires each slot that is not its own to carry exactly the ref
+  generation the usage snapshot saw, and each owner it reserved for to still hold a slot.
+  Any difference — or a slot that cannot be re-read — refuses the admission, and the guard
+  releases the reservations it has just taken, so a refusal never leaves a held slot. An
+  owner that already holds a live slot re-uses that one instead of taking a second.
+- **The limit of this check.** GitHub offers a compare-and-swap on one ref, not on several,
+  so the guard cannot make "read the usage, then reserve" atomic across the slots. Two
+  admissions that overlap each see the other's reservation in their own post-claim check, so
+  the worst outcome is that both refuse and a later attempt succeeds; the allowance is never
+  spent twice. A reservation that is released while an admission runs also refuses it, by the
+  same rule, because the released job's minutes may be missing from the history that was read.
+  Such an admission is refused once and admitted on the next attempt.
+
 The consequence is deliberate: two admissions that overlap can no longer both be admitted,
 because the second one sees a ref that moved since its own snapshot. A run's two flavours
 are still admitted together in one batch on one snapshot, and the batch is charged once —
@@ -394,20 +412,54 @@ repository, and it is what will replace this check with an incremental and consi
 The Xcode build phase that checks the synced Capacitor application id had no declared
 input paths and looked for `node` on `PATH` only. The phase now declares the shared script
 and the synced config as its inputs, so a build that sandboxes the script phase knows what
-it may read, and it resolves Node.js in this order: `NODE_BINARY` when it is set (a value
-that is not executable is a clear failure, not a silent fallback), then `node` on `PATH`,
-then the known installed locations (`/usr/local/bin/node`, `/opt/homebrew/bin/node`,
-`volta`, `nvm`, `fnm` and `~/.local/bin/node`). The Xcode GUI starts the phase with a
-minimal `PATH`, and the CI path sets `node` on `PATH`; both now work, and a missing Node.js
-fails the build with a message that names the fix.
+it may read, and it resolves a **supported** Node.js (24 or newer, the repository's `engines` and
+`.nvmrc`) in this order: `NODE_BINARY` when it is set — it must be an **absolute path** to
+a supported node, and any other value (a relative path, a missing file, an older node) is a
+clear failure, never a silent fallback — then `node` on `PATH`, then the known installed
+locations (`/usr/local/bin/node`, `/opt/homebrew/bin/node`, `~/.volta/bin/node`,
+`~/.local/bin/node`, `~/.nvm/versions/node/*/bin/node` and
+`~/.fnm/node-versions/*/installation/bin/node`). A candidate that exists but is older than 24
+is skipped, so an old system node on `PATH` no longer hides a supported one in a version
+manager. The Xcode GUI starts the phase with a minimal `PATH`, and the CI path sets `node` on
+`PATH`; both now work. To force a particular node, set `NODE_BINARY` to its absolute path
+(for example `/opt/homebrew/bin/node`) in the scheme or the build setting. A missing or
+unsupported Node.js fails the build with a message that names this fix.
 
 ### 10.3 The history window and the in-flight accounting (#1410)
 
 - **The creation bound reaches the re-run execution window.** GitHub allows a run to be
   re-run for 30 days after it was created, and the re-run's jobs can finish after the month
   starts, so a run created just before the old bound could still hold macOS minutes of the
-  current month and was never read. The bound now reaches the guard's own lease (120
-  minutes: the queue wait plus the 45-minute job timeout) past the 30-day re-run window.
+  current month and was never read. The bound now reaches the 30-day re-run window plus the
+  longest a re-run can still be executing: GitHub fails a job that waits in the queue more than
+  24 hours, and the job then runs for at most its own timeout (45 minutes, passed from the
+  guard's configuration). The bound is therefore `cycleStart − 30 days − 24 hours − job
+  timeout` and does not use the guard's 120-minute lease, which is a reason to reclaim a
+  reservation and says nothing about when a job can end. A run created before this bound
+  cannot hold minutes of the current month, so the bound never lowers the count. It costs
+  about 70 extra runs (one day) at the measured volume.
+- **An unfinished run stays visible whatever its last update.** The read kept only runs
+  updated since the cycle start, so a run still queued or running at midnight, whose last
+  update was before it, was dropped while its jobs were still consuming minutes. A run that
+  is not `completed` (or has no status) is now always read; only a completed run is
+  filtered by its update time.
+- **Mixed re-run timestamps are checked before the "completed before the cycle" shortcut.**
+  A re-run's job entry carries the new attempt's start with the old attempt's completion, so
+  `completed_at` can precede both `started_at` and the cycle start while the job runs inside
+  the cycle. Such an entry is charged the part of `started_at + job timeout` that falls inside
+  the cycle (at most the timeout, and nothing when even the latest possible end is before the
+  cycle). A completion before the cycle still decides first when the stamps are consistent or
+  the start is unknown.
+- **The paged history is checked for completeness.** The run list and each job list report
+  `total_count`. A read of more than one page without it is refused; a run list whose total
+  shrank between pages (a deleted run can shift later runs onto an already-read page) is
+  refused; a job list whose total changed, or whose collected jobs do not add up to the total,
+  is refused. Runs and jobs are de-duplicated by id, because a new run shifts the pages the
+  other way and shows an item twice. **Limit:** GitHub offers no snapshot of a paged list, so a
+  run that is deleted and another that is created between two page reads leave the total
+  unchanged and cannot be detected; the guard would then miss that one run. Alternative E
+  accepts refusal rather than a proof of completeness, so this residual window is recorded
+  here, and the ledger of alternative A is what closes it.
 - **A job whose known completion precedes the cycle is charged nothing.** A previous
   attempt of a re-run has no usable start time but a completion time from before the cycle,
   and charging it the full timeout exhausted the allowance for minutes that were never
@@ -417,10 +469,11 @@ fails the build with a message that names the fix.
   dropped once its timestamp was older than the lease. Lease expiry is a reason to reclaim
   a reservation, not evidence that the job consumed nothing, so every unfinished macOS job
   without a live reservation is charged the job timeout.
-- **The guard test suites are split.** The two suites that grew past the repository's
-  400-line limit are now one file per module: the accounting, the admission, the runner
-  scanner, the slots, the timestamps and the history each have their own file, and the
-  rules, the io and the hardening suites keep theirs.
+- **The guard test suites are split by module, but three are still over 400 lines.** The
+  accounting, admission, runner scanner, slots, timestamps, history, pagination and Node
+  selection suites each have their own file. `macos-guard.test.mjs` (444 lines),
+  `macos-guard-accounting.test.mjs` (424) and `macos-guard-workflow.test.mjs` (423) are
+  still above the 400-line limit and are left as they are in this correction.
 
 ### 10.4 The runner selector has to state the operating system (#1411)
 
@@ -429,8 +482,11 @@ self-hosted label is defined by the administrator, so a label that says nothing 
 operating system can resolve to a Mac, and that job's minutes are outside the guard's
 history. The scanner now accepts only the approved GitHub-hosted labels
 (`ubuntu-latest`, `ubuntu-24.04`, `ubuntu-22.04`, `windows-latest`, `windows-2025`,
-`windows-2022`) and refuses every other label — `self-hosted`, an administrator-defined
-name, a larger runner — with a message that names the label. A refused workflow costs one
+`windows-2022`) and refuses every other well-formed label — `self-hosted`, an
+administrator-defined name, a larger runner — with a message that names the label. It also
+refuses a label that names macOS or is a `${{ }}` expression, a selector that combines labels
+of different operating systems, and any selector form it cannot read. `mobile.yml`, the one
+workflow allowed to hold macOS jobs, is not scanned. A refused workflow costs one
 rewrite of its `runs-on`; a wrongly accepted one would let macOS minutes through
 unaccounted. The repository's own workflows use `ubuntu-24.04` and `ubuntu-latest` and stay
 green.

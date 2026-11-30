@@ -115,14 +115,67 @@ async function moveSlot({ request, owner, repo }, index, sha) {
 }
 
 /**
+ * ميزانيتا الطلبات: ميزانية الحجز (60) لطلبات الخانات والـ commits، وميزانية التاريخ لقراءاته
+ * بسقف عدد ومهلة وقت. مهلة الوقت بتوقف القراءة قبل ما شغلانة القبول تتقتل من غير رفض
+ * صريح: القراءة الناقصة معناها عدّ ناقص، والعدّ الناقص معناه إن ممكن السقف يتعدّى.
+ */
+function createBudgets({ maxRequests, maxHistoryRequests, historyDeadlineMs, now }) {
+  let requestCount = 0;
+  let historyRequests = 0;
+  const historyStartedAt = now();
+  const historyDeadline = historyStartedAt + historyDeadlineMs;
+  const historyTimeError = () =>
+    new Error(
+      `the monthly history did not fit in the time budget (${historyRequests} requests in ${now() - historyStartedAt} ms, the budget is ${historyDeadlineMs} ms)`,
+    );
+  const chargeHistory = () => {
+    if (now() > historyDeadline) throw historyTimeError();
+    if (historyRequests >= maxHistoryRequests) {
+      throw new Error(
+        `the monthly history is too large to read (${historyRequests} requests, the cap is ${maxHistoryRequests})`,
+      );
+    }
+    historyRequests += 1;
+  };
+  const chargeAdmission = () => {
+    if (requestCount >= maxRequests) {
+      throw new Error(
+        `the request budget for this admission is exhausted (${requestCount}/${maxRequests})`,
+      );
+    }
+    requestCount += 1;
+  };
+  return {
+    charge: (budget) => (budget === 'history' ? chargeHistory() : chargeAdmission()),
+    historyTimeError,
+    historyDeadline,
+    assertHistoryTime: () => {
+      if (now() > historyDeadline) throw historyTimeError();
+    },
+    totals: () => ({ requests: requestCount, history: historyRequests }),
+  };
+}
+
+function requestOptions({ method, body, token }) {
+  return {
+    method,
+    headers: {
+      accept: 'application/vnd.github+json',
+      authorization: `Bearer ${token ?? ''}`,
+      'x-github-api-version': '2022-11-28',
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  };
+}
+
+/**
  * io الحقيقي: كل نداء لـ GitHub بيعدي من هنا، بميزانيتين منفصلتين: ميزانية الحجز
  * (القراءة والكتابة بتاعت الخانات) وميزانية تاريخ الشهر (كل قراءات التاريخ).
- * ميزانية الحجز سقفها صغير وثابت (60) لأن شغلانة الحجز بتعمل شوية طلبات بس؛
- * وميزانية التاريخ سقفها كبير بس ليها مهلة وقت، لأن حجمها بيكبر مع عدد تشغيلات الشهر.
  * أي تجاوز في الميزانية أو في الوقت بيرفض القراءة (fail closed) بدل ما يكمّل بنقص.
  *
  * @param {{ token?: string, repository?: string, headSha?: string, maxRequests?: number, maxHistoryRequests?: number, historyDeadlineMs?: number, now?: () => number, fetch?: typeof fetch }} parts
- * @returns {{ listMacosJobs: (options?: { now?: number }) => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void>, getRequestCount: () => number, getHistoryRequestCount: () => number }}
+ * @returns {{ listMacosJobs: (options?: { now?: number, timeoutMinutes?: number }) => Promise<object[]>, readSlot: (index: number) => Promise<object | null>, createCommit: (payload: object, parentSha: string | null) => Promise<string>, createSlot: (index: number, sha: string) => Promise<void>, moveSlot: (index: number, sha: string) => Promise<void>, getRequestCount: () => number, getHistoryRequestCount: () => number }}
  */
 export function createGithubIo({
   token,
@@ -135,72 +188,24 @@ export function createGithubIo({
   fetch: fetchImpl = globalThis.fetch,
 }) {
   const [owner, repo] = String(repository ?? '').split('/');
-  let requestCount = 0;
-  let historyRequests = 0;
-  const historyStartedAt = now();
-  const historyDeadline = historyStartedAt + historyDeadlineMs;
-
-  /** رفض الميزانية الزمنية: نفس الرسالة في كل الحالات، والسبب فيها الأرقام. */
-  const historyTimeError = () =>
-    new Error(
-      `the monthly history did not fit in the time budget (${historyRequests} requests in ${now() - historyStartedAt} ms, the budget is ${historyDeadlineMs} ms)`,
-    );
-
-  /**
-   * chargeBudget: بيكسر الطلب لو تجاوز ميزانيته. ميزانية الحجز (60) لطلبات الخانات
-   * والـ commits، وميزانية التاريخ للقراءات بس.
-   */
-  const chargeBudget = (budget) => {
-    if (budget === 'history') {
-      // مهلة الوقت بتوقف القراءة قبل ما شغلانة القبول تتقتل من غير رفض صريح:
-      // القراءة الناقصة معناها عدّ ناقص، والعدّ الناقص معناه إن ممكن السقف يتعدّى.
-      if (now() > historyDeadline) throw historyTimeError();
-      if (historyRequests >= maxHistoryRequests) {
-        throw new Error(
-          `the monthly history is too large to read (${historyRequests} requests, the cap is ${maxHistoryRequests})`,
-        );
-      }
-      historyRequests += 1;
-      return;
-    }
-    if (requestCount >= maxRequests) {
-      throw new Error(
-        `the request budget for this admission is exhausted (${requestCount}/${maxRequests})`,
-      );
-    }
-    requestCount += 1;
-  };
-
-  /** التأكد إن وقت القراءة لسه داخل الميزانية. */
-  const assertHistoryTime = () => {
-    if (now() > historyDeadline) throw historyTimeError();
-  };
+  const budgets = createBudgets({ maxRequests, maxHistoryRequests, historyDeadlineMs, now });
 
   const request = async (path, { method = 'GET', body, budget = 'admission' } = {}) => {
     if (!owner || !repo) throw new Error('GITHUB_REPOSITORY is missing');
-    chargeBudget(budget);
-    const options = {
-      method,
-      headers: {
-        accept: 'application/vnd.github+json',
-        authorization: `Bearer ${token ?? ''}`,
-        'x-github-api-version': '2022-11-28',
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    };
+    budgets.charge(budget);
+    const options = requestOptions({ method, body, token });
     if (budget !== 'history') return fetchImpl(`https://api.github.com${path}`, options);
     // مهلة القراءة بتقطع الطلب نفسه: طلب بطيء (أو جسم رد بطيء) كان بيستهلك الوقت
     // المتبقي للحجز والكتابة، والرد الأخير كان بيتبني جوه آخر ثانية.
-    const remaining = historyDeadline - now();
-    if (remaining <= 0) throw historyTimeError();
+    const remaining = budgets.historyDeadline - now();
+    if (remaining <= 0) throw budgets.historyTimeError();
     try {
       return await fetchImpl(`https://api.github.com${path}`, {
         ...options,
         signal: AbortSignal.timeout(Math.max(1, Math.ceil(remaining))),
       });
     } catch (error) {
-      if (now() >= historyDeadline) throw historyTimeError();
+      if (now() >= budgets.historyDeadline) throw budgets.historyTimeError();
       throw error;
     }
   };
@@ -210,7 +215,8 @@ export function createGithubIo({
     try {
       return await response.json();
     } catch (error) {
-      if (budget === 'history' && now() >= historyDeadline) throw historyTimeError();
+      if (budget === 'history' && now() >= budgets.historyDeadline)
+        throw budgets.historyTimeError();
       throw error;
     }
   };
@@ -218,7 +224,7 @@ export function createGithubIo({
   const context = {
     request,
     readJson,
-    assertHistoryTime,
+    assertHistoryTime: budgets.assertHistoryTime,
     owner,
     repo,
     headSha,
@@ -230,7 +236,7 @@ export function createGithubIo({
     createCommit: (payload, parentSha) => createCommit(context, payload, parentSha),
     createSlot: (index, sha) => createSlot(context, index, sha),
     moveSlot: (index, sha) => moveSlot(context, index, sha),
-    getRequestCount: () => requestCount + historyRequests,
-    getHistoryRequestCount: () => historyRequests,
+    getRequestCount: () => budgets.totals().requests + budgets.totals().history,
+    getHistoryRequestCount: () => budgets.totals().history,
   };
 }

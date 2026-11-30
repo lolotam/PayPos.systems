@@ -69,17 +69,19 @@ function heldIo({ jobs = [], held = new Map() } = {}) {
 describe('released-slot retry and single-history budget (#621, #618, #540)', () => {
   it('retries createSlot once when a 422 conflict leaves currentSha undefined (#621)', async () => {
     let slotCalls = 0;
+    let held = null;
     const io = {
       listMacosJobs: async () => [],
-      readSlot: async () => null,
+      readSlot: async (index) => (index === 1 ? held : null),
       createCommit: async () => 'sha-1',
-      createSlot: async () => {
+      createSlot: async (index, sha) => {
         slotCalls += 1;
         if (slotCalls === 1) {
           const error = new Error('slot taken briefly');
           error.code = 'conflict';
           throw error;
         }
+        held = slotRecord(index, '100/1/ios/staging', sha);
       },
       moveSlot: async () => undefined,
     };
@@ -176,10 +178,11 @@ describe('released-slot retry and single-history budget (#621, #618, #540)', () 
     // الخانات قبل التاريخ: شغلانة خلصت وحرّرت خانتها ما تقعش بين القراءتين (#540). وLEASE
     // انتهاء مش دليل على إن الشغلانة ما استهلكتش حاجة، فبتفضل على مهلة الشغلانة (#1410).
     const order = [];
+    let held = null;
     const io = {
-      readSlot: async () => {
+      readSlot: async (index) => {
         order.push('slot');
-        return null;
+        return index === 1 ? held : null;
       },
       listMacosJobs: async () => {
         order.push('jobs');
@@ -196,11 +199,14 @@ describe('released-slot retry and single-history budget (#621, #618, #540)', () 
         ];
       },
       createCommit: async () => 'sha-1',
-      createSlot: async () => undefined,
+      createSlot: async (index, sha) => {
+        held = slotRecord(index, '100/1/ios/staging', sha);
+      },
     };
     const result = await createGuard({ io, config: config() }).admit();
     assert.equal(order[0], 'slot');
-    assert.equal(order[order.length - 1], 'jobs');
+    assert.equal(order.indexOf('jobs') > order.indexOf('slot'), true);
+    assert.equal(result.admitted, true);
     assert.equal(result.count, 45);
   });
 

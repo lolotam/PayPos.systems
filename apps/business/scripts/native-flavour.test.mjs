@@ -159,7 +159,7 @@ describe('the iOS build phase on a synthetic tree (#565)', () => {
       try {
         const srcRoot = syntheticTree(root, STAGING_ID);
 
-        const result = spawnSync('sh', ['-c', iosFlavourPhaseScript()], {
+        const result = spawnSync('/bin/sh', ['-c', iosFlavourPhaseScript()], {
           encoding: 'utf8',
           env: {
             ...process.env,
@@ -169,6 +169,7 @@ describe('the iOS build phase on a synthetic tree (#565)', () => {
             PRODUCT_BUNDLE_IDENTIFIER: STAGING_ID,
           },
         });
+        assert.ifError(result.error);
         assert.equal(result.status, 0, result.stderr);
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -186,7 +187,7 @@ describe('the iOS build phase on a synthetic tree (#565)', () => {
       try {
         const srcRoot = syntheticTree(root, STAGING_ID);
 
-        const result = spawnSync('sh', ['-c', iosFlavourPhaseScript()], {
+        const result = spawnSync('/bin/sh', ['-c', iosFlavourPhaseScript()], {
           encoding: 'utf8',
           env: {
             ...process.env,
@@ -196,6 +197,7 @@ describe('the iOS build phase on a synthetic tree (#565)', () => {
             PRODUCT_BUNDLE_IDENTIFIER: STAGING_ID,
           },
         });
+        assert.ifError(result.error);
         assert.equal(result.status, 1);
         assert.match(result.stderr, /NODE_BINARY points at/);
       } finally {

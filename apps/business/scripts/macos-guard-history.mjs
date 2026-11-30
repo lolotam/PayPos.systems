@@ -4,13 +4,14 @@
 import { cycleStartMs, parseTimestamp } from './macos-guard-time.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MINUTE_MS = 60_000;
 const RE_RUN_WINDOW_DAYS = 30;
-// نافذة التنفيذ بعد آخر إعادة تشغيل مسموحة: انتظار الطابور زائد مدة الشغلانة نفسها.
-// حدّ الـ 30 يوم بيحسم إمتى إعادة التشغيل تتطلب، مش إمتى شغلانتها تخلص — فتشغيل اتعمل
-// قبل الحدّ ممكن يتعاد تشغيله جوه النافذة وبيخلص شغلانه بعد بداية الشهر، ودقيقاته
-// بتدخل في العدّ. الحدّ الأقدم بيمدّد بقدار مهلة الحارس (120 دقيقة: انتظار الطابور
-// زائد مهلة الشغلانة الـ45) عشان التشغيلات دي ماتضيعش (#1410).
-export const RE_RUN_EXECUTION_WINDOW_MINUTES = 120;
+// أقصى انتظار في الطابور قبل ما GitHub يفشّل شغلانة (24 ساعة). ده حدّ من GitHub مش من
+// الحارس: مهلة الإيجار (lease) بتاعت الحارس سبب لاسترداد الخانة بس، وما بتحدّدش إمتى
+// شغلانة تخلص، فالنافذة ما بتتبنيش عليها.
+export const MAX_QUEUE_WAIT_MINUTES = 24 * 60;
+// مهلة الشغلانة الافتراضية لو الطالب ما حددش واحدة (نفس `timeout-minutes` بتاع شغلانة iOS).
+export const DEFAULT_JOB_TIMEOUT_MINUTES = 45;
 // السقف المطلق لقراءات تاريخ الشهر. القياس على المستودع (2026-11-29) لقي نافذة ADR (شهر
 // الجري + 30 يوم قبله) = 2144 تشغيل = 22 صفحة تشغيلات + 2144 صفحة شغلانات، فالسقف ده
 // بيعدّي القياس. الحد اللي بيوقف القراءة فعليًا هو الوقت (DEADLINE) مش عدد الطلبات.
@@ -25,27 +26,62 @@ export const MAX_JOB_PAGES = 10;
 /**
  * أقدم تاريخ إنشاء تشغيل لسه ممكن يشغّل شغلانة macOS جوه الدورة الحالية.
  *
- * إعادة التشغيل مسموحة لحد 30 يوم من إنشاء التشغيل، والشغلانة المعاد تشغيلها ممكن
- * تخلص بعد بداية الدورة، فحدّ الإنشاء لازم يوصل لحد نافذة التنفيذ كمان (#1410).
+ * إعادة التشغيل مسموحة لحد 30 يوم من إنشاء التشغيل. الشغلانة المعاد تشغيلها ممكن تستنى
+ * في الطابور لحد 24 ساعة (حدّ GitHub) وبعدها تشتغل مهلتها كلها، فآخر لحظة ممكنة لنهايتها
+ * هي إنشاء التشغيل + 30 يوم + 24 ساعة + مهلة الشغلانة. التشغيل اللي اتنشأ قبل الحدّ ده
+ * ما يقدرش يكون له دقايق جوه الدورة، فالحدّ ما بيقلّلش العدّ أبداً (#1410).
  *
  * @param {number} nowMs الوقت الحالي بمللي ثانية
+ * @param {number} [timeoutMinutes] مهلة الشغلانة بالدقايق
  * @returns {number} أقدم تاريخ إنشاء مسموح بمللي ثانية
  */
-export function creationBoundMs(nowMs) {
+export function creationBoundMs(nowMs, timeoutMinutes = DEFAULT_JOB_TIMEOUT_MINUTES) {
   const cycleStart = cycleStartMs(nowMs);
-  return cycleStart - RE_RUN_WINDOW_DAYS * DAY_MS - RE_RUN_EXECUTION_WINDOW_MINUTES * 60 * 1000;
+  const executionMinutes = MAX_QUEUE_WAIT_MINUTES + timeoutMinutes;
+  return cycleStart - RE_RUN_WINDOW_DAYS * DAY_MS - executionMinutes * MINUTE_MS;
+}
+
+/**
+ * التأكد إن عدّ GitHub الكلي (total_count) ما اتغيّرش بشكل يخلّي الصفحات تفوّت عناصر.
+ * قراءة على صفحات من غير عدّ كلي مش بتتثبت كاملة، فبتترفض (fail closed) لو أكتر من صفحة.
+ *
+ * @param {{ total: number | null }} state حالة القراءة
+ * @param {object} data الرد
+ * @param {{ label: string, multiPage: boolean, exact: boolean }} options نوع القراءة
+ */
+function trackTotal(state, data, { label, multiPage, exact }) {
+  const total = data.total_count;
+  if (typeof total !== 'number' || !Number.isFinite(total)) {
+    if (multiPage) throw new Error(`the ${label} answered without a total_count`);
+    return;
+  }
+  if (state.total !== null && (exact ? total !== state.total : total < state.total)) {
+    throw new Error(`the ${label} changed while it was read (${state.total} then ${total})`);
+  }
+  state.total = total;
+}
+
+/**
+ * هل التشغيل ده لازم يتقرا؟ التشغيل المنتهي بيتقرا لو اتحدّث جوه الدورة. التشغيل اللي لسه
+ * ما خلصش (شغلانات مستنية أو شغالة، أو حالته مش معروفة) بيتقرا دايماً: تحديثه ممكن يكون
+ * قبل نص الليل وهو لسه بيستهلك دقايق جوه الدورة، فاستبعاده عدّ ناقص.
+ */
+function isRelevantRun(run, updatedAt, cycleStart) {
+  return run.status !== 'completed' || updatedAt >= cycleStart;
 }
 
 /**
  * التشغيلات الجديدة بتتنشأ من غير ما تتعدى 30 يوم من تاريخ إنشائها (قاعدة GitHub)، فبنقفل التصفح
- * عند (بداية الدورة − 30 يوم − نافذة التنفيذ)، وبنرجّع بس التشغيلات اللي `updated_at` بتاعها جوه الدورة (#616).
- * تشغيل من غير `updated_at` مش بيتعرف تاريخ آخر تحديث ليه، فبنرفضه بدل ما نخمّن تاريخ الإنشاء
- * ونضيّع شغلاناته جوه الدورة (fail closed).
+ * عند (بداية الدورة − 30 يوم − نافذة التنفيذ)، وبنرجّع التشغيلات اللي `updated_at` بتاعها جوه
+ * الدورة أو اللي لسه ما خلصتش (#616). تشغيل من غير `updated_at` مش بيتعرف تاريخ آخر تحديث
+ * ليه، فبنرفضه بدل ما نخمّن (fail closed). التكرار بين الصفحات (تشغيل جديد بيزحزح الصفحات)
+ * بيتشال بالمعرّف، والنقص (تشغيل اتمسح أثناء القراءة) بيتكشف من تغيّر العدّ الكلي.
  */
-async function listRecentRuns(context, { now = Date.now() } = {}) {
+async function listRecentRuns(context, { now = Date.now(), timeoutMinutes } = {}) {
   const cycleStart = cycleStartMs(now);
-  const bound = creationBoundMs(now);
-  const runs = [];
+  const bound = creationBoundMs(now, timeoutMinutes);
+  const runs = new Map();
+  const state = { total: null };
   for (let page = 1; page <= MAX_RUN_PAGES; page += 1) {
     const response = await context.request(
       `/repos/${context.owner}/${context.repo}/actions/workflows/mobile.yml/runs?per_page=100&page=${page}`,
@@ -53,14 +89,23 @@ async function listRecentRuns(context, { now = Date.now() } = {}) {
     );
     if (!response.ok) throw new Error(`the run history answered ${response.status}`);
     const data = await context.readJson(response, 'history');
-    for (const run of data.workflow_runs) {
+    const list = data.workflow_runs;
+    trackTotal(state, data, {
+      label: 'run history',
+      multiPage: page > 1 || list.length >= 100,
+      exact: false,
+    });
+    for (const run of list) {
       const createdAt = parseTimestamp(run.created_at, 'run.created_at');
       const updatedAt = parseTimestamp(run.updated_at, 'run.updated_at');
-      if (updatedAt >= cycleStart) runs.push({ ...run, createdAt, updatedAt });
+      if (isRelevantRun(run, updatedAt, cycleStart) && !runs.has(run.id)) {
+        runs.set(run.id, { ...run, createdAt, updatedAt });
+      }
     }
-    if (data.workflow_runs.length < 100) return runs;
-    const last = data.workflow_runs[data.workflow_runs.length - 1];
-    if (parseTimestamp(last.created_at, 'run.created_at') < bound) return runs;
+    if (list.length < 100) return [...runs.values()];
+    if (parseTimestamp(list[list.length - 1].created_at, 'run.created_at') < bound) {
+      return [...runs.values()];
+    }
   }
   // السقف اتقابل قبل ما النافذة تخلص: القراءة ناقصة، فبتترفض بدل ما تتقرّص (fail closed).
   throw new Error(
@@ -128,7 +173,8 @@ function jobIdOf(run, job) {
 }
 
 async function listRunJobs(context, run) {
-  const jobs = [];
+  const jobs = new Map();
+  const state = { total: null };
   for (let page = 1; page <= MAX_JOB_PAGES; page += 1) {
     // filter=all: محاولات الـ run القديمة ساعاتها بتتحسب زي ما هي (Re-run all jobs).
     const response = await context.request(
@@ -137,10 +183,28 @@ async function listRunJobs(context, run) {
     );
     if (!response.ok) throw new Error(`the job history answered ${response.status}`);
     const data = await context.readJson(response, 'history');
-    data.jobs.forEach((job) => jobs.push(jobRecord(run, job)));
-    if (data.jobs.length < 100) return jobs;
+    trackTotal(state, data, {
+      label: `job history of the run ${run.id}`,
+      multiPage: page > 1 || data.jobs.length >= 100,
+      exact: true,
+    });
+    for (const job of data.jobs) {
+      const record = jobRecord(run, job);
+      jobs.set(record.jobId, record);
+    }
+    if (data.jobs.length < 100) return completeJobs(run, jobs, state.total);
   }
   throw new Error(`the job history of the run ${run.id} is too long`);
+}
+
+/** الشغلانات المقروءة لازم تساوي العدّ الكلي بتاع GitHub لو اتبعت، وإلا القراءة ناقصة. */
+function completeJobs(run, jobs, total) {
+  if (total !== null && jobs.size !== total) {
+    throw new Error(
+      `the job history of the run ${run.id} is incomplete (${jobs.size} of ${total})`,
+    );
+  }
+  return [...jobs.values()];
 }
 
 /**

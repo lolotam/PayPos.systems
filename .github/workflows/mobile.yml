@@ -117,7 +117,7 @@ jobs:
 
       # قواعد الحارس الست لازم تتثبت على كل تشغيل للـ workflow ده، مش بس بإيد واحدة.
       - name: macOS guard tests
-        run: node --test apps/business/scripts/macos-guard.test.mjs apps/business/scripts/macos-guard-accounting.test.mjs apps/business/scripts/macos-guard-admission.test.mjs apps/business/scripts/macos-guard-github.test.mjs apps/business/scripts/macos-guard-hardening.test.mjs apps/business/scripts/macos-guard-history.test.mjs apps/business/scripts/macos-guard-runner.test.mjs apps/business/scripts/macos-guard-slots.test.mjs apps/business/scripts/macos-guard-time.test.mjs apps/business/scripts/macos-guard-workflow.test.mjs apps/business/scripts/macos-guard-flow-whitespace.test.mjs apps/business/scripts/native-flavour.test.mjs
+        run: node --test apps/business/scripts/macos-guard.test.mjs apps/business/scripts/macos-guard-accounting.test.mjs apps/business/scripts/macos-guard-admission.test.mjs apps/business/scripts/macos-guard-github.test.mjs apps/business/scripts/macos-guard-hardening.test.mjs apps/business/scripts/macos-guard-history.test.mjs apps/business/scripts/macos-guard-pagination.test.mjs apps/business/scripts/macos-guard-runner.test.mjs apps/business/scripts/macos-guard-slots.test.mjs apps/business/scripts/macos-guard-time.test.mjs apps/business/scripts/macos-guard-workflow.test.mjs apps/business/scripts/macos-guard-flow-whitespace.test.mjs apps/business/scripts/native-flavour.test.mjs apps/business/scripts/native-flavour-node.test.mjs
 
   android:
     name: android ${{ matrix.flavour }}

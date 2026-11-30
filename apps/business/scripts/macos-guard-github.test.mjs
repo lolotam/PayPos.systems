@@ -29,7 +29,7 @@ function fakeFetch(handler) {
   return { impl, calls };
 }
 
-function macosJobs(count) {
+function macosJobs(count, firstId = 0) {
   const started = new Date().toISOString();
   const completed = new Date(Date.now() + 10 * 60 * 1000).toISOString();
   return Array.from({ length: count }, (_, index) => ({
@@ -37,7 +37,7 @@ function macosJobs(count) {
     conclusion: 'success',
     started_at: started,
     completed_at: completed,
-    id: index,
+    id: firstId + index,
   }));
 }
 
@@ -45,6 +45,7 @@ function runs(count, createdAt, firstId = 0, updatedAt = createdAt) {
   return Array.from({ length: count }, (_, index) => ({
     id: firstId + index,
     run_attempt: 1,
+    status: 'completed',
     created_at: createdAt,
     updated_at: updatedAt,
   }));
@@ -68,8 +69,10 @@ describe('reading the macOS jobs', () => {
           },
         };
       }
-      if (call.url.includes('page=2')) return { status: 200, body: { jobs: macosJobs(1) } };
-      return { status: 200, body: { jobs: macosJobs(100) } };
+      if (call.url.includes('page=2')) {
+        return { status: 200, body: { jobs: macosJobs(1, 100), total_count: 101 } };
+      }
+      return { status: 200, body: { jobs: macosJobs(100), total_count: 101 } };
     });
     const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
     const jobs = await io.listMacosJobs();
@@ -111,7 +114,10 @@ describe('reading the macOS jobs', () => {
       if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
         return {
           status: 200,
-          body: { workflow_runs: runs(100, new Date(bound - DAY_MS).toISOString()) },
+          body: {
+            workflow_runs: runs(100, new Date(bound - DAY_MS).toISOString()),
+            total_count: 100,
+          },
         };
       }
       return { status: 200, body: { jobs: [] } };
@@ -142,6 +148,7 @@ describe('reading the macOS jobs', () => {
                 0,
                 new Date(oldBound - 60 * 60 * 1000).toISOString(),
               ),
+              total_count: 101,
             },
           };
         }
@@ -153,10 +160,12 @@ describe('reading the macOS jobs', () => {
               {
                 id: 999,
                 run_attempt: 1,
+                status: 'completed',
                 created_at: created,
                 updated_at: new Date().toISOString(),
               },
             ],
+            total_count: 101,
           },
         };
       }
@@ -187,7 +196,7 @@ describe('reading the macOS jobs', () => {
                 ...runs(99, new Date(created).toISOString(), 100, new Date(created).toISOString()),
                 ...runs(1, new Date(created).toISOString(), 199, thisMonth),
               ];
-        return { status: 200, body: { workflow_runs: list } };
+        return { status: 200, body: { workflow_runs: list, total_count: 200 } };
       }
       return { status: 200, body: { jobs: macosJobs(1) } };
     });
@@ -208,7 +217,10 @@ describe('reading the macOS jobs', () => {
       if (call.url.includes('/actions/workflows/mobile.yml/runs')) {
         return {
           status: 200,
-          body: { workflow_runs: runs(100, new Date(bound + DAY_MS).toISOString()) },
+          body: {
+            workflow_runs: runs(100, new Date(bound + DAY_MS).toISOString()),
+            total_count: 100_000,
+          },
         };
       }
       return { status: 200, body: { jobs: [] } };
@@ -352,45 +364,5 @@ describe('the wall-clock bound of the history read (#1395)', () => {
       now: () => clock,
     });
     await assert.rejects(() => io.listMacosJobs({ now: NOW }), /did not fit in the time budget/);
-  });
-});
-
-describe('the monthly history and the request budget (#618)', () => {
-  function pagedRuns(call, count, createdAt) {
-    const page = call.url.includes('page=2') ? 2 : call.url.includes('page=3') ? 3 : 1;
-    const size =
-      page === 1 ? Math.min(100, count) : page === 2 ? Math.min(100, count - 100) : count - 200;
-    return { status: 200, body: { workflow_runs: runs(size, createdAt, (page - 1) * 100) } };
-  }
-
-  it('reads the complete monthly history of many runs without exhausting the budget', async () => {
-    const createdAt = new Date().toISOString();
-    const { impl, calls } = fakeFetch((call) => {
-      if (call.url.includes('/actions/workflows/mobile.yml/runs'))
-        return pagedRuns(call, 120, createdAt);
-      return { status: 200, body: { jobs: [] } };
-    });
-    const io = createGithubIo({ token: 't', repository: 'o/r', headSha: 'head-1', fetch: impl });
-    assert.deepEqual(await io.listMacosJobs(), []);
-    const jobCalls = calls.filter((call) => call.url.includes('/jobs'));
-    assert.equal(jobCalls.length, 120);
-    assert.ok(io.getRequestCount() > 60);
-  });
-
-  it('refuses a monthly history too large to read instead of truncating it', async () => {
-    const createdAt = new Date().toISOString();
-    const { impl } = fakeFetch((call) => {
-      if (call.url.includes('/actions/workflows/mobile.yml/runs'))
-        return pagedRuns(call, 201, createdAt);
-      return { status: 200, body: { jobs: [] } };
-    });
-    const io = createGithubIo({
-      token: 't',
-      repository: 'o/r',
-      headSha: 'head-1',
-      fetch: impl,
-      maxHistoryRequests: 100,
-    });
-    await assert.rejects(() => io.listMacosJobs(), /too large to read/);
   });
 });

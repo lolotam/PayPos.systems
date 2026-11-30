@@ -5,14 +5,14 @@
 
 import { pathToFileURL } from 'node:url';
 
-import { countMacosMinutes } from './macos-guard-accounting.mjs';
+import { admit, admitAll } from './macos-guard-admit.mjs';
 import {
   createGithubIo,
   DEFAULT_HISTORY_DEADLINE_MS,
   DEFAULT_MAX_REQUESTS,
   SLOT_REF_PREFIX,
 } from './macos-guard-github.mjs';
-import { claimSlot, readSlots, releaseSlot } from './macos-guard-slots.mjs';
+import { readSlots, releaseSlot } from './macos-guard-slots.mjs';
 import { parseTimestamp } from './macos-guard-time.mjs';
 import { findUnguardedMacosWorkflowLines, scanWorkflowDirectory } from './macos-guard-workflow.mjs';
 
@@ -42,182 +42,6 @@ export function createGuard({ io, config }) {
     accept: () => accept({ io, config }),
     release: (overrideOwner) => release({ io, config, owner: overrideOwner ?? config.owner }),
   };
-}
-
-function refusal(config, reason, count = null, owner = config.owner) {
-  return { admitted: false, slot: null, owner, count, reason };
-}
-
-async function readAdmissionInputs(io, config, now) {
-  // بنقرا الخانات قبل سجل التشغيل عشان شغلانة خلصت وحرّرت خانتها ما تقعش بين القراءتين (#540).
-  // ولأن جيل كل خانة بيتسجل معاها، أي حركة على المرجع بعد اللقطا بتتقفل وقت الحجز (#1408).
-  const slots = await readSlots(io, config);
-  const jobs = await io.listMacosJobs({ now });
-  return { slots, jobs };
-}
-
-/**
- * عدّ الدقائق المستخدمة وفحص السقف، مرة واحدة على لقطة واحدة.
- * الدفعة كلها (staging + production) بتتقاس بنفس الدقائق المستخدمة: حجز الدفعة الأولى
- * مش بيعدّ من الدفعة التانية، وإلا اتحسب مرتين وقفل البناء وهو داخل السقف (P2 على #1395).
- *
- * @param {object} config إعداد الحارس
- * @param {{ slots: object[], jobs: object[], now: number, owners: Set<string> }} context
- * @returns {{ refusal: object | null, count: number | null }}
- */
-function evaluateAllowance(config, { slots, jobs, now, owners }) {
-  let count;
-  try {
-    count = countMacosMinutes(jobs, {
-      slots,
-      timeoutMinutes: config.timeoutMinutes,
-      now,
-      owners,
-    });
-  } catch (error) {
-    return {
-      refusal: refusal(config, `the guard could not validate usage timestamps: ${error.message}`),
-      count: null,
-    };
-  }
-  const room = config.slots * config.timeoutMinutes;
-  if (config.allowanceMinutes < room) {
-    return {
-      refusal: refusal(config, 'the allowance leaves no room for the K slots', count),
-      count,
-    };
-  }
-  if (count + room > config.allowanceMinutes) {
-    const reason = `the monthly allowance is reached (${count} + ${room} > ${config.allowanceMinutes})`;
-    return { refusal: refusal(config, reason, count), count };
-  }
-  return { refusal: null, count };
-}
-
-function buildAdmission(config, now, owner) {
-  return {
-    version: 1,
-    owner,
-    leaseEnd: new Date(now + config.leaseMinutes * MINUTE_MS).toISOString(),
-  };
-}
-
-async function admit({ io, config }) {
-  if (config.runnerOs !== 'Linux') return refusal(config, 'the guard runs on ubuntu only');
-  if (config.mode === 'public') {
-    return { admitted: true, slot: null, owner: config.owner, count: null, reason: null };
-  }
-  const now = config.now();
-  let inputs;
-  try {
-    inputs = await readAdmissionInputs(io, config, now);
-  } catch (error) {
-    return refusal(config, `the guard could not read the repository: ${error.message}`);
-  }
-  const usage = evaluateAllowance(config, {
-    ...inputs,
-    now,
-    owners: new Set([config.owner]),
-  });
-  if (usage.refusal !== null) return usage.refusal;
-  return claimSlot({
-    io,
-    config,
-    slots: inputs.slots,
-    admission: buildAdmission(config, now, config.owner),
-    now,
-    count: usage.count,
-    owner: config.owner,
-  });
-}
-
-/** تسجّل الخانة المحجوزة مؤقتاً في المصفوفة المحلية لتجنّب إعادة تخصيص نفس الخانة داخل acceptAll (#616). */
-function recordSlotInWorking(workingSlots, { slot, owner, now, leaseMinutes }) {
-  const idx = workingSlots.findIndex((s) => s.slot === slot);
-  const taken = {
-    slot,
-    owner,
-    leaseEnd: new Date(now + leaseMinutes * MINUTE_MS).toISOString(),
-    sha: `admitted-${slot}`,
-  };
-  if (idx === -1) workingSlots.push(taken);
-  else workingSlots[idx] = taken;
-}
-
-/** حجز كل الـ flavours دفعة واحدة: أي رفض يتراجع عن الخانات السابقة لمنع حجز جزئي معطّل (#616). */
-async function admitAll({ io, config }) {
-  const owners = config.owners ?? [config.owner];
-  if (config.runnerOs !== 'Linux') {
-    return { admitted: false, admissions: [refusal(config, 'the guard runs on ubuntu only')] };
-  }
-  if (config.mode === 'public') {
-    return {
-      admitted: true,
-      admissions: owners.map((owner) => ({
-        admitted: true,
-        slot: null,
-        owner,
-        count: null,
-        reason: null,
-      })),
-    };
-  }
-  const now = config.now();
-  let inputs;
-  try {
-    inputs = await readAdmissionInputs(io, config, now);
-  } catch (error) {
-    return {
-      admitted: false,
-      admissions: [refusal(config, `the guard could not read the repository: ${error.message}`)],
-    };
-  }
-  const usage = evaluateAllowance(config, { ...inputs, now, owners: new Set(owners) });
-  if (usage.refusal !== null) {
-    return {
-      admitted: false,
-      admissions: owners.map((owner) => ({ ...usage.refusal, owner })),
-    };
-  }
-  const workingSlots = [...inputs.slots];
-  const admissions = [];
-  for (const owner of owners) {
-    const result = await claimSlot({
-      io,
-      config,
-      slots: workingSlots,
-      admission: buildAdmission(config, now, owner),
-      now,
-      count: usage.count,
-      owner,
-    });
-    admissions.push(result);
-    if (!result.admitted) {
-      for (const prior of admissions.slice(0, -1)) {
-        if (prior.slot === null) continue;
-        try {
-          const rollback = await releaseSlot({ io, config, owner: prior.owner });
-          if (rollback.failed) {
-            process.stderr.write(
-              `macos-guard rollback could not release slot ${prior.slot} for ${prior.owner}: ${rollback.reason}\n`,
-            );
-          }
-        } catch (error) {
-          process.stderr.write(
-            `macos-guard rollback threw while releasing slot ${prior.slot} for ${prior.owner}: ${error.message}\n`,
-          );
-        }
-      }
-      return { admitted: false, admissions };
-    }
-    recordSlotInWorking(workingSlots, {
-      slot: result.slot,
-      owner,
-      now,
-      leaseMinutes: config.leaseMinutes,
-    });
-  }
-  return { admitted: true, admissions };
 }
 
 /** التحقق عند تشغيل macOS من أن المهلة المتبقية في العقد تكفي مدة العمل المحددة (#616). */

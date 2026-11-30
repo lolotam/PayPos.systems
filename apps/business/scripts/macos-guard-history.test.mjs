@@ -26,6 +26,7 @@ function syntheticRuns() {
     return {
       id: 1000 + index,
       run_attempt: index < RERUNS ? 2 : 1,
+      status: 'completed',
       event: index % 4 === 0 ? 'push' : 'pull_request',
       created_at: createdAt,
       updated_at: createdAt,
@@ -74,7 +75,10 @@ function fakeGithub({ runs = syntheticRuns() } = {}) {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ workflow_runs: runs.slice((page - 1) * 100, page * 100) }),
+        json: async () => ({
+          workflow_runs: runs.slice((page - 1) * 100, page * 100),
+          total_count: runs.length,
+        }),
       };
     }
     if (url.includes('/actions/runs/')) {
@@ -82,7 +86,10 @@ function fakeGithub({ runs = syntheticRuns() } = {}) {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ jobs: syntheticJobs(runs.find((run) => run.id === id)) }),
+        json: async () => {
+          const jobs = syntheticJobs(runs.find((run) => run.id === id));
+          return { jobs, total_count: jobs.length };
+        },
       };
     }
     if (url.includes('/git/ref/')) return { ok: false, status: 404, json: async () => ({}) };
@@ -213,6 +220,30 @@ describe('the accounting of one job', () => {
     assert.equal(finishedJobMinutes(mixed, CYCLE_START, TIMEOUT), TIMEOUT);
   });
 
+  it('checks mixed re-run stamps before the completion-before-cycle shortcut', () => {
+    // محاولة جديدة بدأت جوه الدورة وطابع النهاية متبقّي من محاولة قبل الدورة: الشغلانة
+    // ممكن تكون استهلكت المهلة كلها جوه الدورة، فالنهاية القديمة ما تعمّلش صفر.
+    const rerun = job({
+      startedAt: CYCLE_START + 60 * 60_000,
+      completedAt: CYCLE_START - 5 * 60_000,
+    });
+    assert.equal(finishedJobMinutes(rerun, CYCLE_START, TIMEOUT), TIMEOUT);
+  });
+
+  it('charges only the in-cycle part of a mixed job that started before the cycle', () => {
+    const rerun = job({
+      startedAt: CYCLE_START - 30 * 60_000,
+      completedAt: CYCLE_START - 40 * 60_000,
+    });
+    // آخر لحظة ممكنة = البداية + 45 دقيقة، منها 15 جوه الدورة.
+    assert.equal(finishedJobMinutes(rerun, CYCLE_START, TIMEOUT), 15);
+    const longBefore = job({
+      startedAt: CYCLE_START - 3 * 60 * 60_000,
+      completedAt: CYCLE_START - 4 * 60 * 60_000,
+    });
+    assert.equal(finishedJobMinutes(longBefore, CYCLE_START, TIMEOUT), 0);
+  });
+
   it('keeps the minutes a job spent inside the month only', () => {
     const straddling = job({
       startedAt: CYCLE_START - 20 * 60_000,
@@ -223,8 +254,9 @@ describe('the accounting of one job', () => {
 });
 
 describe('the creation bound (#1410)', () => {
-  it('reaches 30 days plus the 120-minute execution window before the cycle start', () => {
-    const expected = CYCLE_START - 30 * 24 * 60 * 60_000 - 120 * 60_000;
+  it('reaches 30 days plus the 24-hour queue limit and the job timeout before the cycle', () => {
+    const expected = CYCLE_START - 30 * 24 * 60 * 60_000 - (24 * 60 + 45) * 60_000;
     assert.equal(creationBoundMs(NOW), expected);
+    assert.equal(creationBoundMs(NOW, 60), expected - 15 * 60_000);
   });
 });

@@ -33,22 +33,37 @@ function neverRan(job) {
 }
 
 /**
- * الدقائق الفعلية لشغلانة خلصت، جوه دورة الشهر الحالية بس.
+ * شغلانة طوابعها مخلوطة (إعادة تشغيل): `completed_at` قبل `started_at`. طابع البداية
+ * بتاع المحاولة الجديدة، وطابع النهاية متبقّي من محاولة قديمة، فالنهاية الحقيقية مجهولة.
+ * الشغلانة بتتقتل عند مهلتها، فآخر لحظة ممكنة هي `started_at + المهلة`. بنحسب الجزء من
+ * الفترة دي اللي جوه الدورة، وده حدّ أعلى مضمون (العدّ ما بيقلّش أبداً). بدايتها قبل
+ * الدورة بأكتر من المهلة معناها ما لمستش الدورة، فمفيش حاجة تتحسب.
  *
- * تاريخ النهاية بيحسم أول حاجة: شغلانة خلصت قبل بداية الدورة ما استهلكتش من
+ * @param {number} startedAt بداية الشغلانة بمللي ثانية
+ * @param {number} cycleStart بداية دورة الشهر الحالي بمللي ثانية
+ * @param {number} timeoutMinutes مهلة الشغلانة
+ * @returns {number} الدقائق جوه الدورة، مقرّبة لفوق، ولا تزيد على المهلة
+ */
+function mixedRerunMinutes(startedAt, cycleStart, timeoutMinutes) {
+  const latestEnd = startedAt + timeoutMinutes * MINUTE_MS;
+  if (latestEnd <= cycleStart) return 0;
+  const from = Math.max(startedAt, cycleStart);
+  return Math.min(timeoutMinutes, Math.ceil((latestEnd - from) / MINUTE_MS));
+}
+
+/**
+ * الدقائق الفعلية لشغلانة خلصت، جوه دورة الشهر الحالي بس.
+ *
+ * الطوابع المخلوطة (إعادة تشغيل) بتتفحص الأول: المحاولة الجديدة بتاخد بداية جديدة مع
+ * نهاية قديمة، فنهاية قبل الدورة هنا مش دليل إن الشغلانة ما لمستش الدورة، وإلا شغلانة
+ * بدأت جوه الدورة كانت اتحسبت صفر (fail open). الدقائق بتتحسب من البداية + المهلة.
+ *
+ * بعد كده تاريخ النهاية بيحسم: شغلانة خلصت قبل بداية الدورة ما استهلكتش من
  * دقايق الدورة دي، حتى لو تاريخ بدايتها مجهول (إعادة تشغيل من الشهر اللي فات) (#1410).
  *
- * شغلانة مبدأت في الشهر اللي فات وخلصت في الشهر ده معرفتش تاريخ بدايتها، فبنحسب بس
- * الجزء اللي جوه الدورة (الـ rollover ما بيضيّعش دقايق قابلة للفوترة).
- *
- * الطوابع اللي GitHub بيرجّعها لعندة إعادة تشغيل بتتخلط بين المحاولات: المحاولة
- * الجديدة بتاخد تاريخ بداية المحاولة القديمة وتاريخ نهاية قديمة كمان، فبتلاقي
- * `completed_at` قبل `started_at`. الدقائق الحقيقية مش معروفة في الحالة دي، بس
- * الشغلانة ما تقدرش تستهلك أكتر من مهلة الشغلانة نفسها — GitHub بيقتلها عندها —
- * فبنحسب المهلة كلها. ده حدّ أعلى مضمون، مش تقدير: العدّ ما بيقلّش أبداً.
- *
- * بداية مجهولة (مفيش `started_at`) نفس الكلام: الشغلانة ممكن تكون اشتغلت، فبنحسب
- * المهلة كلها. الاستثناء الوحيد هو الشغلانة اللي المعدل يقول إنها متخطّاة، ودي
+ * شغلانة مبدأت في الشهر اللي فات وخلصت في الشهر ده بنحسب بس الجزء اللي جوه الدورة
+ * (الـ rollover ما بيضيّعش دقايق قابلة للفوترة). بداية مجهولة أو نهاية مجهولة: الشغلانة
+ * ممكن تكون اشتغلت، فبنحسب المهلة كلها. الاستثناء الوحيد هو الشغلانة المتخطّاة، ودي
  * بتتوقف قبل الوصول هنا.
  *
  * @param {{ startedAt: number | null, completedAt: number | null }} job أوقات الشغلانة
@@ -57,16 +72,21 @@ function neverRan(job) {
  * @returns {number} الدقائق جوه الدورة، مقرّبة لفوق
  */
 export function finishedJobMinutes(job, cycleStart, timeoutMinutes) {
-  if (job.completedAt !== null && job.completedAt !== undefined) {
-    if (!Number.isFinite(job.completedAt)) throw new Error('the job has a non-finite timestamp');
-    // خلصت قبل بداية الدورة: ما استهلكتش من دقايق الدورة دي.
-    if (job.completedAt <= cycleStart) return 0;
+  const hasStart = job.startedAt !== null && job.startedAt !== undefined;
+  const hasEnd = job.completedAt !== null && job.completedAt !== undefined;
+  if (hasEnd && !Number.isFinite(job.completedAt)) {
+    throw new Error('the job has a non-finite timestamp');
   }
-  // بداية مجهولة: ما نعرفش إن الشغلانة ما اشتغلتش، فبنحسب المهلة كلها (fail closed).
-  if (job.startedAt === null || job.startedAt === undefined) return timeoutMinutes;
-  if (!Number.isFinite(job.startedAt)) throw new Error('the job has a non-finite timestamp');
-  if (job.completedAt === null || job.completedAt === undefined) return timeoutMinutes;
-  if (job.completedAt < job.startedAt) return timeoutMinutes;
+  if (hasStart && !Number.isFinite(job.startedAt)) {
+    throw new Error('the job has a non-finite timestamp');
+  }
+  if (hasStart && hasEnd && job.completedAt < job.startedAt) {
+    return mixedRerunMinutes(job.startedAt, cycleStart, timeoutMinutes);
+  }
+  // خلصت قبل بداية الدورة: ما استهلكتش من دقايق الدورة دي.
+  if (hasEnd && job.completedAt <= cycleStart) return 0;
+  // بداية أو نهاية مجهولة: ما نعرفش، فبنحسب المهلة كلها (fail closed).
+  if (!hasStart || !hasEnd) return timeoutMinutes;
   const from = Math.max(job.startedAt, cycleStart);
   return Math.ceil((job.completedAt - from) / MINUTE_MS);
 }

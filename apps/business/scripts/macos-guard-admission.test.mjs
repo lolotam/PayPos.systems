@@ -49,7 +49,7 @@ function finishedJob({ runId = '1', runAttempt = '1', minutes = 10, name = 'ios 
  * io وهمية: المراجع الحقيقية (refs) بتتتبع جيلها، و`failures.moved` بيحاكي حركة
  * مرجع بعد اللقطة، و`failures.appeared` بيحاكي ظهور مرجع بعد اللقطة.
  */
-function createIo({ jobs = [], slots = new Map(), failures = {} } = {}) {
+function createIo({ jobs = [], slots = new Map(), failures = {}, duringHistory } = {}) {
   const calls = [];
   const commits = new Map();
   let counter = 0;
@@ -63,6 +63,7 @@ function createIo({ jobs = [], slots = new Map(), failures = {} } = {}) {
     slots,
     listMacosJobs: async () => {
       calls.push('listMacosJobs');
+      duringHistory?.(slots);
       if (failures.all || failures.jobs) throw new Error('the job history is unreadable');
       return jobs;
     },
@@ -212,5 +213,93 @@ describe('two admissions at the same time (#1408)', () => {
     }).admitAll();
     assert.equal(result.admitted, false);
     assert.equal(io.slots.get(1)?.released, true);
+  });
+});
+
+describe('the whole reservation generation after the claim (#1408)', () => {
+  const FOREIGN = '7/1/ios/staging';
+  const moved = (index, patch) => (slots) => {
+    slots.set(index, { ...slots.get(index), ...patch });
+  };
+
+  it('refuses and frees the claim when an unrelated slot moved during the history read', async () => {
+    const io = createIo({
+      slots: new Map([[2, slot(2, FOREIGN, 60)]]),
+      duringHistory: moved(2, { sha: 'sha-moved' }),
+    });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /the slot 2 changed since the usage snapshot/);
+    assert.equal(io.slots.get(1)?.released, true);
+  });
+
+  it('refuses when an unrelated slot was released during the history read', async () => {
+    const io = createIo({
+      slots: new Map([[2, slot(2, FOREIGN, 60)]]),
+      duringHistory: moved(2, { sha: 'sha-tomb', released: true, owner: null, leaseEnd: null }),
+    });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /the slot 2 changed since the usage snapshot/);
+  });
+
+  it('refuses when an unrelated slot appeared during the history read', async () => {
+    const io = createIo({
+      slots: new Map([[1, slot(1, FOREIGN, 60)]]),
+      duringHistory: (slots) => slots.set(3, slot(3, '8/1/ios/production', 60, 'sha-new')),
+    });
+    const result = await createGuard({ io, config: config({ slots: 3 }) }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /the slot 3 changed since the usage snapshot/);
+    assert.equal(io.slots.get(2)?.released, true);
+  });
+
+  it('reuses the live slot of the same owner without taking a second one', async () => {
+    const io = createIo({ slots: new Map([[2, slot(2, OWNER, 60)]]) });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, true);
+    assert.equal(result.slot, 2);
+    assert.ok(!io.calls.some((call) => call.startsWith('createSlot')));
+  });
+
+  it('validates the generation of the other slots even for a same-owner reuse', async () => {
+    const io = createIo({
+      slots: new Map([
+        [1, slot(1, OWNER, 60)],
+        [2, slot(2, FOREIGN, 60)],
+      ]),
+      duringHistory: moved(2, { sha: 'sha-moved' }),
+    });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /the slot 2 changed since the usage snapshot/);
+    assert.equal(io.slots.get(1)?.released, true);
+  });
+
+  it('refuses the whole batch and frees both claims when a third slot moved', async () => {
+    const owners = ['100/1/ios/staging', '100/1/ios/production'];
+    const io = createIo({
+      slots: new Map([[3, slot(3, FOREIGN, 60)]]),
+      duringHistory: moved(3, { sha: 'sha-moved' }),
+    });
+    const result = await createGuard({ io, config: config({ slots: 3, owners }) }).admitAll();
+    assert.equal(result.admitted, false);
+    assert.match(result.admissions[0].reason ?? '', /the slot 3 changed since the usage snapshot/);
+    assert.equal(io.slots.get(1)?.released, true);
+    assert.equal(io.slots.get(2)?.released, true);
+  });
+
+  it('refuses when the slots cannot be re-read after the claim', async () => {
+    let reads = 0;
+    const io = createIo({});
+    const original = io.readSlot;
+    io.readSlot = async (index) => {
+      reads += 1;
+      if (reads > 2) throw new Error('the slot is unreadable');
+      return original(index);
+    };
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.admitted, false);
+    assert.match(result.reason ?? '', /could not be re-read/);
   });
 });

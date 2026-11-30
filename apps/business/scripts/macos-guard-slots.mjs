@@ -30,6 +30,50 @@ export async function readSlots(io, config) {
 }
 
 /**
+ * التحقق من جيل الحجز كله بعد الحجز: كل خانة مش بتاعتنا لازم تكون لسه على نفس الـ sha
+ * اللي شافته لقطة الاستهلاك (بما فيها الخانات اللي الحجز ما لمسهاش، والخانة اللي اتعاد
+ * استخدامها لنفس المالك)، وكل مالك حجزناله لازم لسه ماسك خانة. أي تغيير (حجز جديد،
+ * تحرير، استرداد) معناه إن الاستهلاك اللي اتقاس ممكن يكون ناقص (شغلانة بدأت أو خلصت
+ * بعد القراءة)، فالنتيجة رفض (fail closed) والحاجز بيتراجع عن حجزه.
+ *
+ * ده مش ذرّي على مستوى المستودع كله: GitHub ما بيدّيش compare-and-swap على أكتر من مرجع.
+ * الاثنين اللي بيحجزوا مع بعض كل واحد بيشوف حجز التاني في فحصه بعد الحجز، فمفيش حد
+ * بيعدّي من غير ما يشوف الآخر (النتيجة الأسوأ رفضهم الاثنين، مش قبولهم الاثنين).
+ *
+ * @param {{ readSlot: Function }} io واجهة GitHub
+ * @param {{ slots: number }} config إعداد الحارس
+ * @param {object[]} snapshot الخانات كما قرأتها لقطة الاستهلاك
+ * @param {Set<string>} owners مفاتيح المالكين اللي حجزنالهم
+ * @returns {Promise<{ ok: boolean, reason: string | null }>}
+ */
+export async function verifySnapshotGeneration({ io, config, snapshot, owners }) {
+  let current;
+  try {
+    current = await readSlots(io, config);
+  } catch (error) {
+    return { ok: false, reason: `the slots could not be re-read: ${error.message}` };
+  }
+  for (let index = 1; index <= config.slots; index += 1) {
+    const now = current.find((slot) => slot.slot === index);
+    const ours = now !== undefined && now.released !== true && owners.has(now.owner);
+    if (ours) continue;
+    const before = snapshot.find((slot) => slot.slot === index);
+    if (before?.sha !== now?.sha) {
+      return {
+        ok: false,
+        reason: `the slot ${index} changed since the usage snapshot, so the monthly allowance cannot be trusted`,
+      };
+    }
+  }
+  for (const owner of owners) {
+    if (!current.some((slot) => slot.released !== true && slot.owner === owner)) {
+      return { ok: false, reason: `the slot of ${owner} is not held after the admission` };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+/**
  * الحجز الذرّي: أول خانة فاضية بتتاخد، أو خانة مسترجعة compare-and-swap.
  *
  * @param {{ createCommit: Function, createSlot: Function, moveSlot: Function }} io واجهة GitHub
@@ -42,12 +86,24 @@ export async function readSlots(io, config) {
  * @returns {Promise<object>} نتيجة الحجز
  */
 export async function claimSlot({ io, config, slots, admission, now, count, owner }) {
+  // نفس المالك ماسك خانة سليمة: بتتعاد استخدامها بدل ما ياخد خانة تانية (وإلا بيمسك اتنين).
+  const held = slots.find((slot) => isLiveHold(slot, owner, now));
+  if (held !== undefined) return { admitted: true, slot: held.slot, owner, count, reason: null };
   for (let index = 1; index <= config.slots; index += 1) {
     const existing = slots.find((slot) => slot.slot === index);
     const result = await claimIndex({ io, config, existing, index, admission, now, count, owner });
     if (result !== null) return result;
   }
   return refusal(config, 'every slot is taken', count, owner);
+}
+
+function isLiveHold(slot, owner, now) {
+  if (slot.released === true || slot.owner !== owner) return false;
+  try {
+    return parseTimestamp(slot.leaseEnd, 'the slot leaseEnd') > now;
+  } catch {
+    return false;
+  }
 }
 
 async function claimIndex({ io, config, existing, index, admission, now, count, owner }) {
