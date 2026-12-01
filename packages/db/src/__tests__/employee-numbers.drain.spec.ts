@@ -1,51 +1,65 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { deferred, drainBackfill, WAIT_TIMEOUT_MS } from './employee-numbers.harness.ts';
+import { deferred, drainBackfill, WAIT_TIMEOUT_MS } from './employee-numbers.waits.ts';
 
 describe('drainBackfill', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('يوقف الـ backfill مرة واحدة لما يعدّي مهلة التصريف ولسه شغّال', async () => {
-    vi.useFakeTimers();
-    const pending = deferred<undefined>();
-    const stop = vi.fn(async () => {
-      pending.resolve(undefined);
-    });
-
-    const drained = drainBackfill(pending.promise, stop);
-    await vi.advanceTimersByTimeAsync(WAIT_TIMEOUT_MS);
-    await drained;
-
-    expect(stop).toHaveBeenCalledTimes(1);
-  });
-
   it('ما بيستدعيش stop لما الـ backfill يخلص جوّه المهلة', async () => {
-    vi.useFakeTimers();
-    const settled = Promise.resolve('ok');
     const stop = vi.fn(async () => undefined);
 
-    const drained = drainBackfill(settled, stop);
-    await vi.advanceTimersByTimeAsync(WAIT_TIMEOUT_MS);
-    await drained;
+    await drainBackfill(Promise.resolve('ok'), stop);
 
     expect(stop).not.toHaveBeenCalled();
   });
 
-  it('فشل stop ما بيرميش ولا بيغطي الخطأ الأصلي للاختبار', async () => {
-    vi.useFakeTimers();
+  it('بيستنى الـ backfill بعد stop لحد ما يخلص في المهلة التانية', async () => {
     const pending = deferred<undefined>();
-    const stop = vi.fn(async () => {
+    const stop = vi.fn(async () => undefined);
+    let done = false;
+    const drained = drainBackfill(pending.promise, stop).then(() => (done = true));
+
+    await vi.advanceTimersByTimeAsync(WAIT_TIMEOUT_MS - 1);
+    expect(stop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stop).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(WAIT_TIMEOUT_MS / 2);
+    expect(done).toBe(false);
+
+    pending.resolve(undefined);
+    await drained;
+    expect(done).toBe(true);
+  });
+
+  it('بيرمي لو الـ backfill لسه شغّال بعد stop، حتى لو stop رمى من غير وعد', async () => {
+    const pending = deferred<undefined>();
+    const stop = vi.fn((): Promise<void> => {
       throw new Error('terminate failed');
     });
 
     const drained = drainBackfill(pending.promise, stop);
-    const assertion = expect(drained).resolves.toBeUndefined();
-    await vi.advanceTimersByTimeAsync(WAIT_TIMEOUT_MS);
-    await vi.advanceTimersByTimeAsync(WAIT_TIMEOUT_MS);
+    const assertion = expect(drained).rejects.toThrow(
+      'timed out: the backfill to settle after stop',
+    );
+    await vi.advanceTimersByTimeAsync(2 * WAIT_TIMEOUT_MS);
     await assertion;
 
     expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('مهلة stop نفسه محدودة: stop المعلّق ما بيعلّقش التنظيف', async () => {
+    const pending = deferred<undefined>();
+    const stop = vi.fn(() => new Promise<void>(() => undefined));
+
+    const drained = drainBackfill(pending.promise, stop);
+    const assertion = expect(drained).rejects.toThrow('timed out');
+    await vi.advanceTimersByTimeAsync(3 * WAIT_TIMEOUT_MS);
+    await assertion;
   });
 });
