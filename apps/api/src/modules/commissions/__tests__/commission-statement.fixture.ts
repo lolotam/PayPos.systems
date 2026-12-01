@@ -27,8 +27,14 @@ export type StatementFixture = EstimateFixture;
  */
 export async function statementFixture(): Promise<StatementFixture> {
   const f = await estimateFixture({ commissionsClock: { now: () => DECEMBER_SECOND } });
-  await f.h.owner`UPDATE businesses SET created_at='2026-11-01T00:00:00.000Z'
-    WHERE company_id=${f.company} AND id=${f.business}`;
+  try {
+    await f.h.owner`UPDATE businesses SET created_at='2026-11-01T00:00:00.000Z'
+      WHERE company_id=${f.company} AND id=${f.business}`;
+  } catch (error) {
+    // الـ fixture بيرفض قبل ما المستدعي يستلم f، فـ afterAll مش هيقدر يقفل الـ API والداتابيز المستنسخة.
+    await f.h.close().catch(() => undefined);
+    throw error;
+  }
   return f;
 }
 
