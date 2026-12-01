@@ -8,7 +8,6 @@ import { createTestDatabase, type TestDatabase } from '../../test/test-database.
 import { createDatabase, type Database } from '../client.ts';
 import type { DataStepApp } from '../data-steps/coverage.ts';
 import {
-  assignEmployeeNumbers,
   EmployeeNumbersBatchAbandonedError,
   EmployeeNumbersExhaustedError,
   type EmployeeNumbersCounts,
@@ -36,6 +35,7 @@ import {
   TransactionGate,
   within,
   writerBackendPid,
+  trackedAssignEmployeeNumbers as assignEmployeeNumbers,
 } from './employee-numbers.harness.ts';
 import {
   type CapRound,

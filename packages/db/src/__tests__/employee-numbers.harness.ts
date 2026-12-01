@@ -140,6 +140,19 @@ export interface EmployeeNumbersHarness {
 }
 
 /**
+ * نسخة متتبَّعة من assignEmployeeNumbers للنداءات المباشرة في الاختبارات: لو اختبار عدّى مهلته
+ * والـ backfill لسه شغّال، إعادة ضبط الـ fixture في الاختبار اللي بعده بتستناه بدل ما تمسح بياناته.
+ *
+ * @param args نفس معاملات assignEmployeeNumbers
+ * @returns نفس نتيجة assignEmployeeNumbers أو رفضها
+ */
+export function trackedAssignEmployeeNumbers(
+  ...args: Parameters<typeof assignEmployeeNumbers>
+): ReturnType<typeof assignEmployeeNumbers> {
+  return trackBackfill(assignEmployeeNumbers(...args));
+}
+
+/**
  * نتيجة الـ backfill كوعد مش بيترفض أبداً: الخطأ بيتلمّ في النتيجة بدل ما يطلع استثناء.
  * @param run الـ backfill المراد تشغيله
  * @param gated الواجهة المقيَّدة بالبوابة

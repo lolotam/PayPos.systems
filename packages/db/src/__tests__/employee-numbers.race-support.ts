@@ -2,10 +2,7 @@ import postgres from 'postgres';
 
 import { TENANT } from '../../test/tenancy-fixtures.ts';
 import type { DataStepApp } from '../data-steps/coverage.ts';
-import {
-  assignEmployeeNumbers,
-  type EmployeeNumbersCounts,
-} from '../data-steps/employee-numbers.ts';
+import { type EmployeeNumbersCounts } from '../data-steps/employee-numbers.ts';
 import {
   appBackendPid,
   closeWithTimeout,
@@ -23,6 +20,7 @@ import {
   writerBackendPid,
   type EmployeeNumbersHarness,
   type EmployeeTenant,
+  trackedAssignEmployeeNumbers as assignEmployeeNumbers,
 } from './employee-numbers.harness.ts';
 
 const { A, B } = TENANT;

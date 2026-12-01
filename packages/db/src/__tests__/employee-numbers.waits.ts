@@ -12,20 +12,24 @@ const liveBackfills = new Set<Promise<unknown>>();
 
 /**
  * يسجّل وعد backfill حي لحد ما يستقر، من غير ما يغيّر نتيجته ولا يعمل رفض غير مراقَب.
+ *
  * @param settled وعد الـ backfill اللي المفروض يتراقَب
  * @returns نفس الوعد
  */
 export function trackBackfill<T>(settled: Promise<T>): Promise<T> {
   liveBackfills.add(settled);
-  void settled.finally(() => {
+  // then بمعالجين بدل finally: finally بيرجّع وعد بيترفض لو الـ backfill رفض، ومحدش بيراقبه.
+  const forget = (): void => {
     liveBackfills.delete(settled);
-  });
+  };
+  void settled.then(forget, forget);
   return settled;
 }
 
 /**
  * ينتظر أي backfills سابقة تستقر قبل ما الـ fixture يتعاد ضبطه. لو عدّت المهلة، بيرمي خطأ
  * «fixture unsafe»، ولما الـ backfill يستقر متأخر الـ Set بتفضى والانتظار اللي بعده بينجح.
+ * بينتظر لقطة من الـ backfills وقت النداء بس؛ ده كفاية لأن إعادة الضبط بتحصل قبل ما أي backfill جديد يبدأ.
  */
 export async function awaitNoLiveBackfill(): Promise<void> {
   if (liveBackfills.size === 0) return;
@@ -96,17 +100,26 @@ export async function drainBackfill(
 
 /**
  * ينهي كل اتصالات pospay_app على داتابيز الاختبار، لأن postgres.js ما بيلغيش الاستعلام لوحده.
- * بنستخدم اتصال one-shot منفصل عن pool المالك المشترك، عشان استعلام إنهاء معلّق ما ياخدش مكانه.
+ * بنستخدم اتصال one-shot منفصل عن pool المالك المشترك، عشان استعلام إنهاء معلّق ما ياخدش مكانه،
+ * والاستعلام نفسه محدود بمهلة والاتصال بيتقفل فوراً بعدها، فما يفضلش اتصال سايب لو علّق.
+ *
  * @param ownerUrl رابط اتصال المالك اللي عنده صلاحية إنهاء اتصالات الأدوار التانية
  */
 export async function terminateAppBackends(ownerUrl: string): Promise<void> {
   const owner = postgres(ownerUrl, { max: 1, onnotice: () => undefined });
   try {
-    await owner`
-      SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-      WHERE datname = current_database() AND usename = 'pospay_app' AND pid <> pg_backend_pid()`;
+    // الاستعلام نفسه متتبَّع: لو المهلة عدّت وهو لسه ماشي، إعادة الضبط اللي بعده تستناه
+    // لحد ما يخلص أو يتقطع بقفل الاتصال، فما يقتلش اتصالات الاختبار اللي بعده.
+    const query = trackBackfill(
+      owner`
+        SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+        WHERE datname = current_database() AND usename = 'pospay_app' AND pid <> pg_backend_pid()`.then(
+        () => undefined,
+      ),
+    );
+    await within(query, 'terminating pospay_app backends', STOP_TIMEOUT_MS);
   } finally {
-    await owner.end({ timeout: 1 });
+    await owner.end({ timeout: 0 });
   }
 }
 

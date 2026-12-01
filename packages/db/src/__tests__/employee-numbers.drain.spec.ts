@@ -9,6 +9,7 @@ import {
   trackBackfill,
   WAIT_TIMEOUT_MS,
 } from './employee-numbers.waits.ts';
+import { settledBackfill } from './employee-numbers.harness.ts';
 
 describe('drainBackfill', () => {
   beforeEach(() => {
@@ -151,7 +152,21 @@ describe('awaitNoLiveBackfill', () => {
 
     // الاستقرار المتأخر يشيل القفل، فإعادة الضبط اللي بعدها ما تتسدّش للأبد.
     pending.resolve(undefined);
-    await Promise.resolve();
+    await pending.promise;
+    await awaitNoLiveBackfill();
+  });
+
+  it('settledBackfill بيسجّل الـ backfill، فإعادة الضبط بترفض وهو لسه شغّال', async () => {
+    const pending = deferred<never>();
+    const settled = settledBackfill(() => pending.promise, undefined as never);
+
+    const blocked = awaitNoLiveBackfill();
+    const assertion = expect(blocked).rejects.toThrow('fixture unsafe');
+    await vi.advanceTimersByTimeAsync(SETTLE_AFTER_STOP_MS);
+    await assertion;
+
+    pending.reject(new Error('backfill failed'));
+    await expect(settled).resolves.toMatchObject({ ok: false });
     await awaitNoLiveBackfill();
   });
 });
