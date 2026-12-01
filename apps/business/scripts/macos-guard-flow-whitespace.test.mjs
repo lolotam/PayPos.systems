@@ -62,6 +62,71 @@ describe('block scalar tab content (#1411)', () => {
   });
 });
 
+describe('block scalar headers with tab separators and standalone headers (#1434)', () => {
+  it('accepts script tabs after a tab-separated header', () => {
+    for (const header of [
+      '      - run:	|',
+      '      - run: 	|',
+      '      - run:	&script	|',
+      '      - run: &script	!!str	>-',
+      '      - run:	|2  # note',
+    ]) {
+      assert.deepEqual(scan(...stepsJob(header, '          	ok')), [], JSON.stringify(header));
+    }
+  });
+
+  it('accepts script tabs under a header on its own indented line', () => {
+    assert.deepEqual(scan(...stepsJob('      - run:', '          |', '            	ok')), []);
+    assert.deepEqual(scan(...stepsJob('      - run:', '          >-', '            	ok')), []);
+    assert.deepEqual(scan(...stepsJob('      - run:', '          |2', '            	ok')), []);
+    assert.deepEqual(scan(...stepsJob('      -', '        |', '          	ok')), []);
+    assert.deepEqual(
+      scan(...stepsJob('      - run:', '          # note', '          |', '            	ok')),
+      [],
+    );
+  });
+
+  it('keeps structural tab validation around a standalone header', () => {
+    const cases = [
+      // السطر السابق مش مفتاح فاضي: الرأس اللي لوحده مش صاحبه.
+      stepsJob('      - run: echo hi', '          |', '            	bad'),
+      // الرأس على نفس مسافة المفتاح مش أعمق منه.
+      stepsJob('      - run:', '        |', '            	bad'),
+      // tab على مسافة بنيوية قبل المحتوى.
+      stepsJob('      - run:', '          |', '    	bad'),
+      // tab بعد انتهاء الـscalar.
+      stepsJob('      - run:', '          |', '            ok', '      	- run: echo'),
+      // tab في المسافة البادئة للرأس نفسه.
+      stepsJob('      - run:', '	|', '            ok'),
+    ];
+    for (const lines of cases) {
+      const findings = scan(...lines);
+      assert.equal(findings.length, 1, lines.join('|'));
+      assert.match(findings[0].reason, /tab indentation/);
+    }
+  });
+
+  it('does not treat a tab-separated plain value as a header', () => {
+    for (const plain of ['      - run:	echo |', '      - run:	echo >']) {
+      const findings = scan(...stepsJob(plain, '          	not-script'));
+      assert.equal(findings.length, 1, plain);
+      assert.match(findings[0].reason, /tab indentation/);
+    }
+  });
+
+  it('does not let a script tab hide a runs-on key written inside the script', () => {
+    const findings = scan(
+      'jobs:',
+      '  a:',
+      '    steps:',
+      '      - run:	|',
+      '          	x',
+      '    runs-on: macos-latest',
+    );
+    assert.ok(findings.some((f) => /macOS/.test(f.reason)));
+  });
+});
+
 describe('flow key and value boundaries (#1411)', () => {
   it('fails closed on a flow key whose colon has no separator after it', () => {
     for (const job of [
@@ -123,7 +188,30 @@ describe('hosted runner label combinations (#1411)', () => {
       assert.deepEqual(scan('jobs:', '  a:', `    runs-on: ${label}`), [], label);
       assert.deepEqual(scan('jobs:', '  a:', `    runs-on: [${label}]`), [], label);
     }
-    assert.deepEqual(scan('jobs:', '  a:', '    runs-on: [windows-latest, windows-2022]'), []);
+    assert.deepEqual(scan('jobs:', '  a:', '    runs-on: [windows-latest, windows-2025]'), []);
+    assert.deepEqual(scan('jobs:', '  a:', '    runs-on: [ubuntu-latest, ubuntu-24.04]'), []);
+  });
+
+  it('rejects distinct hosted image versions of one family in every selector shape (#1434)', () => {
+    for (const selector of [
+      ['    runs-on: [ubuntu-24.04, ubuntu-22.04]'],
+      ['    runs-on: [ubuntu-latest, ubuntu-22.04]'],
+      ['    runs-on: [windows-latest, windows-2022]'],
+      ['    runs-on:', '      - windows-2025', '      - windows-2022'],
+      ['    runs-on:', '    - ubuntu-22.04', '    - ubuntu-latest'],
+    ]) {
+      const findings = scan('jobs:', '  a:', ...selector);
+      assert.equal(findings.length, 1, selector.join('|'));
+      assert.match(findings[0].reason, /different hosted image versions/);
+    }
+    const flowMapped = scan('jobs:', '  a: { runs-on: [ubuntu-22.04, ubuntu-24.04], steps: [] }');
+    assert.equal(flowMapped.length, 1);
+    assert.match(flowMapped[0].reason, /different hosted image versions/);
+  });
+
+  it('accepts repeated and aliased labels of the same image (#1434)', () => {
+    assert.deepEqual(scan('jobs:', '  a:', '    runs-on: [ubuntu-22.04, ubuntu-22.04]'), []);
+    assert.deepEqual(scan('jobs:', '  a:', '    runs-on: [windows-2025, windows-latest]'), []);
   });
 
   it('still reports macOS and unknown labels with their own cause', () => {

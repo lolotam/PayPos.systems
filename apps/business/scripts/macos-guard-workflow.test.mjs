@@ -365,7 +365,7 @@ describe('the third correction of the workflow scanner (#1395)', () => {
         '  a:',
         '    runs-on: [ubuntu-latest, ubuntu-24.04,]',
         '  b: { runs-on: [ubuntu-24.04,], steps: [] }',
-        '  c: { runs-on: [ windows-latest , windows-2022 ], steps: [], }',
+        '  c: { runs-on: [ windows-latest , windows-2025 ], steps: [], }',
       ].join('\n');
       assert.deepEqual(findUnguardedMacosWorkflowLines('other.yml', sample), []);
     });

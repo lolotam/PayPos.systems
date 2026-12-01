@@ -5,29 +5,59 @@ import { indentOf, stripYamlComment } from './macos-guard-yaml.mjs';
 
 /**
  * رأس block scalar حقيقي: `[- ]* [مفتاح:] [&anchor] [!tag] (|أو>) [chomping/رقم إزاحة]`.
- * اللاحقة اللي في آخر قيمة عادية (`run: echo - |`) مش رأس، لأن القيمة قبل المؤشر مش anchor
- * ولا tag. المجموعات: 1 المسافة، 2 شرطات القوائم، 3 المفتاح، 4 `|` أو `>`، 5 و7 chomping،
- * 6 رقم الإزاحة.
+ * الفاصل بعد النقطتين وبين الـanchor/tag والمؤشر مسافة أو Tab (فاصل داخل السطر، مش مسافة
+ * بادئة). اللاحقة اللي في آخر قيمة عادية (`run: echo - |`) مش رأس، لأن القيمة قبل المؤشر
+ * مش anchor ولا tag. المجموعات: 1 المسافة، 2 شرطات القوائم، 3 المفتاح، 4 `|` أو `>`،
+ * 5 و7 chomping، 6 رقم الإزاحة.
  */
 const BLOCK_HEADER =
-  /^( *)((?:- +)*)(?:("[^"]*"|'[^']*'|[^\s:'"#&*!|>%@`?-][^:]*?) *: +)?(?:(?:&\S+|!\S*) +)*([|>])([+-]?)([1-9]?)([+-]?) *$/;
+  /^( *)((?:- +)*)(?:("[^"]*"|'[^']*'|[^\s:'"#&*!|>%@`?-][^:]*?)[ \t]*:[ \t]+)?(?:(?:&\S+|!\S*)[ \t]+)*([|>])([+-]?)([1-9]?)([+-]?)[ \t]*$/;
+
+/** مفتاح قيمته فاضية على سطره (`key:` أو `- key:`): صاحب block scalar على سطر تاني. */
+const EMPTY_KEY_LINE = /^( *)((?:- +)*)(?:"[^"]*"|'[^']*'|[^\s:'"#&*!|>%@`?-][^:]*?)[ \t]*:[ \t]*$/;
+
+/** عنصر قائمة فاضي (`-` أو `- -`): صاحب block scalar على سطر تاني. */
+const EMPTY_ITEM_LINE = /^( *)((?:- +)*)-[ \t]*$/;
+
+/**
+ * مسافة صاحب block scalar لما رأسه بيجي لوحده على سطر بعده: السطر السابق مفتاح قيمته فاضية
+ * أو عنصر قائمة فاضي. أي سطر سابق تاني (قيمة، تعليق، flow) مفيهوش صاحب، فالرأس اللي
+ * بعده مش مفهوم.
+ *
+ * @param {string | null} previous السطر البنيوي السابق كما هو
+ * @returns {number | null} مسافة الأب، أو null
+ */
+function ownerIndent(previous) {
+  if (previous === null) return null;
+  const text = stripYamlComment(previous).trimEnd();
+  const key = EMPTY_KEY_LINE.exec(text);
+  if (key !== null) return key[1].length + key[2].length;
+  const item = EMPTY_ITEM_LINE.exec(text);
+  return item === null ? null : item[1].length + item[2].length;
+}
 
 /**
  * بيحلل سطر لو هو رأس block scalar: بيرجع مسافة الأب (اللي لازم المحتوى يبقى أعمق منها)
- * ورقم الإزاحة الصريح لو موجود.
+ * ورقم الإزاحة الصريح لو موجود. الرأس اللي لوحده على سطره (من غير مفتاح ولا شرطة) بيتقبل
+ * بس لما السطر السابق صاحبه (`key:` فاضي) وهو أعمق منه.
  *
  * @param {string} raw السطر كما هو
+ * @param {string | null} previous السطر البنيوي السابق كما هو
  * @returns {{ parentIndent: number, explicit: number | null } | null} الرأس، أو null
  */
-function parseBlockHeader(raw) {
+function parseBlockHeader(raw, previous) {
   const match = BLOCK_HEADER.exec(stripYamlComment(raw).trimEnd());
   if (match === null) return null;
   const [, spaces, dashes, key, , chompBefore, digit, chompAfter] = match;
   if (chompBefore !== '' && chompAfter !== '') return null;
-  if (key === undefined && dashes === '') return null;
+  const explicit = digit === '' ? null : Number(digit);
+  if (key === undefined && dashes === '') {
+    const owner = ownerIndent(previous);
+    return owner !== null && spaces.length > owner ? { parentIndent: owner, explicit } : null;
+  }
   const dashColumn = spaces.length + dashes.trimEnd().length - 1;
   const parentIndent = key === undefined ? dashColumn : spaces.length + dashes.length;
-  return { parentIndent, explicit: digit === '' ? null : Number(digit) };
+  return { parentIndent, explicit };
 }
 
 /**
@@ -40,6 +70,7 @@ function parseBlockHeader(raw) {
  */
 export function findTabIndentedLine(rawLines) {
   let block = null;
+  let previous = null;
   for (let index = 0; index < rawLines.length; index += 1) {
     const raw = rawLines[index];
     const indent = indentOf(raw);
@@ -52,11 +83,12 @@ export function findTabIndentedLine(rawLines) {
       block = null;
     }
     if (raw[indent] === '\t') return index + 1;
-    const header = parseBlockHeader(raw);
+    const header = parseBlockHeader(raw, previous);
     if (header !== null) {
       const { parentIndent, explicit } = header;
       block = { parentIndent, contentIndent: explicit === null ? null : parentIndent + explicit };
     }
+    if (stripYamlComment(raw).trim() !== '') previous = raw;
   }
   return -1;
 }
