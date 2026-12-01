@@ -76,8 +76,10 @@ termination. Any change to TD-4 goes to Waleed through the project manager (PP-1
 ## Reproduce
 
 Use a local Docker Unix socket or Windows named pipe for both lane creation and the benchmark.
-If your Docker context or `DOCKER_HOST` uses TCP or SSH, switch to a local socket-based context
-before running either command. Create a private Postgres lane in this worktree following the
+If `DOCKER_HOST` is exported with a TCP or SSH endpoint, unset it first (`unset DOCKER_HOST`, or
+`Remove-Item Env:DOCKER_HOST` in PowerShell): while it is set and `DOCKER_CONTEXT` is not,
+`docker context use` only changes the saved context and the override stays in effect. Then select a
+local socket-based context before running either command. Create a private Postgres lane in this worktree following the
 [runbook](../../runbook.md). The benchmark verifies the Docker transport, usable container,
 worktree owner label, and Postgres loopback endpoint before privileged test setup.
 From the repository root:
