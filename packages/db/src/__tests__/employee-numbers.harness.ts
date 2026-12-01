@@ -13,7 +13,12 @@ import {
 } from '../data-steps/employee-numbers.ts';
 import type { TenantOptions, Tx } from '../with-tenant.ts';
 
-import { drainBackfill, terminateAppBackends, within } from './employee-numbers.waits.ts';
+import {
+  assertNoLiveBackfill,
+  drainBackfill,
+  terminateAppBackends,
+  within,
+} from './employee-numbers.waits.ts';
 
 export {
   deferred,
@@ -113,6 +118,7 @@ async function restoreEmployeeNumberContract(owner: postgres.Sql): Promise<void>
  * @param owner اتصال المالك
  */
 export async function resetEmployeeNumberFixture(owner: postgres.Sql): Promise<void> {
+  assertNoLiveBackfill();
   await owner`DELETE FROM employee_number_sequences`;
   await owner`DELETE FROM attendance_states`;
   await owner`DELETE FROM employees`;

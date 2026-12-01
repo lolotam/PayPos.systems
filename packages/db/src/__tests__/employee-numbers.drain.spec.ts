@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  assertNoLiveBackfill,
   deferred,
   drainBackfill,
   SETTLE_AFTER_STOP_MS,
@@ -56,6 +57,7 @@ describe('drainBackfill', () => {
     await assertion;
 
     expect(stop).toHaveBeenCalledTimes(1);
+    expect(() => assertNoLiveBackfill()).toThrow('fixture unsafe');
   });
 
   it('مهلة stop نفسه محدودة: stop المعلّق ما بيعلّقش التنظيف', async () => {

@@ -7,6 +7,14 @@ export const WAIT_TIMEOUT_MS = 5_000;
 export const STOP_TIMEOUT_MS = 2_000;
 export const SETTLE_AFTER_STOP_MS = 3_000;
 
+/** وصف آخر backfill فضل شغّال بعد إيقافه في ملف الاختبار ده، لو حصل. */
+let liveBackfill: string | undefined;
+
+/** بيرمي لو backfill سابق في نفس الملف فضل حي: إعادة ضبط الـ fixture عليه هتتسابق معاه. */
+export function assertNoLiveBackfill(): void {
+  if (liveBackfill !== undefined) throw new Error(`fixture unsafe: ${liveBackfill}`);
+}
+
 export function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: unknown) => void;
   const promise = new Promise<T>((yes, no) => {
@@ -58,7 +66,12 @@ export async function drainBackfill(
   await within(Promise.resolve().then(stop), 'the backfill stop', STOP_TIMEOUT_MS).catch(
     () => undefined,
   );
-  await within(settled, 'the backfill to settle after stop', SETTLE_AFTER_STOP_MS);
+  await within(settled, 'the backfill to settle after stop', SETTLE_AFTER_STOP_MS).catch(
+    (error: unknown) => {
+      liveBackfill = 'an earlier backfill is still running after stop';
+      throw error;
+    },
+  );
 }
 
 /**
