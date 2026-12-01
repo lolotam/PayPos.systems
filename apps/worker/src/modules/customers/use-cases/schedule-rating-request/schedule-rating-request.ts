@@ -3,9 +3,11 @@ import { decideRequest, outsideBootstrapWindow } from '../../domain/schedule-dec
 import { ratingSchedule } from '../../domain/rating-schedule.ts';
 import {
   isCoveredByPreviousDayOvernightRequest,
+  isHistoricalEvidenceRequest,
   isUnresolvedPreCutoverVisit,
   requestDayOf,
   SessionRequestDayMismatchError,
+  verifiedRecoveryCutoff,
 } from '../../domain/request-day.ts';
 import { trustedRecordedCutoff } from '../../domain/late-entry.ts';
 import {
@@ -19,6 +21,7 @@ import {
   type BranchSchedule,
   type DaySession,
   type LegacyOvernightCoverage,
+  type UnassignedSessionTrigger,
 } from '../../domain/sessions-of-day.ts';
 import { addCivilDays } from '../../domain/zoned-time.ts';
 import { loadLegacyOvernightCoverage } from '../previous-day-coverage.ts';
@@ -128,12 +131,13 @@ export class ScheduleRatingRequest {
       row.status !== 'SCHEDULED' &&
       !(row.status === 'CANCELLED' && row.cancelReason === 'NO_ACTIVE_LINE')
     ) {
-      const cutoff = this.triggerRecordedCutoff(input, resolved, row, place, day);
+      const verified = verifiedRecoveryCutoff(resolved.usedLegacyOvernight, row, input.branchId);
+      const cutoff = verified ?? trustedRecordedCutoff(day, place.timeZone, place.openingHours);
       await this.persistSingleInputSessionDay(tx, input, storedForAssign, day, cutoff);
       return 'LEFT_AS_IS';
     }
-    const extraSessionIdToAssign = storedForAssign === null ? input.sessionId : undefined;
-    const state = await this.loadDayState(tx, input, day, place, true, extraSessionIdToAssign, row);
+    const trigger = this.scheduleTrigger(input, storedForAssign, resolved, row);
+    const state = await this.loadDayState(tx, input, day, place, true, trigger, row);
     const now = this.clock.now();
     const decision = decideRequest(state.sessions, state.placeByBranch, now, input.bootstrapCutoff);
     if (decision.kind === 'OUTSIDE_BOOTSTRAP_WINDOW') return 'LEFT_AS_IS';
@@ -197,21 +201,21 @@ export class ScheduleRatingRequest {
   }
 
   /**
-   * حد التسجيل الموثوق للزيارة المحفِّزة عند تثبيت يومها: الاسترداد التاريخي يثبت الانتماء
-   * بطلب فرع الزيارة نفسه، فموعده النهائي المحفوظ هو حدّها الموثوق؛ وإلا فحدّ فرع الزيارة في
-   * يومها المحسوب، ولا يُشتق حدٌ من لحظة تسجيل الزيارة ولا من فرع آخر.
+   * الزيارة المحفِّزة التي تُثبَّت في هذه المعاملة: أول يوم محسوب لها هو يوم الطلب المطلوب،
+   * وقد لا تكون لها بنود نشطة، فحدّها المُثبَت هو الحد الموثوق الذي أثبت انتماءها تحت القفل.
    */
-  private triggerRecordedCutoff(
+  private scheduleTrigger(
     input: ScheduleRatingRequestInput,
+    storedForAssign: string | null,
     resolved: ResolvedUnassignedDay,
-    row: RatingRequestRow | null,
-    place: BranchSchedule,
-    day: string,
-  ): Date | null {
-    if (resolved.usedLegacyOvernight && row !== null && row.branchId === input.branchId) {
-      return row.sendDeadline;
-    }
-    return trustedRecordedCutoff(day, place.timeZone, place.openingHours);
+    row: RatingRequestRow,
+  ): UnassignedSessionTrigger | undefined {
+    if (storedForAssign !== null || input.sessionId === undefined) return undefined;
+    return {
+      sessionId: input.sessionId,
+      branchId: input.branchId,
+      recordedCutoff: verifiedRecoveryCutoff(resolved.usedLegacyOvernight, row, input.branchId),
+    };
   }
 
   private async resolveUnassignedDay(
@@ -264,7 +268,7 @@ export class ScheduleRatingRequest {
   ): Promise<RatingRequestRow | null> {
     const existing = await this.ports.requests.lock(tx, key);
     if (existing !== null) return existing;
-    const initial = await this.loadDayState(tx, input, key.businessDate, place, false);
+    const initial = await this.loadDayState(tx, input, key.businessDate, place, false, undefined);
     const latest = initial.sessions.at(-1);
     if (latest === undefined) {
       // PP-286 T-3: أول يوم محسوب للزيارة المحفِّزة يُثبَّت حتى لو لم تكن مؤهلة للجدولة (تأخرت
@@ -324,7 +328,7 @@ export class ScheduleRatingRequest {
     day: string,
     place: BranchSchedule,
     assignMissingDays: boolean,
-    extraSessionIdToAssign?: string,
+    trigger: UnassignedSessionTrigger | undefined,
     requestRow?: RatingRequestRow,
   ): Promise<DayState> {
     const window = dayWindow(day);
@@ -338,30 +342,28 @@ export class ScheduleRatingRequest {
       }
     }
     const placeByBranch = await this.loadBranchSchedules(tx, input, place, lines);
+    // الطلب الملغى يبقى متاحاً لإحياءه، لكنه لا دليل تاريخي: لا يثبت يوم زيارة ولا حدّ تسجيل،
+    // فلا تُشتق من مواعيده المنقضية تغطية لزيارة أخرى ولا حدٌ لفرعها.
+    const evidenceRequest =
+      requestRow !== undefined && isHistoricalEvidenceRequest(requestRow) ? requestRow : undefined;
     const legacyOvernight = await loadLegacyOvernightCoverage(tx, {
       companyId: input.companyId,
       businessId: input.businessId,
       customerId: input.customerId,
       day,
       hasUnassignedLines: lines.some((line) => line.requestDay == null),
-      ...(requestRow === undefined ? {} : { currentRequest: requestRow }),
+      ...(evidenceRequest === undefined ? {} : { currentRequest: evidenceRequest }),
       placeByBranch,
       hours: this.ports.hours,
       findPreviousDayRequest: this.ports.requests.findPreviousDayRequest,
     });
     const resolvedLines = assignMissingDays
       ? await this.assignPendingSessionDays(
-          tx, input, day, lines, placeByBranch, extraSessionIdToAssign, legacyOvernight,
+          tx, input, day, lines, placeByBranch, trigger, legacyOvernight,
         )
       : lines;
-    const cutoff =
-      requestRow === undefined
-        ? undefined
-        : {
-            branchId: requestRow.branchId,
-            sendDeadline: requestRow.sendDeadline,
-            dueAt: requestRow.dueAt,
-          };
+    // صف الطلب يحمل فرع الطلب وموعد استحقاقه وموعده النهائي، فهو حدّه التاريخي المقيد بفرعه.
+    const cutoff = evidenceRequest;
     return {
       sessions: sessionsOfDay(resolvedLines, placeByBranch, day, cutoff, legacyOvernight),
       placeByBranch,
@@ -391,7 +393,7 @@ export class ScheduleRatingRequest {
     day: string,
     lines: readonly ActiveLine[],
     placeByBranch: ReadonlyMap<string, BranchSchedule>,
-    extraSessionIdToAssign?: string,
+    trigger?: UnassignedSessionTrigger,
     legacyOvernight?: LegacyOvernightCoverage,
   ): Promise<readonly ActiveLine[]> {
     const assign = this.ports.daySessions.assignRequestDay;
@@ -400,9 +402,8 @@ export class ScheduleRatingRequest {
       lines,
       placeByBranch,
       day,
-      extraSessionIdToAssign,
+      trigger,
       legacyOvernight,
-      input.branchId,
     );
     if (pendingSessions.length === 0) return lines;
     const assignedBySessionId = new Map<string, AssignedRequestDay>();
