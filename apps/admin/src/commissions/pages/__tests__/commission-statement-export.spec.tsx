@@ -34,6 +34,9 @@ const blobRefusal = (status: number, code: string): ApiAnswer => ({
 });
 
 beforeEach(() => {
+  // الشاشة بتفتح على الشهر اللي قبل شهر النهاردة محسوب من ساعة المتصفح، فالساعة مثبّتة على 20 نوفمبر 2026
+  // عشان يبقى الشهر '2026-10' ثابت مهما كان التقويم الحقيقي، والـ assertions نفسها ما اتغيّرتش.
+  vi.setSystemTime(new Date('2026-11-20T09:00:00Z'));
   ui.locale = 'en';
   api.GET.mockReset();
   api.POST.mockReset();
@@ -60,6 +63,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  // رجوع ساعة النظام الحقيقية بعد كل اختبار، عشان الاختبار اللي بعده يثبّت ساعته من جديد.
+  vi.useRealTimers();
 });
 
 async function openExport() {
