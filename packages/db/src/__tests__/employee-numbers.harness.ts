@@ -162,17 +162,18 @@ export async function within<T>(promise: Promise<T>, what: string): Promise<T> {
   }
 }
 
-/** ???? backfill ????? ??? ??????: ?????? ???? ?????? ??? stop? ?? ????? settled? ?? ???? ?????. */
-export async function drainBackfill(settled: Promise<unknown>, stop: () => Promise<void>): Promise<void> {
-  try {
-    await within(settled, 'the backfill to settle');
-  } catch {
-    console.warn('employee-number test backfill is still running after cleanup');
-    try { await stop(); } catch { /* stop failure must not mask the original test failure. */ }
-    await within(settled, 'the backfill to settle after stop').catch(() => undefined);
-  }
+/** بعد مهلة التصريف يوقف الـ backfill بـ stop عشان الاتصال المشترك ما يفضلش ماسك قفل، من غير ما يغطي الخطأ الأصلي. */
+export async function drainBackfill(settled: Promise<unknown>, stop: () => Promise<void>) {
+  const drained = await within(settled, 'the backfill')
+    .then(() => true)
+    .catch(() => false);
+  if (drained) return;
+  console.warn('employee-number test backfill is still running after cleanup');
+  await stop().catch(() => undefined);
+  await within(settled, 'the backfill to settle after stop').catch(() => undefined);
 }
-/** ???? ???? PostgreSQL ?????? backfill ??????? ???? ??????? ??????? ?postgres.js ???? ???? ????????. */
+
+/** ينهي اتصال PostgreSQL اللي شغّال عليه الـ backfill من اتصال المالك، لأن postgres.js ما بيلغيش الاستعلام لوحده. */
 export async function terminateBackend(owner: postgres.Sql, pid: number): Promise<void> {
   await owner`SELECT pg_terminate_backend(${pid}::int)`;
 }

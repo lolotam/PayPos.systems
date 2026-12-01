@@ -7,11 +7,11 @@ describe('drainBackfill', () => {
     vi.useRealTimers();
   });
 
-  it('?????? stop ??? ????? ????? ??? ??? ????? ????? ???? backfill ?????', async () => {
+  it('يوقف الـ backfill مرة واحدة لما يعدّي مهلة التصريف ولسه شغّال', async () => {
     vi.useFakeTimers();
     const pending = deferred<undefined>();
     const stop = vi.fn(async () => {
-      pending.resolve();
+      pending.resolve(undefined);
     });
 
     const drained = drainBackfill(pending.promise, stop);
@@ -21,7 +21,7 @@ describe('drainBackfill', () => {
     expect(stop).toHaveBeenCalledTimes(1);
   });
 
-  it('?? ?????? stop ????? ????? backfill ??? ??????', async () => {
+  it('ما بيستدعيش stop لما الـ backfill يخلص جوّه المهلة', async () => {
     vi.useFakeTimers();
     const settled = Promise.resolve('ok');
     const stop = vi.fn(async () => undefined);
@@ -33,7 +33,7 @@ describe('drainBackfill', () => {
     expect(stop).not.toHaveBeenCalled();
   });
 
-  it('?? ???? ????? ???? stop? ??? ?? ??? settled ???????', async () => {
+  it('فشل stop ما بيرميش ولا بيغطي الخطأ الأصلي للاختبار', async () => {
     vi.useFakeTimers();
     const pending = deferred<undefined>();
     const stop = vi.fn(async () => {
