@@ -26,12 +26,12 @@ const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  * فيه سياق صريح له (#1411).
  *
  * قائمة labels في `runs-on` لازم يستوفيها runner واحد، فكل labels القائمة لازم تتحل لنفس الـ
- * image: `ubuntu-latest` اسم تاني لـ `ubuntu-24.04` و`windows-latest` لـ `windows-2025`
+ * image: `ubuntu-latest` بيشير لـ `ubuntu-26.04` و`windows-latest` لـ `windows-2025`
  * (الوضع في 2026-12-01؛ لو GitHub حرّكت الاسم المستعار، تحديث الجدول ده هو التغيير
  * الوحيد المطلوب)، لكن `ubuntu-24.04` مع `ubuntu-22.04` ما يستوفيهمش runner (#1434).
  */
 const SUPPORTED_RUNNER_IMAGES = new Map([
-  ['ubuntu-latest', 'ubuntu-24.04'],
+  ['ubuntu-latest', 'ubuntu-26.04'],
   ['ubuntu-24.04', 'ubuntu-24.04'],
   ['ubuntu-22.04', 'ubuntu-22.04'],
   ['windows-latest', 'windows-2025'],

@@ -106,7 +106,7 @@ describe('workflow macOS and reusable-workflow guard (#615)', () => {
       '  build:',
       '    runs-on: [ubuntu-latest, macos]',
       '  safe:',
-      '    runs-on: [ubuntu-latest, ubuntu-24.04]',
+      '    runs-on: [windows-latest, windows-2025]',
     ].join('\n');
 
     const findings = findUnguardedMacosWorkflowLines('other.yml', sample);
@@ -262,7 +262,7 @@ describe('the third correction of the workflow scanner (#1395)', () => {
         'jobs:',
         "  'build':",
         '    "runs-on": "ubuntu-24.04" # the runner',
-        '  second: { runs-on: [\'ubuntu-latest\', "ubuntu-24.04"] }',
+        '  second: { runs-on: [\'windows-latest\', "windows-2025"] }',
       ),
       [],
     );
@@ -323,9 +323,9 @@ describe('the third correction of the workflow scanner (#1395)', () => {
       '  three: { runs-on: ubuntu-latest, steps: [] }',
       '  four:',
       '    runs-on:',
-      '      - ubuntu-24.04',
+      '      - windows-2025',
       '',
-      '      - ubuntu-latest',
+      '      - windows-latest',
       '    needs: [one]',
     ].join('\n');
     assert.deepEqual(findUnguardedMacosWorkflowLines('other.yml', sample), []);
@@ -363,7 +363,7 @@ describe('the third correction of the workflow scanner (#1395)', () => {
       const sample = [
         'jobs:',
         '  a:',
-        '    runs-on: [ubuntu-latest, ubuntu-24.04,]',
+        '    runs-on: [windows-latest, windows-2025,]',
         '  b: { runs-on: [ubuntu-24.04,], steps: [] }',
         '  c: { runs-on: [ windows-latest , windows-2025 ], steps: [], }',
       ].join('\n');

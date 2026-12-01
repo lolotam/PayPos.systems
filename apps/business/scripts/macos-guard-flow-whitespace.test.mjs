@@ -189,13 +189,13 @@ describe('hosted runner label combinations (#1411)', () => {
       assert.deepEqual(scan('jobs:', '  a:', `    runs-on: [${label}]`), [], label);
     }
     assert.deepEqual(scan('jobs:', '  a:', '    runs-on: [windows-latest, windows-2025]'), []);
-    assert.deepEqual(scan('jobs:', '  a:', '    runs-on: [ubuntu-latest, ubuntu-24.04]'), []);
   });
 
   it('rejects distinct hosted image versions of one family in every selector shape (#1434)', () => {
     for (const selector of [
       ['    runs-on: [ubuntu-24.04, ubuntu-22.04]'],
       ['    runs-on: [ubuntu-latest, ubuntu-22.04]'],
+      ['    runs-on: [ubuntu-latest, ubuntu-24.04]'],
       ['    runs-on: [windows-latest, windows-2022]'],
       ['    runs-on:', '      - windows-2025', '      - windows-2022'],
       ['    runs-on:', '    - ubuntu-22.04', '    - ubuntu-latest'],
