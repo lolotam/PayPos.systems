@@ -674,3 +674,55 @@ rules.
 upgraded worker starts, and `0273` alone is never deployed. The marker only means "before the cutover" if the cohort
 was sealed before any new visit could be recorded, and the backfill that proves the old days must have run before the
 upgraded worker reads the day state.
+
+**Addendum 2026-12-02 — PP-286 T-3 fix round: the `0274` backfill proves a visit only from persisted history.**
+
+The published backfill still inferred an assignment from timing that the live path refuses to infer. The corrections
+below keep the two paths in step; they change no schema, no grant and no trigger.
+
+*Proof comes from the stored close, not from the current hours.* Every same-branch overnight match now applies the
+persisted historical close (`send_deadline` minus the recording grace) and the persisted minimum due time: a visit that
+occurred at or after the request's own close is not covered by that request, even when it occurred before the stored
+`send_deadline`, and the minimum due time applies to the direct match as well as to the overnight fallback. The current
+branch hours never widen a match.
+
+*Coverage proof applies to the current-day request too.* A current-day candidate needs a persisted deadline and the
+same coverage proof the live path uses: a claimed request proves coverage only for a visit recorded at or before
+`claimed_at`, an unclaimed request only when its stored `due_at` is not capped at the close and the visit was
+**recorded** no later than the request's scheduling instant. A request with no stored deadline proves neither the day
+nor the bound, so the visit stays unstamped.
+
+*Current hours do not attribute a historical overnight visit.* A current-day request whose persisted close is an
+overnight close cannot prove a visit that falls in its overnight tail: the tail belongs to the previous civil day, and
+the request's own day state excluded it. When the branch's hours were edited before the migration, that tail visit now
+computes to the current civil day, so without this rule the request's timing alone would freeze it on the wrong day. A
+visit whose persisted history cannot establish its day stays unstamped, and a pre-cutover visit then stays unresolved
+for good (2026-11-29 addendum).
+
+*Ambiguity is not mismatch.* The previous day's request vetoes a current-day attribution only while it could have
+covered the visit. A request claimed before the visit was recorded cannot have covered it, so the veto is not a veto:
+the current-day request that independently proves the visit keeps it.
+
+*Bounded request locks.* The backfill locks only the request rows it reads as evidence, and it now reads only the
+`(business_id, customer_id, business_date)` keys the batch actually needs — two candidate dates per visit. A backdated
+outlier no longer drags years of unrelated requests into one transaction, and the lock no longer blocks the running
+worker's request updates beyond the batch. The lock order stays request-then-session, matching the live path.
+
+*Deterministic lock proof.* The concurrency regression test now uses a separate connection for the concurrent deadline
+change, observes the blocked evidence read in `pg_stat_activity` with a bounded wait instead of a fixed sleep, and
+releases the gate and closes the connection in `finally`. It therefore fails when the request lock is removed, and it
+never strands the owner transaction when the assertion fails.
+
+*Old-worker compatibility.* The `0273` schema is additive: the pre-`0273` write path still commits on the migrated
+schema, because the new columns are nullable or defaulted, no runtime role gained a DML privilege on them, and the
+set-once triggers fire only on the columns they guard. A visit written by the old worker after the migration takes the
+`rating_pre_cutover = false` default, so it is a live visit for the upgraded worker, and the `0274` backfill leaves it
+alone because it only touches the pre-cutover cohort. The regression test exercises that write path against the
+migrated schema, and against a held `ACCESS EXCLUSIVE` lock, to show that an old write waits for the migration and
+commits after it.
+
+*Deployment and the open drain decision.* The DEP-1 procedure keeps the old worker running through `migrate` and until
+the new image is recreated in staging and production, which is compatible with the schema but not with the evidence:
+the old worker can still change the request rows the backfill reads, and it ignores the days the backfill pinned. The
+safe procedure therefore needs a decision from the owner on whether the rating consumers are drained for the migration
+window (see the fix-round decision card). This ADR records the technical facts; the decision itself is the owner's.

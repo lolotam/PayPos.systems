@@ -1,0 +1,328 @@
+import postgres from 'postgres';
+import { setTimeout as delay } from 'node:timers/promises';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { createDatabase, type Database } from '../index.ts';
+import { backfillServiceSessionRatingRequestDays } from '../data-steps/service-session-rating-request-days.ts';
+import { createTestDatabase, type TestDatabase } from '../../test/test-database.ts';
+import { seedTwoTenants, TENANT, USER } from '../../test/tenancy-fixtures.ts';
+import { seedOrders, ORDER_IDS as ids } from '../../test/orders-fixture.ts';
+
+let testDb: TestDatabase, db: Database, owner: postgres.Sql;
+const { A } = TENANT;
+const fresh = '01920000-0000-7000-8000-000000005099';
+
+beforeAll(async () => {
+  testDb = await createTestDatabase();
+  await seedTwoTenants(testDb.ownerUrl);
+  owner = postgres(testDb.ownerUrl, { max: 3, onnotice: () => undefined });
+  await seedOrders(owner);
+  db = createDatabase({ url: testDb.appUrl, ids: { newId: () => fresh } });
+});
+afterAll(async () => {
+  await db?.close();
+  await owner?.end();
+  await testDb?.drop();
+});
+
+type SeededHours = { weekday: number; intervals: { opens: string; closes: string }[] }[];
+
+const OVERNIGHT_HOURS: SeededHours = [7, 1, 2, 3, 4, 5, 6].map((w) => ({
+  weekday: w,
+  intervals: [{ opens: '18:00', closes: '02:00' }],
+}));
+const DAYTIME_HOURS: SeededHours = [7, 1, 2, 3, 4, 5, 6].map((w) => ({
+  weekday: w,
+  intervals: [{ opens: '10:00', closes: '23:59' }],
+}));
+const seedId = (n: number) => `01920000-0000-7000-8000-${String(n).padStart(12, '0')}`;
+
+type StampedRow = { id: string; day: string | null; cutoff: string | null };
+
+/**
+ * يقرأ صفوف الزيارات المختبَرة مع يوم طلب التقييم وحد تسجيله المحفوظين.
+ *
+ * @param customer معرّف العميل المختبَر
+ * @returns صفوف الزيارات مرتبة بمعرّفها
+ */
+async function readStamped(customer: string): Promise<StampedRow[]> {
+  const rows = await owner<StampedRow[]>`
+    SELECT id, rating_request_day::text AS day, rating_recorded_cutoff::text AS cutoff
+    FROM service_sessions WHERE company_id = ${A.company} AND customer_id = ${customer} ORDER BY id`;
+  return rows;
+}
+
+/**
+ * ينتظر أن تُحجب كتابةٌ فعلاً خلف قفل، فيرى الاختبار الحجبَ لا مجرد تأخّر.
+ *
+ * @returns نصوص الاستعلامات المحجوبة خلف قفل، أو نص فارغ إن لم يُحجب شيء
+ */
+async function waitForLockedBackend(): Promise<string> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const rows = await owner<{ text: string }[]>`
+      SELECT COALESCE((SELECT string_agg(query, ' | ') FROM pg_stat_activity
+        WHERE wait_event_type = 'Lock' AND state = 'active'), '') AS text`;
+    const text = rows[0]?.text ?? '';
+    if (text.length > 0) return text;
+    if (Date.now() > deadline) return '';
+    await delay(50);
+  }
+}
+
+/**
+ * يزرع زيارة قبل القطع وطلب تقييم واحداً، بفرع واحد وساعات معلومة.
+ *
+ * @param c معطيات الحالة المختبَرة
+ * @returns لا شيء
+ */
+async function seedCase(c: {
+  branches: readonly [string, ...string[]];
+  hours: SeededHours | null;
+  customer: string;
+  phone: string;
+  session: string;
+  occurredAt: string;
+  recordedAt?: string;
+  requestId: string;
+  businessDate: string;
+  requestBranch?: string;
+  dueAt: string;
+  sendDeadline: string | null;
+  status?: string;
+}): Promise<void> {
+  await owner.begin(async (tx) => {
+    for (const b of c.branches)
+      await tx`INSERT INTO branches (company_id,id,business_id,name_en,timezone,opening_hours) VALUES (${A.company},${b},${A.business},'Synthetic branch','Asia/Kuwait',${c.hours === null ? null : tx.json(c.hours)})`;
+    await tx`INSERT INTO customers (company_id,id,name,phone,locale,created_at,updated_at) VALUES (${A.company},${c.customer},'Synthetic',${c.phone},'en',now(),now())`;
+    await tx`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late,rating_pre_cutover)
+      VALUES (${A.company},${c.session},${A.business},${c.branches[0]},${c.customer},'Synthetic','***123',${USER},${ids.membership},${c.occurredAt}::timestamptz,${(c.recordedAt ?? c.occurredAt)}::timestamptz,'2026-06-14','Asia/Kuwait',false,true)`;
+    await tx`INSERT INTO rating_requests (company_id,id,business_id,customer_id,business_date,branch_id,due_at,send_deadline,status)
+      VALUES (${A.company},${c.requestId},${A.business},${c.customer},${c.businessDate},${c.requestBranch ?? c.branches[0]},${c.dueAt}::timestamptz,${c.sendDeadline}::timestamptz,${c.status ?? 'SCHEDULED'})`;
+  });
+}
+
+/**
+ * يشغّل خطوة التعبئة ثم يقرأ صفوف الزيارات المختبَرة.
+ *
+ * @param customer معرّف العميل المختبَر
+ * @returns صفوف الزيارات بعد التعبئة
+ */
+async function backfillRows(customer: string): Promise<StampedRow[]> {
+  await backfillServiceSessionRatingRequestDays(owner, db);
+  return readStamped(customer);
+}
+
+/**
+ * يطلب مطالبة طلب التقييم المختبَر، فتصير لحظة المطالبات دليل الشمول.
+ *
+ * @param requestId معرّف الطلب المختبَر
+ * @param claimedAt لحظة المطالبات
+ * @returns لا شيء
+ */
+async function claimRequest(requestId: string, claimedAt: string): Promise<void> {
+  await owner`UPDATE rating_requests SET status = 'SENDING', token_hash = decode(md5(id::text) || md5(id::text), 'hex'),
+    token_key_version = 1, claimed_at = ${claimedAt}::timestamptz,
+    expires_at = (${claimedAt}::timestamptz + interval '7 days'), ready_event_id = id
+    WHERE company_id = ${A.company} AND id = ${requestId}`;
+}
+
+it('PP-286 T-3: a current-day request proves nothing for a visit recorded after it was computed', async () => {
+  const branch = seedId(5601), session = seedId(5602), customer = seedId(5603);
+  // زيارة نهارية وقعت 10:00Z وسُجّلت 12:00Z، والطلب اليومي غير مُطالب به بموعد استحقاق
+  // 11:00Z — أي أن الطلب جُدول قبل تسجيل الزيارة، فالطلب لم يرَ ما سُجّل بعد حسابه.
+  await seedCase({
+    branches: [branch], hours: DAYTIME_HOURS, customer, phone: '+965500005601', session,
+    occurredAt: '2026-06-14T10:00:00Z', recordedAt: '2026-06-14T12:00:00Z', requestId: seedId(5604),
+    businessDate: '2026-06-14', dueAt: '2026-06-14T11:00:00Z', sendDeadline: '2026-06-14T21:00:00Z',
+  });
+  expect(await backfillRows(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
+});
+
+it('PP-286 T-3: a capped current-day request proves nothing', async () => {
+  const branch = seedId(5611), session = seedId(5612), customer = seedId(5613);
+  // موعد الاستحقاق مسقوف بسقف الإغلاق المحفوظ، فلا يثبت أن الطلب جُدول بعد الزيارة بساعة.
+  await seedCase({
+    branches: [branch], hours: DAYTIME_HOURS, customer, phone: '+965500005611', session,
+    occurredAt: '2026-06-14T10:00:00Z', requestId: seedId(5614), businessDate: '2026-06-14',
+    dueAt: '2026-06-14T20:30:00Z', sendDeadline: '2026-06-14T21:00:00Z',
+  });
+  expect(await backfillRows(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
+});
+
+it('PP-286 T-3: a legacy overnight visit stays unstamped when the branch hours were removed before the migration', async () => {
+  const branch = seedId(5621), session = seedId(5622), customer = seedId(5623);
+  // ساعات الفرع صارت نهارية قبل الترحيل، فالزيارة الليلية 00:30 local صارت تُحسب في اليوم
+  // المدني، والطلب اليومي المُطالب به لزيارةٍ لاحقة وإغلاقه الليلي المحفوظ لا يثبتان ذيل
+  // فترة الليل: ذيل الليل من اليوم المدني السابق لا من يومه.
+  await seedCase({
+    branches: [branch], hours: DAYTIME_HOURS, customer, phone: '+965500005621', session,
+    occurredAt: '2026-06-14T21:30:00Z', requestId: seedId(5624), businessDate: '2026-06-15',
+    dueAt: '2026-06-15T13:00:00Z', sendDeadline: '2026-06-15T23:30:00Z',
+  });
+  await claimRequest(seedId(5624), '2026-06-15T12:00:00Z');
+  expect(await backfillRows(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
+});
+
+it('PP-286 T-3: a visit after the historical close is not stamped by the previous-day request', async () => {
+  const branch = seedId(5631), session = seedId(5632), customer = seedId(5633);
+  // الإغلاق التاريخي المحفوظ 21:15Z والزيارة وقعت 21:30Z بعده، فلا يثبت الطلب السابق شمولها
+  // ولو سبقت الموعد النهائي المحفوظ.
+  await seedCase({
+    branches: [branch], hours: OVERNIGHT_HOURS, customer, phone: '+965500005631', session,
+    occurredAt: '2026-06-14T21:30:00Z', requestId: seedId(5634), businessDate: '2026-06-14',
+    dueAt: '2026-06-14T21:45:00Z', sendDeadline: '2026-06-14T21:45:00Z',
+  });
+  await claimRequest(seedId(5634), '2026-06-14T22:00:00Z');
+  expect(await backfillRows(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
+});
+
+it('PP-286 T-3: a previous-day request claimed before the recording is a mismatch, not an ambiguity', async () => {
+  const branch = seedId(5641), session = seedId(5642), customer = seedId(5643);
+  // الطلب السابق مُطالب به 00:30Z والزيارة سُجّلت 01:10Z بعده، فهو لم يشملها قطعاً. والطلب
+  // اليومي يثبت الزيارة وحدها، فلا يمنعه vetoٌ على أساس طلبٍ لم يشملها.
+  await seedCase({
+    branches: [branch], hours: DAYTIME_HOURS, customer, phone: '+965500005641', session,
+    occurredAt: '2026-06-15T01:00:00Z', recordedAt: '2026-06-15T01:10:00Z', requestId: seedId(5644),
+    businessDate: '2026-06-14', dueAt: '2026-06-15T02:00:00Z', sendDeadline: '2026-06-15T02:00:00Z',
+  });
+  await claimRequest(seedId(5644), '2026-06-15T00:30:00Z');
+  await owner`INSERT INTO rating_requests (company_id,id,business_id,customer_id,business_date,branch_id,due_at,send_deadline,status)
+    VALUES (${A.company},${seedId(5645)},${A.business},${customer},'2026-06-15',${branch},'2026-06-15T03:00:00Z','2026-06-15T21:00:00Z','SCHEDULED')`;
+  expect(await backfillRows(customer)).toEqual([
+    { id: session, day: '2026-06-15', cutoff: '2026-06-15 21:00:00+00' },
+  ]);
+});
+
+it('PP-286 T-3: the backfill waits for a concurrent change of the request deadline before writing it', async () => {
+  const branch = seedId(5671), session = seedId(5672), customer = seedId(5673);
+  await seedCase({
+    branches: [branch], hours: DAYTIME_HOURS, customer, phone: '+965500005671', session,
+    occurredAt: '2026-06-14T10:00:00Z', requestId: seedId(5674), businessDate: '2026-06-14',
+    dueAt: '2026-06-14T11:00:00Z', sendDeadline: '2026-06-14T21:00:00Z',
+  });
+  let releaseUpdate!: () => void, markUpdated!: () => void;
+  const updateGate = new Promise<void>((resolve) => { releaseUpdate = resolve; });
+  const updated = new Promise<void>((resolve) => { markUpdated = resolve; });
+  // اتصال منفصل للتغيير المتزامن: فسحة المالك التي تشغّل التعبئة تبقى طليقة وتصل إلى قراءة
+  // الدليل المحجوبة خلف القفل.
+  const changeOwner = postgres(testDb.ownerUrl, { max: 1, onnotice: () => undefined });
+  const change = changeOwner.begin(async (tx) => {
+    await tx`UPDATE rating_requests SET send_deadline = '2026-06-14T22:00:00Z'::timestamptz WHERE company_id = ${A.company} AND id = ${seedId(5674)}`;
+    markUpdated();
+    await updateGate;
+  });
+  await updated;
+  let finished = false;
+  const backfill = backfillServiceSessionRatingRequestDays(owner, db).then((r) => { finished = true; return r; });
+  try {
+    // التعبئة محجوبة فعلاً خلف قفل الطلب، لا متأخرة فقط. ونصّ الاستعلام المحجوب مبتور بحد
+    // PostgreSQL، فنتحقق من قراءة الدليل لا من ذيل الجملة.
+    expect(await waitForLockedBackend()).toContain('FROM rating_requests AS r');
+    expect(finished).toBe(false);
+  } finally {
+    releaseUpdate();
+    await Promise.all([change, backfill]);
+    await changeOwner.end();
+  }
+  expect(await readStamped(customer)).toEqual([{ id: session, day: '2026-06-14', cutoff: '2026-06-14 22:00:00+00' }]);
+});
+
+it('PP-286 T-3: the backfill locks only the request keys the batch needs', async () => {
+  const nearBranch = seedId(5681), nearSession = seedId(5682), nearCustomer = seedId(5683);
+  const farBranch = seedId(5685), farSession = seedId(5686), farCustomer = seedId(5687);
+  const unrelatedRequest = seedId(5688);
+  // زيارة في 14 يونيو وزيارة أخرى في 20 يونيو، وبينهما طلب في 16 يونيو لا تحتاجه أيٌّ من
+  // زيارتي الدفعة: يوماهما المحسوبان هما 13 و14 يونيو، و19 و20 يونيو.
+  await seedCase({
+    branches: [nearBranch], hours: DAYTIME_HOURS, customer: nearCustomer, phone: '+965500005681',
+    session: nearSession, occurredAt: '2026-06-14T10:00:00Z', requestId: seedId(5684),
+    businessDate: '2026-06-14', dueAt: '2026-06-14T11:00:00Z', sendDeadline: '2026-06-14T21:00:00Z',
+  });
+  await seedCase({
+    branches: [farBranch], hours: DAYTIME_HOURS, customer: farCustomer, phone: '+965500005685',
+    session: farSession, occurredAt: '2026-06-20T10:00:00Z', requestId: seedId(5689),
+    businessDate: '2026-06-20', dueAt: '2026-06-20T11:00:00Z', sendDeadline: '2026-06-20T21:00:00Z',
+  });
+  await owner`INSERT INTO rating_requests (company_id,id,business_id,customer_id,business_date,branch_id,due_at,send_deadline,status)
+    VALUES (${A.company},${unrelatedRequest},${A.business},${nearCustomer},'2026-06-16',${nearBranch},'2026-06-16T11:00:00Z','2026-06-16T21:00:00Z','SCHEDULED')`;
+  let releaseUpdate!: () => void, markUpdated!: () => void;
+  const updateGate = new Promise<void>((resolve) => { releaseUpdate = resolve; });
+  const updated = new Promise<void>((resolve) => { markUpdated = resolve; });
+  const changeOwner = postgres(testDb.ownerUrl, { max: 1, onnotice: () => undefined });
+  const change = changeOwner.begin(async (tx) => {
+    await tx`UPDATE rating_requests SET send_deadline = '2026-06-16T22:00:00Z'::timestamptz WHERE company_id = ${A.company} AND id = ${unrelatedRequest}`;
+    markUpdated();
+    await updateGate;
+  });
+  await updated;
+  const settled = await Promise.race([
+    backfillServiceSessionRatingRequestDays(owner, db).then(() => 'done'),
+    delay(5000).then(() => 'blocked'),
+  ]);
+  releaseUpdate();
+  await change;
+  await changeOwner.end();
+  // التعبئة لا تقفل إلا مفاتيح الدفعة، فطلب 16 يونيو غير المرتبط بزيارتها لا يحجبها.
+  expect(settled).toBe('done');
+});
+
+it('PP-286 T-3: the pre-0273 write path commits on the migrated schema before the worker is recreated', async () => {
+  const branch = seedId(5651), customer = seedId(5652), session = seedId(5653), requestId = seedId(5654);
+  await owner.begin(async (tx) => {
+    await tx`INSERT INTO branches (company_id,id,business_id,name_en,timezone,opening_hours) VALUES (${A.company},${branch},${A.business},'Legacy branch','Asia/Kuwait',${tx.json(DAYTIME_HOURS)})`;
+    await tx`INSERT INTO customers (company_id,id,name,phone,locale,created_at,updated_at) VALUES (${A.company},${customer},'Legacy','+965500005651','en',now(),now())`;
+    // مسار الكتابة القديم: لا يذكر أعمدة الكوكورت ولا حدود التسجيل، فيأخذ القيم الافتراضية.
+    await tx`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late)
+      VALUES (${A.company},${session},${A.business},${branch},${customer},'Legacy','***651',${USER},${ids.membership},'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14','Asia/Kuwait',false)`;
+    await tx`INSERT INTO rating_requests (company_id,id,business_id,customer_id,business_date,branch_id,due_at,send_deadline,status)
+      VALUES (${A.company},${requestId},${A.business},${customer},'2026-06-14',${branch},'2026-06-14T11:00:00Z','2026-06-14T21:00:00Z','SCHEDULED')`;
+    // مسار التحديث القديم: تغيير موعد الطلب النهائي، وهو ما كانت تفعله نسخة العامل القديمة.
+    await tx`UPDATE rating_requests SET send_deadline = '2026-06-14T22:00:00Z'::timestamptz WHERE company_id = ${A.company} AND id = ${requestId}`;
+  });
+  const rows = await owner<{ preCutover: boolean; day: string | null }[]>`
+    SELECT rating_pre_cutover AS "preCutover", rating_request_day::text AS day
+    FROM service_sessions WHERE company_id = ${A.company} AND id = ${session}`;
+  // الزيارة التي أنشأها العامل القديم بعد الترحيل تأخذ علامة الكوكورت الافتراضية false، فهي
+  // زيارة حية لا زيارة قديمة، ويومها يبقى فارغاً حتى يثبته المسار الحي الجديد.
+  expect(rows[0]).toEqual({ preCutover: false, day: null });
+  const deadline = await owner<{ deadline: string }[]>`
+    SELECT send_deadline::text AS deadline FROM rating_requests WHERE company_id = ${A.company} AND id = ${requestId}`;
+  expect(deadline[0]?.deadline).toBe('2026-06-14 22:00:00+00');
+});
+
+it('PP-286 T-3: the pre-0273 write path waits for the migration table lock and commits after it', async () => {
+  const branch = seedId(5661), customer = seedId(5662), session = seedId(5663);
+  await owner.begin(async (tx) => {
+    await tx`INSERT INTO branches (company_id,id,business_id,name_en,timezone,opening_hours) VALUES (${A.company},${branch},${A.business},'Legacy branch','Asia/Kuwait',${tx.json(DAYTIME_HOURS)})`;
+    await tx`INSERT INTO customers (company_id,id,name,phone,locale,created_at,updated_at) VALUES (${A.company},${customer},'Legacy','+965500005661','en',now(),now())`;
+  });
+  let releaseLock!: () => void, markLocked!: () => void;
+  const lockGate = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+  const locked = new Promise<void>((resolve) => {
+    markLocked = resolve;
+  });
+  // قفل الجدول الذي تحتاجه ترحيل 0273 أثناء إضافة الأعمدة: قفل الحصري على service_sessions.
+  const migrationLock = owner.begin(async (tx) => {
+    await tx`LOCK TABLE service_sessions IN ACCESS EXCLUSIVE MODE`;
+    markLocked();
+    await lockGate;
+  });
+  await locked;
+  const write = owner.begin(async (tx) => {
+    // مسار الكتابة القديم ينتظر قفل الترحيل ثم يكتب بعد إفلاته.
+    await tx`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late)
+      VALUES (${A.company},${session},${A.business},${branch},${customer},'Legacy','***661',${USER},${ids.membership},'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14','Asia/Kuwait',false)`;
+  });
+  try {
+    // الكتابة القديمة محجوبة فعلاً خلف قفل الترحيل، لا مجرد تأخّر زمني.
+    expect(await waitForLockedBackend()).toContain('INSERT INTO service_sessions');
+  } finally {
+    releaseLock();
+    await Promise.all([migrationLock, write]);
+  }
+  const rows = await owner<{ id: string }[]>`
+    SELECT id FROM service_sessions WHERE company_id = ${A.company} AND id = ${session}`;
+  expect(rows).toHaveLength(1);
+});

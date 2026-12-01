@@ -167,10 +167,6 @@ function branchRequestDayOf(
   };
 }
 
-function matchesBeforeClaim(recordedAt: Date, request: ParsedRequest): boolean {
-  return request.claimedAt === null || recordedAt.getTime() <= request.claimedAt.getTime();
-}
-
 /**
  * يثبت أن الطلب شمل الزيارة: الطلب المُطالب به يثبت الشمول بلقطة المؤدين وقت المطالبات، والطلب
  * غير المُطالب به لا يثبت شيئاً إلا إذا كان موعد استحقاقه غير مسقوف بسقف الإغلاق — فمعه تكون
@@ -181,6 +177,21 @@ function requestProvesCoverage(recordedAt: Date, request: ParsedRequest, closeMs
   if (request.claimedAt !== null) return recordedAt.getTime() <= request.claimedAt.getTime();
   if (request.dueAt.getTime() >= closeMs) return false;
   return recordedAt.getTime() <= request.dueAt.getTime() - RATING_DELAY_MS;
+}
+
+/**
+ * ذيل فترة الليل: زيارة تقع قبل وقت الإغلاق الليلي المحفوظ في يوم الطلب، فأنها من اليوم
+ * المدني السابق لا من يومه، فلا يثبت طلبُ اليوم انتماءها.
+ */
+function fallsInOvernightTail(
+  occurredAt: Date,
+  closeMs: number,
+  request: ParsedRequest,
+): boolean {
+  const closeLocal = localParts(new Date(closeMs), request.requestTimeZone);
+  if (closeLocal.date <= request.businessDate) return false;
+  const visitLocal = localParts(occurredAt, request.requestTimeZone);
+  return visitLocal.date === request.businessDate && visitLocal.minutes < closeLocal.minutes;
 }
 
 /**
@@ -210,7 +221,8 @@ function matchesOvernightFallback(
 /**
  * يميّز التغطية الليلية التاريخية الغامضة عن عدم التطابق القاطع: الطلب السابق قد يكون شمل
  * الزيارة لولا أنه لا يثبتها (موعد استحقاق مسقوف أو طلب غير مُطالب به)، فتبقى الزيارة غامضة
- * ولا يجوز تثبيتها ليوم آخر على أساس توقيت الطلب التالي وحده.
+ * ولا يجوز تثبيتها ليوم آخر على أساس توقيت الطلب التالي وحده. والطلب المُطالب به قبل تسجيل
+ * الزيارة لا يمكن أن يكون شملها، فهذا عدم تطابق قاطع لا غموض.
  */
 function previousDayCouldHaveCovered(
   branchId: string,
@@ -220,59 +232,48 @@ function previousDayCouldHaveCovered(
   prevReq: ParsedRequest,
 ): boolean {
   if (prevReq.branchId !== branchId || prevReq.sendDeadline === null) return false;
+  if (prevReq.claimedAt !== null && recordedAt.getTime() > prevReq.claimedAt.getTime()) return false;
   const closeMs = prevReq.sendDeadline.getTime() - SEND_GRACE_MS;
   if (localParts(new Date(closeMs), prevReq.requestTimeZone).date <= previousDate) return false;
   return occurredAt.getTime() < closeMs && recordedAt.getTime() <= prevReq.sendDeadline.getTime();
 }
 
+/**
+ * مطابقة اليوم المدني السابق على الدليل المحفوظ وحده: الإغلاق التاريخي المحفوظ يحدّ لحظة
+ * الزيارة، وحد الاستحقاق يثبت أن الطلب جُدول بعد الزيارة بساعة على الأقل، والموعد النهائي
+ * المحفوظ يحدّ لحظة التسجيل. فلا يُشهر طلبٌ زيارةً وقعت بعد مواعيده المنقضية، ولا تغيّر
+ * مواعيد الفرع الحالية هذه المطابقة.
+ */
 function matchesDirectPreviousDay(
-  branchId: string,
   occurredAt: Date,
   recordedAt: Date,
-  previousDate: string,
   prevReq: ParsedRequest,
-  hasCurrentRequest: boolean,
 ): boolean {
-  const prevCutoff = (prevReq.sendDeadline ?? prevReq.dueAt).getTime();
-  const prevCloseMs =
-    prevReq.sendDeadline === null ? prevCutoff : prevReq.sendDeadline.getTime() - SEND_GRACE_MS;
-  const withinDeadline =
-    prevReq.sendDeadline === null || recordedAt.getTime() <= prevReq.sendDeadline.getTime();
-  // الطلب غير المُطالب به لا يثبت التغطية إلا بموعد استحقاق غير مسقوف، فيمتلك طلب مسقوف زيارة
-  // حديثة بلا سند.
-  const covered = requestProvesCoverage(recordedAt, prevReq, prevCloseMs);
-  if (
-    covered &&
-    matchesBeforeClaim(recordedAt, prevReq) &&
-    occurredAt.getTime() <= prevCutoff &&
-    withinDeadline &&
-    prevReq.dueAt.getTime() >= Math.min(occurredAt.getTime() + RATING_DELAY_MS, prevCloseMs)
-  ) {
-    return true;
-  }
-  return (
-    !hasCurrentRequest &&
-    covered &&
-    matchesBeforeClaim(recordedAt, prevReq) &&
-    prevReq.branchId === branchId &&
-    prevReq.sendDeadline !== null &&
-    recordedAt.getTime() <= prevReq.sendDeadline.getTime() &&
-    localParts(new Date(prevCloseMs), prevReq.requestTimeZone).date > previousDate &&
-    occurredAt.getTime() < prevCloseMs
-  );
+  if (prevReq.sendDeadline === null) return false;
+  const closeMs = prevReq.sendDeadline.getTime() - SEND_GRACE_MS;
+  const occurredMs = occurredAt.getTime();
+  if (occurredMs >= closeMs) return false;
+  if (prevReq.dueAt.getTime() < Math.min(occurredMs + RATING_DELAY_MS, closeMs)) return false;
+  if (recordedAt.getTime() > prevReq.sendDeadline.getTime()) return false;
+  return requestProvesCoverage(recordedAt, prevReq, closeMs);
 }
 
+/**
+ * مطابقة طلب اليوم على الدليل المحفوظ وحده: موعد نهائي محفوظ يحدّ لحظة الزيارة، وإثبات
+ * الشمول نفسه، ولا ذيل فترة الليل — فزيارةٌ قبل الإغلاق الليلي المحفوظ في يوم الطلب من اليوم
+ * المدني السابق، فلا يثبت طلبُ اليوم انتماءها.
+ */
 function matchesCurrentDayRequest(
   occurredAt: Date,
   recordedAt: Date,
   currReq: ParsedRequest | undefined,
 ): boolean {
-  if (currReq === undefined || !matchesBeforeClaim(recordedAt, currReq)) return false;
-  const cutoff = (currReq.sendDeadline ?? currReq.dueAt).getTime();
-  return (
-    occurredAt.getTime() <= cutoff &&
-    (currReq.sendDeadline === null || recordedAt.getTime() <= currReq.sendDeadline.getTime())
-  );
+  if (currReq === undefined) return false;
+  if (currReq.sendDeadline === null) return false;
+  const closeMs = currReq.sendDeadline.getTime() - SEND_GRACE_MS;
+  if (fallsInOvernightTail(occurredAt, closeMs, currReq)) return false;
+  if (occurredAt.getTime() >= closeMs) return false;
+  return requestProvesCoverage(recordedAt, currReq, closeMs);
 }
 
 function resolveSessionDay(
@@ -298,14 +299,7 @@ function resolveSessionDay(
     }
     if (
       branchDay === previousDate &&
-      matchesDirectPreviousDay(
-        row.branch_id,
-        occurredAt,
-        recordedAt,
-        previousDate,
-        prevReq,
-        currReq !== undefined,
-      )
+      matchesDirectPreviousDay(occurredAt, recordedAt, prevReq)
     ) {
       if (currMatches && currReq?.claimedAt !== null) return null;
       return { day: previousDate, cutoff: trustedCutoffOf(row.branch_id, prevReq) };
@@ -333,24 +327,41 @@ function resolveSessionDay(
  * تصاعدي: فالموعد النهائي المحفوظ فيها يُكتب على الزيارة إلى الأبد، فلا يصحّ قراءته دون قفل
  * قد يتغيّر بعد القراءة. وترتيب القفل بالمعرّف يطابق ترتيب الأقفال في المسار الحي (قفل الطلب
  * ثم قفل الزيارة) فلا يتعارض الطرفان.
+ *
+ * والمفاتيح المطلوبة هي مفتاحا كل زيارة بالضبط — يومها المحسوب واليوم المدني السابق — فلا
+ * يُقفل من طلبات الشركة إلا ما تحتاجه هذه الزيارات، ولا يمتد القفل إلى سنوات من طلبات
+ * عملاء آخرين بسبب تاريخ متطرّف في الدفعة.
  */
 async function loadCandidateRequests(
   tx: Tx,
   companyId: string,
   rows: readonly SessionCandidateRow[],
 ): Promise<Map<string, ParsedRequest>> {
-  const customerIds = [...new Set(rows.map((row) => row.customer_id))];
-  const dates = rows.map(
-    (row) => localParts(toDate(row.occurred_at), row.visit_timezone ?? 'Asia/Kuwait').date,
-  );
-  const sortedDates = [...dates].sort();
-  const earliest = sortedDates[0];
-  const latest = sortedDates.at(-1);
-  if (earliest === undefined || latest === undefined) return new Map();
-  const minDate = addCivilDays(earliest, -1);
-  const maxDate = latest;
-  const idList = sql.join(
-    customerIds.map((id) => sql`${id}::uuid`),
+  const keys = new Map<
+    string,
+    { readonly businessId: string; readonly customerId: string; readonly businessDate: string }
+  >();
+  for (const row of rows) {
+    const timeZone = row.visit_timezone ?? 'Asia/Kuwait';
+    const { localDate, previousDate } = branchRequestDayOf(
+      toDate(row.occurred_at),
+      timeZone,
+      row.opening_hours,
+    );
+    for (const businessDate of [previousDate, localDate]) {
+      keys.set(`${row.business_id}|${row.customer_id}|${businessDate}`, {
+        businessId: row.business_id,
+        customerId: row.customer_id,
+        businessDate,
+      });
+    }
+  }
+  if (keys.size === 0) return new Map();
+  const keyList = sql.join(
+    [...keys.values()].map(
+      (key) =>
+        sql`(${key.businessId}::uuid, ${key.customerId}::uuid, ${key.businessDate}::date)`,
+    ),
     sql`, `,
   );
   const requests = await tx.execute<CandidateRequestRow>(sql`
@@ -360,8 +371,9 @@ async function loadCandidateRequests(
     FROM rating_requests AS r
     JOIN branches AS rb ON rb.company_id = r.company_id AND rb.business_id = r.business_id AND rb.id = r.branch_id
     JOIN businesses AS rbu ON rbu.company_id = rb.company_id AND rbu.id = rb.business_id
-    WHERE r.company_id = ${companyId}::uuid AND r.customer_id IN (${idList})
-      AND r.business_date BETWEEN ${minDate}::date AND ${maxDate}::date
+    JOIN (VALUES ${keyList}) AS k(business_id, customer_id, business_date)
+      ON k.business_id = r.business_id AND k.customer_id = r.customer_id AND k.business_date = r.business_date
+    WHERE r.company_id = ${companyId}::uuid
       AND r.status IN ('SENT', 'SENDING', 'SCHEDULED')
     ORDER BY r.id ASC
     FOR SHARE OF r
