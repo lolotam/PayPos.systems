@@ -332,7 +332,8 @@ export async function runAgainstHeldLock(
       try {
         await release();
       } finally {
-        // الخطأ الأصلي (لو في) هو المهم: مهلة الانتظار هنا ما بتلغيش السبب.
+        // لو الـ backfill فضل شغّال حتى بعد إيقافه، خطأ التصريف بيغلب الخطأ الأصلي عن قصد:
+        // الاختبار اللي بعده لازم ما يبدأش على fixture لسه backfill حي بيعدّل فيه.
         await drainBackfill(settled, () => terminateAppBackends(owner));
       }
     }
@@ -491,8 +492,11 @@ export async function runAgainstDisplacingWriter(
     return await within(settled, 'the backfill');
   } finally {
     gate.release();
-    await drainBackfill(settled, () => terminateAppBackends(owner));
-    await closeWithTimeout(locker, 'the locker');
+    try {
+      await drainBackfill(settled, () => terminateAppBackends(owner));
+    } finally {
+      await closeWithTimeout(locker, 'the locker');
+    }
   }
 }
 

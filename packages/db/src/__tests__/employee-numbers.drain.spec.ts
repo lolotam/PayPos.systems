@@ -58,8 +58,12 @@ describe('drainBackfill', () => {
     const stop = vi.fn(() => new Promise<void>(() => undefined));
 
     const drained = drainBackfill(pending.promise, stop);
-    const assertion = expect(drained).rejects.toThrow('timed out');
+    const assertion = expect(drained).rejects.toThrow(
+      'timed out: the backfill to settle after stop',
+    );
     await vi.advanceTimersByTimeAsync(3 * WAIT_TIMEOUT_MS);
     await assertion;
+
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 });

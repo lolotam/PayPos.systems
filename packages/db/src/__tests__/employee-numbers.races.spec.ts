@@ -216,9 +216,12 @@ async function runAgainstResolvingWriter(
     return await within(settled, 'the backfill');
   } finally {
     gate.release();
-    await drainBackfill(settled, () => terminateAppBackends(owner));
-    await closeWithTimeout(pool, 'the writers');
-    await closeWithTimeout(locker, 'the locker');
+    try {
+      await drainBackfill(settled, () => terminateAppBackends(owner));
+    } finally {
+      await closeWithTimeout(pool, 'the writers');
+      await closeWithTimeout(locker, 'the locker');
+    }
   }
 }
 

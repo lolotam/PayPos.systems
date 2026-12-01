@@ -135,8 +135,11 @@ export async function runAgainstBlockedWindow(
     return { counts: result.counts, blockedStatement };
   } finally {
     gate.release();
-    await drainBackfill(settled, () => terminateAppBackends(owner));
-    await closeWithTimeout(locker, 'the locker');
+    try {
+      await drainBackfill(settled, () => terminateAppBackends(owner));
+    } finally {
+      await closeWithTimeout(locker, 'the locker');
+    }
   }
 }
 
