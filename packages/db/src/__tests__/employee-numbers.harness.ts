@@ -13,13 +13,25 @@ import {
 } from '../data-steps/employee-numbers.ts';
 import type { TenantOptions, Tx } from '../with-tenant.ts';
 
+import {
+  assertNoLiveBackfill,
+  drainBackfill,
+  terminateAppBackends,
+  within,
+} from './employee-numbers.waits.ts';
+
+export {
+  deferred,
+  drainBackfill,
+  terminateAppBackends,
+  WAIT_TIMEOUT_MS,
+  within,
+} from './employee-numbers.waits.ts';
+
 const { A } = TENANT;
 
 /** الجدول اللي بتقراه خطوة الترقيم وبتتقفل عليه في نافذة القراءة. */
 export const EMPLOYEES_TABLE = 'employees';
-
-/** مهلة كل انتظار هنا: الانتظار غير المحدود يسيب جلسة معلّقة أو معاملة مفتوحة. */
-const WAIT_TIMEOUT_MS = 5_000;
 
 /** صف موظف في fixture الاختبار: الاسم وتاريخ التعيين وخيارات الرقم. */
 export interface EmployeeSeed {
@@ -106,6 +118,7 @@ async function restoreEmployeeNumberContract(owner: postgres.Sql): Promise<void>
  * @param owner اتصال المالك
  */
 export async function resetEmployeeNumberFixture(owner: postgres.Sql): Promise<void> {
+  assertNoLiveBackfill();
   await owner`DELETE FROM employee_number_sequences`;
   await owner`DELETE FROM attendance_states`;
   await owner`DELETE FROM employees`;
@@ -133,40 +146,6 @@ export function settledBackfill(
     (counts) => ({ ok: true as const, counts }),
     (error: unknown) => ({ ok: false as const, error }),
   );
-}
-
-export function deferred<T>() {
-  let resolve!: (value: T) => void, reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-}
-
-/**
- * ينتظر وعداً بمهلة صريحة: الانتظار غير المحدود يسيب الاختبار معلّقاً على قفل.
- * @param promise الوعد المرجوّ
- * @param what اسم ما ينتظره الاختبار، للرسالة
- * @returns نتيجة الوعد
- */
-export async function within<T>(promise: Promise<T>, what: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    const expired = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`timed out: ${what}`)), WAIT_TIMEOUT_MS);
-    });
-    return await Promise.race([promise, expired]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** يدي الترقيم مهلة للتصريف، وأي تجاوز يظهر في نتائج الاختبار من غير ما يغطي الخطأ الأصلي. */
-export async function drainBackfill(settled: Promise<unknown>): Promise<void> {
-  await within(settled, 'the backfill to settle').catch(() => {
-    console.warn('employee-number test backfill is still running after cleanup');
-  });
 }
 
 /** معرّف الاتصال اللي ماسك القفل داخل معاملة الكاتب الحالية. */
@@ -359,8 +338,9 @@ export async function runAgainstHeldLock(
       try {
         await release();
       } finally {
-        // الخطأ الأصلي (لو في) هو المهم: مهلة الانتظار هنا ما بتلغيش السبب.
-        await drainBackfill(settled);
+        // لو الـ backfill فضل شغّال حتى بعد إيقافه، خطأ التصريف بيغلب الخطأ الأصلي عن قصد:
+        // الاختبار اللي بعده لازم ما يبدأش على fixture لسه backfill حي بيعدّل فيه.
+        await drainBackfill(settled, () => terminateAppBackends(owner));
       }
     }
   } finally {
@@ -518,8 +498,11 @@ export async function runAgainstDisplacingWriter(
     return await within(settled, 'the backfill');
   } finally {
     gate.release();
-    await drainBackfill(settled);
-    await closeWithTimeout(locker, 'the locker');
+    try {
+      await drainBackfill(settled, () => terminateAppBackends(owner));
+    } finally {
+      await closeWithTimeout(locker, 'the locker');
+    }
   }
 }
 
