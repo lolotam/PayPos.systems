@@ -75,16 +75,18 @@ termination. Any change to TD-4 goes to Waleed through the project manager (PP-1
 
 ## Reproduce
 
-Use a local Docker Unix socket or Windows named pipe for both lane creation and the benchmark.
-If `DOCKER_HOST` is exported with a TCP or SSH endpoint, unset it first (`unset DOCKER_HOST`, or
-`Remove-Item Env:DOCKER_HOST` in PowerShell): while it is set and `DOCKER_CONTEXT` is not,
-`docker context use` only changes the saved context and the override stays in effect. Then select a
-local socket-based context before running either command. Alternatively, export `DOCKER_CONTEXT` set
-to a local socket-based context, which takes precedence over `DOCKER_HOST`. Unsetting only affects the
-current shell: if `DOCKER_HOST` comes from your profile or user environment, remove it there too.
-Create a private Postgres lane in this worktree following the
-[runbook](../../runbook.md). The benchmark verifies the Docker transport, usable container,
-worktree owner label, and Postgres loopback endpoint before privileged test setup.
+Use a local Docker Unix socket or Windows named pipe for both lane creation and the benchmark. If
+`DOCKER_HOST` is exported with a TCP or SSH endpoint, unset it first (`unset DOCKER_HOST`, or
+`Remove-Item Env:DOCKER_HOST` in PowerShell): while it is set and `DOCKER_CONTEXT` is not, `docker
+context use` only changes the saved context and the override stays in effect. Then select a local
+socket-based context before running either command. An exported `DOCKER_CONTEXT` also wins over
+`docker context use`: if it names a remote context, unset it the same way (`unset DOCKER_CONTEXT` or
+`Remove-Item Env:DOCKER_CONTEXT`) before selecting a saved context. Alternatively, export
+`DOCKER_CONTEXT` set to a local socket-based context, which takes precedence over `DOCKER_HOST`.
+Unsetting only affects the current shell: if either variable comes from your profile or user
+environment, remove it there too. Create a private Postgres lane in this worktree following the
+[runbook](../../runbook.md). The benchmark verifies the Docker transport, usable container, worktree
+owner label, and Postgres loopback endpoint before privileged test setup.
 From the repository root:
 
 ```sh
