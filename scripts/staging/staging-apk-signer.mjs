@@ -542,14 +542,11 @@ export function diagnosticLines(output) {
 function diagnosticLinesFrom(lines) {
   const kept = lines.length > 0 && lines[lines.length - 1] === '' ? lines.slice(0, -1) : lines;
   // القص قبل التعقيم: السطر الطويل ما بيتعقّمش كله، وكل سطر معروض حده 200 محرف خام.
-  const shown = kept
-    .slice(0, MAX_DIAGNOSTIC_LINES)
-    .map((line) =>
-      neutralizeControlChars(line.slice(0, MAX_LINE_LENGTH)).replace(
-        /::|##\[/g,
-        (marker) => `\\x${marker.charCodeAt(0).toString(16)}${marker.slice(1)}`,
-      ),
-    );
+  const shown = kept.slice(0, MAX_DIAGNOSTIC_LINES).map((line) =>
+    neutralizeControlChars(line.slice(0, MAX_LINE_LENGTH))
+      .replace(/::|##\[/g, (marker) => `\\x${marker.charCodeAt(0).toString(16)}${marker.slice(1)}`)
+      .slice(0, MAX_LINE_LENGTH),
+  );
   if (kept.length > MAX_DIAGNOSTIC_LINES) {
     shown.push(
       `... ${kept.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
