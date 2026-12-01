@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  assertNoLiveBackfill,
+  awaitNoLiveBackfill,
   deferred,
   drainBackfill,
   SETTLE_AFTER_STOP_MS,
+  STOP_TIMEOUT_MS,
+  trackBackfill,
   WAIT_TIMEOUT_MS,
 } from './employee-numbers.waits.ts';
 
@@ -42,6 +44,19 @@ describe('drainBackfill', () => {
     await drained;
     expect(done).toBe(true);
   });
+});
+
+/** المهلة الكاملة: انتظار أول + إيقاف + انتظار بعد الإيقاف. */
+const FULL_DRAIN_MS = WAIT_TIMEOUT_MS + STOP_TIMEOUT_MS + SETTLE_AFTER_STOP_MS;
+
+describe('drainBackfill after stop', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it('بيرمي لو الـ backfill لسه شغّال بعد stop، حتى لو stop رمى من غير وعد', async () => {
     const pending = deferred<undefined>();
@@ -53,11 +68,11 @@ describe('drainBackfill', () => {
     const assertion = expect(drained).rejects.toThrow(
       'timed out: the backfill to settle after stop',
     );
-    await vi.advanceTimersByTimeAsync(2 * WAIT_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(FULL_DRAIN_MS);
     await assertion;
 
     expect(stop).toHaveBeenCalledTimes(1);
-    expect(() => assertNoLiveBackfill()).toThrow('fixture unsafe');
+    pending.resolve(undefined);
   });
 
   it('مهلة stop نفسه محدودة: stop المعلّق ما بيعلّقش التنظيف', async () => {
@@ -68,9 +83,75 @@ describe('drainBackfill', () => {
     const assertion = expect(drained).rejects.toThrow(
       'timed out: the backfill to settle after stop',
     );
-    await vi.advanceTimersByTimeAsync(3 * WAIT_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(FULL_DRAIN_MS);
     await assertion;
 
     expect(stop).toHaveBeenCalledTimes(1);
+    pending.resolve(undefined);
+  });
+
+  it('بيرفض عند الحدّ الكامل لما stop ما بيرجعش (#1445)', async () => {
+    // stop معلّق، فالحدّ لازم يشمل المهلات التلاتة — مش المهلة الافتراضية بس.
+    const pending = deferred<undefined>();
+    const stop = vi.fn(() => new Promise<void>(() => undefined));
+
+    let rejected = false;
+    const drained = drainBackfill(pending.promise, stop).catch(() => {
+      rejected = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(FULL_DRAIN_MS - 1);
+    expect(rejected).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await drained;
+    expect(rejected).toBe(true);
+    pending.resolve(undefined);
+  });
+});
+
+describe('awaitNoLiveBackfill', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('بيرجع فوراً لما مفيش backfills متسجّلة', async () => {
+    await awaitNoLiveBackfill();
+  });
+
+  it('بيرجع لما backfill متتبَّع يستقر جوّه SETTLE_AFTER_STOP_MS', async () => {
+    const pending = deferred<undefined>();
+    trackBackfill(pending.promise);
+
+    let done = false;
+    const waiting = awaitNoLiveBackfill().then(() => (done = true));
+
+    await vi.advanceTimersByTimeAsync(SETTLE_AFTER_STOP_MS - 1);
+    expect(done).toBe(false);
+
+    pending.resolve(undefined);
+    await waiting;
+    expect(done).toBe(true);
+  });
+
+  it('بيرمي fixture unsafe بعد المهلة، وبعد ما الـ backfill يستقر متأخر الانتظار الجديد بينجح', async () => {
+    const pending = deferred<undefined>();
+    trackBackfill(pending.promise);
+
+    const blocked = awaitNoLiveBackfill();
+    const assertion = expect(blocked).rejects.toThrow(
+      'fixture unsafe: an earlier backfill is still running',
+    );
+    await vi.advanceTimersByTimeAsync(SETTLE_AFTER_STOP_MS);
+    await assertion;
+
+    // الاستقرار المتأخر يشيل القفل، فإعادة الضبط اللي بعدها ما تتسدّش للأبد.
+    pending.resolve(undefined);
+    await Promise.resolve();
+    await awaitNoLiveBackfill();
   });
 });

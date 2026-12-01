@@ -217,7 +217,7 @@ async function runAgainstResolvingWriter(
   } finally {
     gate.release();
     try {
-      await drainBackfill(settled, () => terminateAppBackends(owner));
+      await drainBackfill(settled, () => terminateAppBackends(testDb.ownerUrl));
     } finally {
       await closeWithTimeout(pool, 'the writers');
       await closeWithTimeout(locker, 'the locker');
