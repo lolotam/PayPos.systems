@@ -60,14 +60,15 @@ const MAX_RECORDS = 5000;
 //     بنفس الشكل، بس مفيش مخرجات متصادَّدة عليها في الفيكسير، فبتفضل مسموحة.
 //   - شهادة source stamp: `Source Stamp Signer:` (وبالنقطتين وبدونها) — دي شهادة
 //     Google مش توقيع التطبيق، فحقلاتها بتتقفل من غير ما تتحسب بصمة توقيع.
-const LEGACY_SIGNER_LABEL_SOURCES = [
-  'Signer #[0-9]+',
-  'Signer \\(minSdkVersion=[0-9]+(?:, maxSdkVersion=[0-9]+)?\\)',
-];
+// نطاق الـSDK اللي أدوات البناء بتطبعه جوّه اسم موقّع v3 (ثوابت `ApkSignerTool` في Build Tools
+// 35 و37): `(minSdkVersion=N[ (dev release=true)][, maxSdkVersion=N])`.
+const SDK_RANGE =
+  '\\(minSdkVersion=[0-9]+(?: \\(dev release=true\\))?(?:, maxSdkVersion=[0-9]+)?\\)';
+const LEGACY_SIGNER_LABEL_SOURCES = ['Signer #[0-9]+', `Signer ${SDK_RANGE}`];
 const SCHEME_SIGNER_LABEL_SOURCES = [
   'V[12] Signer:',
-  'V3(?:[.][01])? Signer:',
-  'V3[.]2 Hybrid (?:Classical|PQC) Signer:',
+  `V3(?:[.][01])? Signer:(?: ${SDK_RANGE})?`,
+  `V3[.]2 Hybrid (?:Classical|PQC) Signer:(?: ${SDK_RANGE})?`,
 ];
 const SOURCE_STAMP_LABEL_SOURCE = 'Source Stamp Signer:?';
 const LABEL_SOURCE = `(?:${[
@@ -121,10 +122,10 @@ const DOCUMENTED_ROWS = [
   { kind: 'ancillary', source: digestFieldSource(PUBLIC_KEY_SUBJECT, 'SHA-1', SHA_1_VALUE) },
   { kind: 'ancillary', source: digestFieldSource(PUBLIC_KEY_SUBJECT, 'MD5', MD5_VALUE) },
   { kind: 'dn', source: `certificate${TOKEN_SEPARATOR}DN:${HORIZONTAL}*([^\\n]*)` },
-  { kind: 'ancillary', source: `key${TOKEN_SEPARATOR}algorithm:${HORIZONTAL}*([A-Za-z0-9-]+)` },
+  { kind: 'ancillary', source: `key${TOKEN_SEPARATOR}algorithm:${HORIZONTAL}*([A-Za-z0-9._-]+)` },
   {
     kind: 'ancillary',
-    source: `key${TOKEN_SEPARATOR}size${TOKEN_SEPARATOR}\\(bits\\):${HORIZONTAL}*([0-9]+)`,
+    source: `key${TOKEN_SEPARATOR}size${TOKEN_SEPARATOR}\\(bits\\):${HORIZONTAL}*(-?[0-9]+)`,
   },
 ].map((row) => ({
   ...row,
@@ -134,13 +135,14 @@ const DOCUMENTED_ROWS = [
   ),
 }));
 
-// سجلات الخلاصة والعدّاد والتحذير. التحذير نصه حر بعد `WARNING:`.
+// سجلات الخلاصة والعدّاد والتحذير. التحذير والمعلومة نصهم حر، وتوقيت source stamp رقم.
 const SUMMARY_RECORDS = [
   /^[ \t]*Verifies[ \t]*$/,
   /^[ \t]*Verified using v[0-9]+(?:[.][0-9]+)? scheme \([^()]*\): (?:true|false)[ \t]*$/,
   /^[ \t]*Verified for SourceStamp: (?:true|false)[ \t]*$/,
+  /^[ \t]*Source Stamp Timestamp: [0-9]+[ \t]*$/,
 ];
-const WARNING_RECORD = /^[ \t]*WARNING: /;
+const FREE_TEXT_RECORD = /^[ \t]*(?:WARNING|INFO): /;
 const BLANK_RECORD = /^[ \t]*$/;
 
 // سطر العدّاد: `Number of signers: 1` بس، واسمه بيقبل أي مسافة أفقية بين كلماته
@@ -169,7 +171,7 @@ const PUBLIC_KEY_GAP = new RegExp(`^${ANY_WHITESPACE}+$`);
 
 // أسماء خوارزميات الهاش المعروفة (بعد تجريد الفواصل والمسافات): `SHA-256` و`SHA 256`
 // و`BLAKE2b` و`MD5`. الاسم العادي اللي فيه رقم (`Tier 2`, `Level2`) مش خوارزمية، فبيفضل نص
-// عادي. الحد الأقصى لكلمات الاسم بيخلي المسح مرور واحد من غير إعادة مسح.
+// عادي. الاسم بيتقارن بآخر 1 لـ3 كلمات قبل `digest`.
 const HASH_ALGORITHM =
   /^(?:sha[0-9]*|md[2-6]|blake[0-9a-z]*|ripemd[0-9]*|whirlpool|sm3|keccak[0-9]*|shake[0-9]*|tiger|gost[0-9a-z]*)$/i;
 const MAX_ALGORITHM_WORDS = 3;
@@ -235,20 +237,36 @@ function parseDnValues(text) {
 }
 
 /**
+ * هل آخر كلمات النافذة (1 لـ3) بتكوّن اسم خوارزمية هاش معروف؟
+ *
+ * @param {string[]} words آخر كلمات الحقل بعد الموضوع، من غير فواصل
+ * @returns {boolean} هل فيه اسم هاش معروف في آخر النافذة
+ */
+function endsWithHashName(words) {
+  let name = '';
+  for (let index = words.length - 1; index >= 0; index -= 1) {
+    name = words[index] + name;
+    if (HASH_ALGORITHM.test(name)) return true;
+  }
+  return false;
+}
+
+/**
  * هل جوّه قيمة حقل الـDN ده فيه حقل بصمة مدسوس؟
  *
- * التسلسل المدسوس: موضوع (`certificate` أو `public key`) + اسم خوارزمية هاش معروف
- * (كلمة لـ3 كلمات) + كلمة `digest`. الاسم العادي (`Tier 2`, `Services`) مش خوارزمية،
- * فالنص العادي بيمرّ. المسح خطّي: كلمة بكلمة، ونافذة الاسم محدودة بـ`MAX_ALGORITHM_WORDS`،
- * وكلمة `digest` بتقفل النافذة فالتكرار ما بيعيدش مسح اللي قبله.
+ * التسلسل المدسوس: موضوع (`certificate` أو `public key`) في أي مكان قبل، وبعده اسم
+ * خوارزمية هاش معروف (1 لـ3 كلمات) مباشرة قبل كلمة `digest`. الاسم العادي (`Tier 2`,
+ * `Services`) مش خوارزمية، فالنص العادي بيمرّ. المسح خطّي: كلمة بكلمة، والنافذة محدودة
+ * بـ`MAX_ALGORITHM_WORDS` وبتتحسب مرة عند كل كلمة جديدة، فتكرار `digest` ما بيعيدش مسح
+ * اللي قبله.
  *
  * @param {string} value قيمة حقل واحد من حقول الـDN
  * @returns {boolean} هل فيه حقل بصمة مدسوس
  */
 function hasInjectedDigestField(value) {
-  let subjectOpen = false;
-  let algorithm = '';
-  let algorithmWords = 0;
+  let subjectSeen = false;
+  let words = [];
+  let hashNamed = false;
   let previousLower = '';
   let previousEnd = 0;
   for (const match of value.matchAll(DN_WORD)) {
@@ -257,19 +275,18 @@ function hasInjectedDigestField(value) {
     const gap = value.slice(previousEnd, match.index);
     previousEnd = match.index + word.length;
     if (lower === DIGEST_WORD) {
-      if (subjectOpen && algorithmWords > 0 && HASH_ALGORITHM.test(algorithm)) return true;
-      subjectOpen = false;
+      if (subjectSeen && hashNamed) return true;
     } else if (
       lower === CERTIFICATE_SUBJECT ||
       (lower === KEY_WORD && previousLower === PUBLIC_WORD && PUBLIC_KEY_GAP.test(gap))
     ) {
-      subjectOpen = true;
-      algorithm = '';
-      algorithmWords = 0;
-    } else if (subjectOpen) {
-      algorithm += word.replace(/[^A-Za-z0-9]/g, '');
-      algorithmWords += 1;
-      if (algorithmWords > MAX_ALGORITHM_WORDS) subjectOpen = false;
+      subjectSeen = true;
+      words = [];
+      hashNamed = false;
+    } else if (subjectSeen) {
+      words.push(word.replace(/[^A-Za-z0-9]/g, ''));
+      if (words.length > MAX_ALGORITHM_WORDS) words.shift();
+      hashNamed = endsWithHashName(words);
     }
     previousLower = lower;
   }
@@ -323,7 +340,7 @@ function classifyRecord(line) {
   if (SUMMARY_RECORDS.some((pattern) => pattern.test(line))) return { kind: 'summary' };
   const declared = DECLARED_SIGNER_COUNT.exec(line);
   if (declared) return { kind: 'count', value: declared[1] };
-  if (WARNING_RECORD.test(line)) return { kind: 'warning' };
+  if (FREE_TEXT_RECORD.test(line)) return { kind: 'warning' };
   const row = classifySignerRow(line);
   if (row.kind !== 'unknown') return row;
   return { kind: SIGNER_COUNT_ROW.test(line) ? 'badCount' : 'unknown' };

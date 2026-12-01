@@ -790,16 +790,19 @@ test('repeated digest tokens are judged correctly and in linear time', () => {
   assert.equal(checkApkSigner(wrapped(prose), KEY).code, 0);
   assert.match(checkApkSigner(wrapped(injected), KEY).message, /unparsable/);
 
-  const line = `V2 Signer: certificate DN: ${'CN=certificate x digest, '.repeat(120)}C=KW\n`;
-  const baseline = line.repeat(200);
-  const large = line.repeat(4000);
+  // الزيادة جوّه قيمة DN واحدة (٦٠ ثم ٥٤٠ كلمة `digest`، تحت حد طول السجل)، مش في عدد السطور:
+  // الارتداد التربيعي في مسح الحقل بيبان هنا بس.
+  const recordsOf = (tokens) =>
+    `V2 Signer: certificate DN: CN=certificate ${'digest '.repeat(tokens)}\n`.repeat(3000);
+  const baseline = recordsOf(60);
+  const large = recordsOf(540);
   const baselineTimes = [];
   const largeTimes = [];
   for (let round = 0; round < PERF_ROUNDS; round += 1) {
     baselineTimes.push(measureCheck(baseline).elapsedMs);
     largeTimes.push(measureCheck(large).elapsedMs);
   }
-  const allowedMs = median(baselineTimes) * (4000 / 200) * 2 + 50;
+  const allowedMs = median(baselineTimes) * (540 / 60) * 2 + 20;
   assert.ok(
     median(largeTimes) <= allowedMs,
     `repeated digest tokens took ${median(largeTimes).toFixed(1)}ms against ${median(baselineTimes).toFixed(1)}ms (allowed ${allowedMs.toFixed(1)}ms)`,
@@ -817,6 +820,49 @@ test('more records than the limit are refused', () => {
   const result = checkApkSigner(out, KEY);
   assert.equal(result.code, 1);
   assert.match(result.message, /unparsable/);
+});
+
+// كلمة حشو بين الموضوع واسم الهاش ما بتخبّيش الحقل المدسوس: الاسم بيتقارن بآخر 1 لـ3
+// كلمات قبل `digest`، وأي مسافة بين الموضوع والاسم مسموحة.
+test('filler words before the hash name do not hide an injected digest field', () => {
+  const fields = [
+    'CN=x certificate of SHA-256 digest: y',
+    'CN=certificate a b c d SHA-256 digest',
+    'CN=certificate SHA 256 digest',
+    'CN=public key of the MD5 digest: y',
+  ];
+  for (const field of fields) {
+    const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 1, field);
+    assert.match(result.message, /unparsable/, field);
+  }
+});
+
+// سجلات من ثوابت `ApkSignerTool` في Build Tools 35 و37 (قراءة ثوابت الكلاس من غير تشغيل):
+// نطاق الـSDK مع `dev release`، تسمية v3 مع النطاق، توقيت source stamp، سطر INFO، وحجم مفتاح
+// وخوارزمية بشكل غير معتاد. دي مش مخرجات متصادّة، فدليلها الثوابت بس.
+test('records taken from the Build Tools 35 and 37 class constants are recognised', () => {
+  const rows = [
+    `Signer (minSdkVersion=24 (dev release=true), maxSdkVersion=2147483647) certificate SHA-256 digest: ${KEY}`,
+    `V3.0 Signer: (minSdkVersion=24, maxSdkVersion=2147483647) certificate SHA-256 digest: ${KEY}`,
+    `V3.1 Signer: (minSdkVersion=33 (dev release=true), maxSdkVersion=2147483647) certificate SHA-256 digest: ${KEY}`,
+    `V3.2 Hybrid PQC Signer: (minSdkVersion=37) certificate SHA-256 digest: ${KEY}`,
+  ];
+  const extras = [
+    'Source Stamp Timestamp: 1700000000',
+    'INFO: SourceStamp: stamp certificate was found',
+    'V2 Signer: key algorithm: 1.2.840.113549.1.1.10',
+    'V2 Signer: key size (bits): -1',
+  ];
+  for (const row of rows) {
+    const out = `${V2_ONLY_SUMMARY}${extras.join('\n')}\n${row}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 0, row);
+    assert.equal(result.apkDigest, KEY, row);
+  }
+  const unsupported = `${V2_ONLY_SUMMARY}V3.0 Signer: (minSdkVersion=x) certificate SHA-256 digest: ${KEY}\n`;
+  assert.match(checkApkSigner(unsupported, KEY).message, /unparsable/);
 });
 
 test('digest normalisation and parsing helpers', () => {
