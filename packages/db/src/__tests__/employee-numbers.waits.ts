@@ -3,6 +3,10 @@ import type postgres from 'postgres';
 /** مهلة كل انتظار هنا: الانتظار غير المحدود يسيب جلسة معلّقة أو معاملة مفتوحة. */
 export const WAIT_TIMEOUT_MS = 5_000;
 
+/** مهلتا التصريف بعد الإيقاف أقصر، عشان مهلة الـ backfill + التصريف كله يخلص قبل testTimeout (20 ثانية). */
+export const STOP_TIMEOUT_MS = 2_000;
+export const SETTLE_AFTER_STOP_MS = 3_000;
+
 export function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: unknown) => void;
   const promise = new Promise<T>((yes, no) => {
@@ -16,13 +20,18 @@ export function deferred<T>() {
  * ينتظر وعداً بمهلة صريحة: الانتظار غير المحدود يسيب الاختبار معلّقاً على قفل.
  * @param promise الوعد المرجوّ
  * @param what اسم ما ينتظره الاختبار، للرسالة
+ * @param ms المهلة بالمللي ثانية
  * @returns نتيجة الوعد
  */
-export async function within<T>(promise: Promise<T>, what: string): Promise<T> {
+export async function within<T>(
+  promise: Promise<T>,
+  what: string,
+  ms = WAIT_TIMEOUT_MS,
+): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
     const expired = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`timed out: ${what}`)), WAIT_TIMEOUT_MS);
+      timer = setTimeout(() => reject(new Error(`timed out: ${what}`)), ms);
     });
     return await Promise.race([promise, expired]);
   } finally {
@@ -46,8 +55,10 @@ export async function drainBackfill(
     .catch(() => false);
   if (drained) return;
   console.warn('employee-number test backfill is still running after cleanup');
-  await within(Promise.resolve().then(stop), 'the backfill stop').catch(() => undefined);
-  await within(settled, 'the backfill to settle after stop');
+  await within(Promise.resolve().then(stop), 'the backfill stop', STOP_TIMEOUT_MS).catch(
+    () => undefined,
+  );
+  await within(settled, 'the backfill to settle after stop', SETTLE_AFTER_STOP_MS);
 }
 
 /**

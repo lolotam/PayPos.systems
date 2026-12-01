@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { deferred, drainBackfill, WAIT_TIMEOUT_MS } from './employee-numbers.waits.ts';
+import {
+  deferred,
+  drainBackfill,
+  SETTLE_AFTER_STOP_MS,
+  WAIT_TIMEOUT_MS,
+} from './employee-numbers.waits.ts';
 
 describe('drainBackfill', () => {
   beforeEach(() => {
@@ -29,7 +34,7 @@ describe('drainBackfill', () => {
     expect(stop).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(stop).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(WAIT_TIMEOUT_MS / 2);
+    await vi.advanceTimersByTimeAsync(SETTLE_AFTER_STOP_MS - 1);
     expect(done).toBe(false);
 
     pending.resolve(undefined);
