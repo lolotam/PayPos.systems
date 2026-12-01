@@ -632,9 +632,196 @@ test('a malformed signer count beside a valid count is refused', () => {
   }
 });
 
+// #1431: لغة المخرجات المدعومة. كل سطر مش فاضي سجل موثّق أو سجل تالف، مفيش سطر "مش
+// شبه بصمة" بيتجاهل.
+test('an unknown record is refused even beside the approved digest', () => {
+  const records = [
+    'Surprise: something new',
+    'Signer #1 certificate fingerprint: abc',
+    'V2 Signer: certificate DN CN=x',
+    'Number of signers',
+    'ERROR: DOES NOT VERIFY',
+    '\u000bVerifies',
+  ];
+  for (const record of records) {
+    const out = `${V2_ONLY_SUMMARY}${record}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 1, record);
+    assert.match(result.message, /unparsable|single signer/, record);
+  }
+});
+
+test('the verifier summary records and warnings are recognised', () => {
+  const out = `${REAL_BUILD_TOOLS_37_OUTPUT}\r\nWARNING: Number of signers: 7 certificate SHA-256 digest: ${OTHER}\r\n\r\n`;
+  const result = checkApkSigner(out, REAL_BUILD_TOOLS_37_DIGEST);
+  assert.equal(result.code, 0);
+});
+
+test('a summary record with a wrong shape is an unknown record', () => {
+  const records = [
+    'Verified using v2 scheme (APK Signature Scheme v2): maybe',
+    'Verified for SourceStamp: yes',
+    'Verifies fine',
+  ];
+  for (const record of records) {
+    const out = `${V2_ONLY_SUMMARY}${record}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    assert.match(checkApkSigner(out, KEY).message, /unparsable/, record);
+  }
+});
+
+// عدّاد الموقّعين اللي نقطتيه ناقصة أو مبدّلة مرفوض: مش بيختفي ويسيب عدّاد تاني يعدّي.
+test('a signer count with a missing or replaced colon is refused', () => {
+  const counts = [
+    'Number of signers 2',
+    'Number of signers= 2',
+    'Number of signers; 2',
+    'Number of signers - 2',
+    'Number of signers 1',
+    'Number of signers. 1',
+  ];
+  for (const count of counts) {
+    for (const prefix of ['Number of signers: 1\n', '']) {
+      const out = `${V2_ONLY_SUMMARY.replace('Number of signers: 1\n', '')}${prefix}${count}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+      const result = checkApkSigner(out, KEY);
+      assert.equal(result.code, 1, count);
+      assert.match(result.message, /did not report a single signer/, count);
+    }
+  }
+});
+
+// اسم هاش بحروف بس (من غير رقم) جوّه الـDN كان بيعدّي كنص عادي. دلوقتي أي اسم هاش
+// معروف قبل `digest` جوّه نفس الحقل بيرفض، والاسم العادي اللي فيه رقم بيفضل مقبول.
+test('an alphabetic digest algorithm inside a DN is refused', () => {
+  const fields = [
+    `CN=x certificate BLAKE digest: ${OTHER}`,
+    'CN=x certificate BLAKE2b digest',
+    'CN=x certificate\u000bBLAKE\u000bdigest=',
+    'CN=x public key RIPEMD digest: y',
+    'CN=x certificate Whirlpool digest',
+    'CN=x certificate SM3 digest',
+  ];
+  for (const label of ['Signer #1', 'V2 Signer:', 'Source Stamp Signer:']) {
+    for (const field of fields) {
+      const out = `${V2_ONLY_SUMMARY}${label} certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+      const result = checkApkSigner(out, KEY);
+      assert.equal(result.code, 1, `${label} ${field}`);
+      assert.match(result.message, /unparsable/, `${label} ${field}`);
+    }
+  }
+});
+
+test('two signers are refused with a BLAKE-like name in the other DN or a declared count of two', () => {
+  const numbered = [
+    'Number of signers: 2',
+    `Signer #1 certificate DN: CN=a`,
+    `Signer #1 certificate SHA-256 digest: ${KEY}`,
+    `Signer #2 certificate DN: CN=b certificate BLAKE digest: ${KEY}`,
+    `Signer #2 certificate SHA-256 digest: ${OTHER}`,
+  ].join('\n');
+  const scheme = [
+    V2_ONLY_SUMMARY.replace('signers: 1', 'signers: 2').trimEnd(),
+    `V2 Signer: certificate SHA-256 digest: ${KEY}`,
+    `V3.1 Signer: certificate DN: CN=b certificate BLAKE digest: ${KEY}`,
+    `V3.1 Signer: certificate SHA-256 digest: ${OTHER}`,
+  ].join('\n');
+  for (const output of [numbered, scheme]) {
+    assert.equal(checkApkSigner(`${output}\n`, KEY).code, 1);
+    assert.equal(checkApkSigner(`${output}\n`, OTHER).code, 1);
+  }
+});
+
+// نص عادي فيه أرقام (`Tier 2`, `Level2`) مش اسم خوارزمية، والـAPK السليم ما يترفضش.
+test('ordinary numbered DN prose stays ancillary', () => {
+  const fields = [
+    'CN=Certificate Tier 2 Digest Services',
+    'CN=Certificate Level2 Digest',
+    'CN=Public Key Region 3 Digest Office',
+    'CN=Signer 2 Certificate 3 Digest',
+    'CN=Certificate Services Digest',
+    'O=Certificate 2 Digest: Operations',
+  ];
+  for (const label of ['Signer #1', 'V2 Signer:', 'Source Stamp Signer:']) {
+    for (const field of fields) {
+      const out = `${V2_ONLY_SUMMARY}${label} certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+      const result = checkApkSigner(out, KEY);
+      assert.equal(result.code, 0, `${label} ${field}`);
+      assert.equal(result.apkDigest, KEY, `${label} ${field}`);
+    }
+  }
+});
+
+// الـDN بيتفك لحقوله: قيمة مقتبسة فيها فاصلة وDN معقّد من مخرجات حقيقية بيعدّوا، والـDN
+// اللي مش `type=value` بيرفض.
+test('a structured DN is parsed and an unstructured one is refused', () => {
+  const accepted = [
+    'CN="Foo, Inc.", O=Example',
+    'CN=a\\, b+OU=c, C=KW',
+    'OID.2.5.4.5=#04033132 33, CN=x',
+    'CN=Ciaran Gultnieks, OU=Unknown, O=Unknown, L=Wetherby, ST=Unknown, C=UK',
+    '',
+  ];
+  const refused = [
+    'not a distinguished name',
+    'CN=a, , C=b',
+    'CN="open, C=b',
+    'CN=x\\',
+    '=x',
+    'CN=a, junk',
+  ];
+  for (const field of accepted) {
+    const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    assert.equal(checkApkSigner(out, KEY).code, 0, field);
+  }
+  for (const field of refused) {
+    const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    const result = checkApkSigner(out, KEY);
+    assert.equal(result.code, 1, field);
+    assert.match(result.message, /unparsable/, field);
+  }
+});
+
+// تكرار كلمة `digest` ما بيعيدش مسح اللي قبلها: السطر المتكرّر بيتحكم عليه صح، والزمن
+// بيتحكم عليه بالنسبة لنفس الشغل في نفس الجولة (PP-165): نسبة بس، من غير حد ثابت.
+test('repeated digest tokens are judged correctly and in linear time', () => {
+  const prose = `CN=certificate ${'digest '.repeat(500)}`.trimEnd();
+  const injected = `CN=certificate SHA256 ${'digest '.repeat(500)}`.trimEnd();
+  const wrapped = (field) =>
+    `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  assert.equal(checkApkSigner(wrapped(prose), KEY).code, 0);
+  assert.match(checkApkSigner(wrapped(injected), KEY).message, /unparsable/);
+
+  const line = `V2 Signer: certificate DN: ${'CN=certificate x digest, '.repeat(120)}C=KW\n`;
+  const baseline = line.repeat(200);
+  const large = line.repeat(4000);
+  const baselineTimes = [];
+  const largeTimes = [];
+  for (let round = 0; round < PERF_ROUNDS; round += 1) {
+    baselineTimes.push(measureCheck(baseline).elapsedMs);
+    largeTimes.push(measureCheck(large).elapsedMs);
+  }
+  const allowedMs = median(baselineTimes) * (4000 / 200) * 2 + 50;
+  assert.ok(
+    median(largeTimes) <= allowedMs,
+    `repeated digest tokens took ${median(largeTimes).toFixed(1)}ms against ${median(baselineTimes).toFixed(1)}ms (allowed ${allowedMs.toFixed(1)}ms)`,
+  );
+});
+
+test('a record longer than the limit is refused without being scanned', () => {
+  const longDn = `CN=${'a'.repeat(5000)}`;
+  const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${longDn}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  assert.match(checkApkSigner(out, KEY).message, /unparsable/);
+});
+
+test('more records than the limit are refused', () => {
+  const out = `${V2_ONLY_SUMMARY}${'WARNING: noise\n'.repeat(6000)}V2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  const result = checkApkSigner(out, KEY);
+  assert.equal(result.code, 1);
+  assert.match(result.message, /unparsable/);
+});
+
 test('digest normalisation and parsing helpers', () => {
   assert.equal(canonicalDigest(' ab:cd '), 'ABCD');
-  assert.deepEqual(parseSignerDigests(`x\nSigner #1 certificate SHA-256 digest: ${KEY}\n`), {
+  assert.deepEqual(parseSignerDigests(`\nSigner #1 certificate SHA-256 digest: ${KEY}\n`), {
     digests: [KEY],
     malformed: 0,
     requiresCount: false,
