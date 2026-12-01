@@ -20,9 +20,16 @@ const DECEMBER_SECOND = new Date('2026-12-02T09:00:00Z');
 
 export type StatementFixture = EstimateFixture;
 
-/** نشاط الاختبار بنفس بنود التقدير، وساعة العمولات على 2 ديسمبر عشان شهر نوفمبر يبقى منتهي. */
-export function statementFixture(): Promise<StatementFixture> {
-  return estimateFixture({ commissionsClock: { now: () => DECEMBER_SECOND } });
+/**
+ * نشاط الاختبار بنفس بنود التقدير، وساعة العمولات على 2 ديسمبر عشان شهر نوفمبر يبقى منتهي.
+ * تاريخ إنشاء النشاط مثبّت على نوفمبر 2026: إسقاط الراتب بيبدأ من شهر إنشاء النشاط، فلو كان التاريخ
+ * الحقيقي (شهر تشغيل الاختبار) كان الكشف بيقف في شهر تاني والاختبار بيقع مع أول تغيّر في التقويم.
+ */
+export async function statementFixture(): Promise<StatementFixture> {
+  const f = await estimateFixture({ commissionsClock: { now: () => DECEMBER_SECOND } });
+  await f.h.owner`UPDATE businesses SET created_at='2026-11-01T00:00:00.000Z'
+    WHERE company_id=${f.company} AND id=${f.business}`;
+  return f;
 }
 
 export const statementPath = (business: string, period: string, suffix = ''): string =>

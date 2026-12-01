@@ -35,9 +35,14 @@ type ChangeOptions = {
 
 type ScopeCode = 'general_manager' | 'business_manager' | 'branch_manager' | 'device';
 
-/** طبقة تغيير المنفّذين فوق editFixture؛ الممثّل الافتراضي هو مديرة الفرع مش الكاشير. */
-export async function performersFixture(): Promise<PerformersBundle> {
-  const base = await editFixture();
+/**
+ * طبقة تغيير المنفّذين فوق editFixture؛ الممثّل الافتراضي هو مديرة الفرع مش الكاشير.
+ * الخيارات بتوصل للـ harness زي ما هي، عشان الاختبار اللي يضرب مسار HTTP يثبّت ساعة الطلبات.
+ */
+export async function performersFixture(
+  options: Parameters<typeof editFixture>[0] = {},
+): Promise<PerformersBundle> {
+  const base = await editFixture(options);
   return {
     ...base,
     change: new ChangeLinePerformersUseCase(ordersLinePerformers(base.db), ids, base.clock),
