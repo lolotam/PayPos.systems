@@ -1,5 +1,3 @@
-import { DOCUMENT_XLSX_MIME_TYPE } from '@pospay/contracts';
-
 import type { Clock } from '../../../../shared/ports/clock.port.ts';
 import {
   statementExportFilename,
@@ -18,10 +16,9 @@ export interface CollectStatementExportInput extends StatementExportScopeIds {
   readonly renderId: string;
 }
 
-/** الملف المسلّم: بايتاته ونوعه واسمه. */
+/** الملف المسلّم: بايتاته واسمه؛ نوع الملف من حدود الـ HTTP. */
 export interface CollectStatementExportResult {
   readonly bytes: Uint8Array;
-  readonly mimeType: string;
   readonly filename: string;
 }
 
@@ -71,7 +68,6 @@ export class CollectStatementExportUseCase {
       await context.markCollected(row.id, this.clock.now());
       return {
         bytes,
-        mimeType: DOCUMENT_XLSX_MIME_TYPE,
         filename: statementExportFilename(row.period),
       };
     });

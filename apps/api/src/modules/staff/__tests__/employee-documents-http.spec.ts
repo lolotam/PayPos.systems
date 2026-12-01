@@ -35,7 +35,8 @@ const send = (method: 'GET' | 'POST', path: string, body?: object, key?: string)
 const body = (fileId: string) => ({
   type_code: 'civil_id',
   file_id: fileId,
-  expires_on: '2027-01-01',
+  // تاريخ بعيد عشان الحالة تفضل VALID مهما عدّت الأيام؛ 2027-01-01 دخل نافذة الثلاثين يوم في 2026-12-02
+  expires_on: '2099-01-01',
 });
 async function asBusinessManager() {
   await f.h.owner`UPDATE memberships SET role_id=${businessManager},role_owner_key='global',

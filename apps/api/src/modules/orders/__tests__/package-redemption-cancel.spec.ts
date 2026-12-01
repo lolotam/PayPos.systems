@@ -1,13 +1,17 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { runTips, tip, tipInput } from '../../../../test/session-tips.fixture.ts';
-import { ids, must } from './session.fixture.ts';
+import { AT, ids, must } from './session.fixture.ts';
 import { cancelInput, cancelQuiet, runCancel } from './line-cancel.helpers.ts';
 import { performersFixture, performersInput, runChange, type PerformersFixture } from './line-performers.helpers.ts';
 import { packageLine } from './package-redemption.fixture.ts';
 import { packageEvents, packageState, redeemedVisit } from './package-cancel.fixture.ts';
 
 let f: PerformersFixture;
-beforeAll(async () => { f = await performersFixture(); });
+beforeAll(async () => {
+  // ساعة الطلبات مثبّتة على ساعة الفيكستشر: نافذة «الشهر السابق» بتتقاس بساعة السيرفر، والزيارة هنا ليها
+  // تاريخ ثابت في أكتوبر 2026، فلو كانت ساعة النظام هي اللي بتتّقد كان المسار بيرفض 422 من أول ديسمبر.
+  f = await performersFixture({ ordersClock: { now: () => f?.clock.now() ?? AT } });
+});
 afterAll(async () => { await f?.close(); });
 
 it('RC-04 the inherited tip guard refuses before any package reversal', async () => {

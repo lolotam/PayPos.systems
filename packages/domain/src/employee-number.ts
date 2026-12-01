@@ -1,6 +1,25 @@
 /** أكبر رقم وظيفي مسموح (قرار المالك EN-Q8: رقم صحيح من 1 إلى 999999). */
 export const EMPLOYEE_NUMBER_MAX = 999999;
 
+/**
+ * يقرّر هل باقي في نطاق الأرقام الوظيفية رقم حر واحد على الأقل عند العدّاد أو بعده.
+ *
+ * القاعدة: السعة من العدّاد حتى آخر رقم مسموح هي `EMPLOYEE_NUMBER_MAX - العدّاد + 1`، و`occupiedDistinct`
+ * هو عدد الأرقام المختلفة المشغولة داخل النطاق من العدّاد فما فوق (الفهرس الفريد يمنع التكرار). الامتلاء
+ * يعني أن المشغول بلغ السعة أو زاد، والعدّاد 1000000 بعد آخر رقم مسموح يعني صفر سعة. الدالة قرار حسابي
+ * خالص: ما تولّدش أرقاماً، وما تقرأش صفوفاً، وما تعتمدش على ترتيب الأرقام المشغولة. أي إدخال غير صالح
+ * يُقابَل بـ «لا سعة» حتى يفشل المتصل إغلاقاً بدل ما يعلن توفراً وهمياً.
+ *
+ * @param counter أول رقم يُفحص (1..999999، أو 1000000 بعد آخر رقم مسموح)
+ * @param occupiedDistinct عدد الأرقام المختلفة المشغولة من العدّاد فما فوق
+ * @returns true إذا كان فيه رقم حر واحد على الأقل، وإلا false
+ */
+export function hasEmployeeNumberRangeCapacity(counter: number, occupiedDistinct: number): boolean {
+  if (!Number.isInteger(counter) || counter < 1) return false;
+  if (!Number.isInteger(occupiedDistinct) || occupiedDistinct < 0) return false;
+  return occupiedDistinct < Math.max(0, EMPLOYEE_NUMBER_MAX - counter + 1);
+}
+
 /** نتيجة تخصيص دفعة أرقام وظيفية في الذاكرة: الأرقام المسنَدة وقيمة العدّاد التالية. */
 export interface EmployeeNumberBatch {
   readonly numbers: readonly number[];

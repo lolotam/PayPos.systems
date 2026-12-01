@@ -6,6 +6,7 @@ import { createRedisRateLimiter } from '../../shared/adapters/redis-rate-limiter
 import { systemClock } from '../../shared/adapters/system-clock.ts';
 import type { Clock } from '../../shared/ports/clock.port.ts';
 import {
+  bindStatementExportTransport,
   createStatementExportTransactions,
   type StatementExportReaders,
 } from './persistence/statement-export-transactions.ts';
@@ -28,7 +29,11 @@ import { RequestStatementExportUseCase } from './use-cases/request-statement-exp
 export interface StatementExportBindings {
   readonly readers: StatementExportReaders;
   readonly documents: {
-    readonly transport: (redis: Redis) => StatementExportTransport;
+    /**
+     * النقل العام اللي بيربطه جذر التطبيق: الطابور ونبض الرندرر.
+     * نوع المستند وسياسته في الرندرر بيتضافوا في حدود التصدير (persistence).
+     */
+    readonly transport: (redis: Redis) => Omit<StatementExportTransport, 'kind' | 'needsRenderer'>;
     readonly store: (redis: Redis) => StatementExportDocumentStore;
     readonly status: (redis: Redis) => StatementExportStatusRead;
   };
@@ -56,7 +61,7 @@ export function commissionStatementExportProviders(
 ): Provider[] {
   if (database === undefined || redis === undefined) return unavailableProviders();
   const transactions = createStatementExportTransactions(database, ids, bindings.readers);
-  const transport = bindings.documents.transport(redis);
+  const transport = bindStatementExportTransport(bindings.documents.transport(redis));
   return [
     { provide: STATEMENT_EXPORT_TRANSPORT, useValue: transport },
     {

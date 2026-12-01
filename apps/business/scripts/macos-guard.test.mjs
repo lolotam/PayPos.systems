@@ -14,7 +14,6 @@ function config(overrides = {}) {
     mode: 'enforce',
     runnerOs: 'Linux',
     owner: OWNER,
-    run: '100/1',
     slots: 2,
     timeoutMinutes: 45,
     leaseMinutes: 120,
@@ -32,10 +31,11 @@ function slot(index, owner, offsetMinutes = 60, sha = `sha-${index}`) {
   return { slot: index, owner, leaseEnd: lease(offsetMinutes), sha };
 }
 
-function finishedJob({ runId = '1', runAttempt = '1', minutes = 10 }) {
+function finishedJob({ runId = '1', runAttempt = '1', minutes = 10, name = 'ios staging' }) {
   return {
     runId,
     runAttempt,
+    name,
     labels: ['macos-latest'],
     conclusion: 'success',
     startedAt: NOW - minutes * 60_000,
@@ -43,10 +43,11 @@ function finishedJob({ runId = '1', runAttempt = '1', minutes = 10 }) {
   };
 }
 
-function runningJob({ runId = '1', runAttempt = '1' }) {
+function runningJob({ runId = '1', runAttempt = '1', name = 'ios staging' }) {
   return {
     runId,
     runAttempt,
+    name,
     labels: ['macos-latest'],
     conclusion: null,
     startedAt: NOW - 60_000,
@@ -74,8 +75,14 @@ function createIo({ jobs = [], slots = new Map(), failures = {} } = {}) {
       calls.push(`readSlot:${index}`);
       if (failures.all || failures.read) throw new Error('the slot is unreadable');
       const current = slots.get(index);
-      if (current === undefined || current.released === true) return null;
-      return { slot: index, owner: current.owner, leaseEnd: current.leaseEnd, sha: current.sha };
+      if (current === undefined) return null;
+      return {
+        slot: index,
+        owner: current.owner ?? null,
+        leaseEnd: current.leaseEnd ?? null,
+        sha: current.sha,
+        released: current.released === true,
+      };
     },
     createCommit: async (payload, parentSha) => {
       calls.push(`createCommit:${parentSha ?? 'head'}`);
@@ -191,7 +198,7 @@ describe('the counting of the macOS minutes (rule 3)', () => {
     assert.equal(result.admitted, false);
   });
 
-  it('does not count the queued jobs of the current run against it', async () => {
+  it('does not count the queued job this admission is for', async () => {
     const io = createIo({ jobs: [runningJob({ runId: '100', runAttempt: '1' })] });
     const result = await createGuard({
       io,
@@ -199,6 +206,67 @@ describe('the counting of the macOS minutes (rule 3)', () => {
     }).admit();
     assert.equal(result.count, 0);
     assert.equal(result.admitted, true);
+  });
+
+  it('counts a queued job of the current run that is not an owner of this admission', async () => {
+    const io = createIo({
+      jobs: [runningJob({ runId: '100', runAttempt: '1', name: 'ios production' })],
+    });
+    const result = await createGuard({
+      io,
+      config: config({ slots: 1, timeoutMinutes: 45, allowanceMinutes: 90 }),
+    }).admit();
+    assert.equal(result.count, 45);
+  });
+
+  it('keeps the timeout of an unfinished job when a sibling reservation is live (#1395)', async () => {
+    // خانة staging سليمة وشغلانتها خلصت، وشغلانة production لسه شغالة من غير خانة: الأولى
+    // بدقايقها الفعلية والتانية بمهلتها، مش بتتشال لأنها من نفس المحاولة.
+    const io = createIo({
+      jobs: [
+        finishedJob({ runId: '7', minutes: 4 }),
+        runningJob({ runId: '7', name: 'ios production' }),
+      ],
+      slots: new Map([[1, slot(1, '7/1/ios/staging')]]),
+    });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.count, 4 + 45);
+  });
+
+  it('does not let a job with an unknown attempt reduce a live reservation (#1395)', async () => {
+    // المحاولة مش بتتخمّن من التشغيل: شغلانة من غير رقم محاولة ما بتطابقش الحجز، فالحجز
+    // بيفضل بمهلته والشغلانة بتتحسب بدقايقها (احتساب متحفّظ بيزيد ومش بينقص).
+    const unknown = { ...finishedJob({ runId: '7', minutes: 10 }), runAttempt: null };
+    const io = createIo({
+      jobs: [unknown],
+      slots: new Map([[1, slot(1, '7/1/ios/staging')]]),
+    });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.count, 45 + 10);
+  });
+
+  it('does not let a job of another attempt reduce a live reservation (#1395)', async () => {
+    const io = createIo({
+      jobs: [finishedJob({ runId: '7', runAttempt: '1', minutes: 10 })],
+      slots: new Map([[1, slot(1, '7/2/ios/staging')]]),
+    });
+    const result = await createGuard({ io, config: config() }).admit();
+    assert.equal(result.count, 45 + 10);
+  });
+
+  it('charges every candidate when two running jobs claim the same reservation (#1395)', async () => {
+    const io = createIo({
+      jobs: [
+        { ...runningJob({ runId: '7' }), jobId: 'a' },
+        { ...runningJob({ runId: '7' }), jobId: 'b' },
+      ],
+      slots: new Map([[1, slot(1, '7/1/ios/staging')]]),
+    });
+    const result = await createGuard({
+      io,
+      config: config({ slots: 2, allowanceMinutes: 1000 }),
+    }).admit();
+    assert.equal(result.count, 45 + 45 + 45);
   });
 
   it('counts the queued jobs of another run at their timeout', async () => {
@@ -244,9 +312,9 @@ describe('the slots (rule 2)', () => {
     assert.equal(slots.get(1).owner, OWNER);
   });
 
-  it('moves on when the reclaim loses the compare-and-swap', async () => {
-    const slots = new Map([[1, slot(1, '7/1/ios/staging', -5)]]);
-    const io = createIo({ slots, failures: { moved: true } });
+  it('moves on to the next slot when another owner holds a live lease', async () => {
+    const slots = new Map([[1, slot(1, '7/1/ios/staging', 60)]]);
+    const io = createIo({ slots });
     const result = await createGuard({ io, config: config() }).admit();
     assert.equal(result.admitted, true);
     assert.equal(result.slot, 2);
@@ -362,11 +430,11 @@ describe('the guard environment', () => {
     assert.equal(config.mode, 'public');
     assert.equal(config.runnerOs, 'Linux');
     assert.equal(config.owner, '100/2/ios/staging');
-    assert.equal(config.run, '100/2');
     assert.equal(config.slots, 2);
     assert.equal(config.timeoutMinutes, 45);
     assert.equal(config.leaseMinutes, 120);
     assert.equal(config.allowanceMinutes, 180);
+    assert.equal(config.historyDeadlineMs, 360_000);
   });
 
   it('never guesses the mode: anything but public is enforce', () => {
