@@ -29,6 +29,7 @@ import {
   settledBackfill,
   suspendEmployeeNumberContract,
   takeGate,
+  terminateBackend,
   type EmployeeNumbersHarness,
   waitForBlockedBackend,
   type StatementWatcher,
@@ -215,7 +216,7 @@ async function runAgainstResolvingWriter(
     return await within(settled, 'the backfill');
   } finally {
     gate.release();
-    await drainBackfill(settled);
+    await drainBackfill(settled, () => terminateBackend(owner, pid));
     await closeWithTimeout(pool, 'the writers');
     await closeWithTimeout(locker, 'the locker');
   }

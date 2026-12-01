@@ -16,6 +16,7 @@ import {
   runAgainstHeldLock,
   settledBackfill,
   takeGate,
+  terminateBackend,
   TransactionGate,
   waitForBlockedBackend,
   within,
@@ -134,7 +135,7 @@ export async function runAgainstBlockedWindow(
     return { counts: result.counts, blockedStatement };
   } finally {
     gate.release();
-    await drainBackfill(settled);
+    await drainBackfill(settled, () => terminateBackend(owner, pidRow));
     await closeWithTimeout(locker, 'the locker');
   }
 }

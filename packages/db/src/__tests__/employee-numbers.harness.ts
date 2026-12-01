@@ -19,7 +19,7 @@ const { A } = TENANT;
 export const EMPLOYEES_TABLE = 'employees';
 
 /** مهلة كل انتظار هنا: الانتظار غير المحدود يسيب جلسة معلّقة أو معاملة مفتوحة. */
-const WAIT_TIMEOUT_MS = 5_000;
+export const WAIT_TIMEOUT_MS = 5_000;
 
 /** صف موظف في fixture الاختبار: الاسم وتاريخ التعيين وخيارات الرقم. */
 export interface EmployeeSeed {
@@ -162,11 +162,19 @@ export async function within<T>(promise: Promise<T>, what: string): Promise<T> {
   }
 }
 
-/** يدي الترقيم مهلة للتصريف، وأي تجاوز يظهر في نتائج الاختبار من غير ما يغطي الخطأ الأصلي. */
-export async function drainBackfill(settled: Promise<unknown>): Promise<void> {
-  await within(settled, 'the backfill to settle').catch(() => {
+/** ???? backfill ????? ??? ??????: ?????? ???? ?????? ??? stop? ?? ????? settled? ?? ???? ?????. */
+export async function drainBackfill(settled: Promise<unknown>, stop: () => Promise<void>): Promise<void> {
+  try {
+    await within(settled, 'the backfill to settle');
+  } catch {
     console.warn('employee-number test backfill is still running after cleanup');
-  });
+    try { await stop(); } catch { /* stop failure must not mask the original test failure. */ }
+    await within(settled, 'the backfill to settle after stop').catch(() => undefined);
+  }
+}
+/** ???? ???? PostgreSQL ?????? backfill ??????? ???? ??????? ??????? ?postgres.js ???? ???? ????????. */
+export async function terminateBackend(owner: postgres.Sql, pid: number): Promise<void> {
+  await owner`SELECT pg_terminate_backend(${pid}::int)`;
 }
 
 /** معرّف الاتصال اللي ماسك القفل داخل معاملة الكاتب الحالية. */
@@ -360,7 +368,7 @@ export async function runAgainstHeldLock(
         await release();
       } finally {
         // الخطأ الأصلي (لو في) هو المهم: مهلة الانتظار هنا ما بتلغيش السبب.
-        await drainBackfill(settled);
+        await drainBackfill(settled, () => terminateBackend(owner, pidRow));
       }
     }
   } finally {
@@ -518,7 +526,7 @@ export async function runAgainstDisplacingWriter(
     return await within(settled, 'the backfill');
   } finally {
     gate.release();
-    await drainBackfill(settled);
+    await drainBackfill(settled, () => terminateBackend(owner, pidRow));
     await closeWithTimeout(locker, 'the locker');
   }
 }
