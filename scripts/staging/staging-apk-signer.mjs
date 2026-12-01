@@ -196,6 +196,7 @@ const PUBLIC_KEY_GAP = new RegExp(`^${ANY_WHITESPACE}+$`);
 // قبل `digest`.
 const HASH_ALGORITHM =
   /^(?:sha[0-9]+|md[2-6]|blake(?:2[bs]?|3)[0-9]*|ripemd[0-9]+|sm3|keccak[0-9]+|shake[0-9]+)$/i;
+const BARE_HASH_FIELD = /^(?:blake|gost|tiger|whirlpool|sha)$/i;
 const MAX_ALGORITHM_WORDS = 3;
 
 // نوع حقل الـDN: اسم مختصر (`CN`, `OU`) أو OID بالنقط (`OID.2.5.4.5` أو `2.5.4.5`).
@@ -223,7 +224,9 @@ export function canonicalDigest(value) {
  * @returns {string[]} سطور المخرجات
  */
 function splitLines(output) {
-  return output.split(LINE_BOUNDARY);
+  const lines = output.split(LINE_BOUNDARY);
+  if (lines.at(-1) === '') lines.pop();
+  return lines;
 }
 
 /**
@@ -366,6 +369,13 @@ function hasInjectedDigestField(value) {
     previousEnd = match.index + word.length;
     if (lower === DIGEST_WORD) {
       if (subjectSeen && hashNamed) return true;
+      if (
+        subjectSeen &&
+        BARE_HASH_FIELD.test(words.at(-1) ?? '') &&
+        /^[ \t]*[:=]/.test(value.slice(previousEnd))
+      ) {
+        return true;
+      }
     } else if (
       lower === CERTIFICATE_SUBJECT ||
       (lower === KEY_WORD && previousLower === PUBLIC_WORD && PUBLIC_KEY_GAP.test(gap))
@@ -480,10 +490,15 @@ function scanRecords(lines) {
 function collectSigner(scan, record) {
   const numbered = NUMBERED_SIGNER_LABEL.exec(record.label);
   if (numbered) scan.signerNumbers.add(numbered[1]);
+  if (
+    !numbered &&
+    !LEGACY_SIGNER_LABEL.test(record.label) &&
+    !SOURCE_STAMP_LABEL.test(record.label)
+  ) {
+    scan.requiresCount = true;
+  }
   if (record.kind !== 'evidence') return;
   scan.digests.push(canonicalDigest(record.value));
-  // أسماء المخططات الجديدة مش بترقّم التوقيعات، فتحتاج عدّاد معلن واحد صريح.
-  if (!LEGACY_SIGNER_LABEL.test(record.label)) scan.requiresCount = true;
 }
 
 /**
@@ -540,16 +555,15 @@ export function diagnosticLines(output) {
  * @returns {string[]} سطور التشخيص
  */
 function diagnosticLinesFrom(lines) {
-  const kept = lines.length > 0 && lines[lines.length - 1] === '' ? lines.slice(0, -1) : lines;
   // القص قبل التعقيم: السطر الطويل ما بيتعقّمش كله، وكل سطر معروض حده 200 محرف خام.
-  const shown = kept.slice(0, MAX_DIAGNOSTIC_LINES).map((line) =>
+  const shown = lines.slice(0, MAX_DIAGNOSTIC_LINES).map((line) =>
     neutralizeControlChars(line.slice(0, MAX_LINE_LENGTH))
       .replace(/::|##\[/g, (marker) => `\\x${marker.charCodeAt(0).toString(16)}${marker.slice(1)}`)
       .slice(0, MAX_LINE_LENGTH),
   );
-  if (kept.length > MAX_DIAGNOSTIC_LINES) {
+  if (lines.length > MAX_DIAGNOSTIC_LINES) {
     shown.push(
-      `... ${kept.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
+      `... ${lines.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
     );
   }
   return shown;

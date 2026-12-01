@@ -810,10 +810,13 @@ test('repeated digest tokens are judged correctly and in linear time', () => {
 
   // الزيادة جوّه قيمة DN واحدة (٦٠ ثم ٥٤٠ كلمة `digest`، تحت حد طول السجل)، مش في عدد السطور:
   // الارتداد التربيعي في مسح الحقل بيبان هنا بس.
-  const recordsOf = (tokens) =>
-    `V2 Signer: certificate DN: CN=certificate ${'digest '.repeat(tokens)}\n`.repeat(3000);
+  const recordsOf = (tokens) => {
+    const dnRow = `V2 Signer: certificate DN: CN=certificate ${'digest '.repeat(tokens)}\n`;
+    return `${V2_ONLY_SUMMARY}${dnRow.repeat(200)}V2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+  };
   const baseline = recordsOf(60);
   const large = recordsOf(540);
+  for (const report of [baseline, large]) assert.equal(checkApkSigner(report, KEY).code, 0);
   const baselineTimes = [];
   const largeTimes = [];
   for (let round = 0; round < PERF_ROUNDS; round += 1) {
@@ -1018,6 +1021,11 @@ test('an input over the size limit is refused before it is split', () => {
 });
 
 test('physical blank records beyond the limit are refused', () => {
+  const prefix = `Signer #1 certificate SHA-256 digest: ${KEY}\n`;
+  const atLimit = `${prefix}${'\n'.repeat(4998)} `;
+  for (const ending of ['', '\n', '\r\n']) {
+    assert.equal(checkApkSigner(atLimit + ending, KEY).code, 0);
+  }
   const blanks = '\n'.repeat(5000);
   const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate SHA-256 digest: ${KEY}\n${blanks}`;
   const result = checkApkSigner(out, KEY);
@@ -1079,6 +1087,9 @@ test('without a count an explicit Signer #1 is the only positive single-signer e
   assert.equal(checkApkSigner(second, KEY).code, 1);
   const withScheme = `${numbered}V2 Signer: certificate SHA-256 digest: ${KEY}\n`;
   assert.equal(checkApkSigner(withScheme, KEY).code, 1);
+  const withSchemeMetadata = `${numbered}V2 Signer: certificate DN: CN=Example\n`;
+  assert.equal(checkApkSigner(withSchemeMetadata, KEY).code, 1);
+  assert.equal(checkApkSigner(`Number of signers: 1\n${withSchemeMetadata}`, KEY).code, 0);
 });
 
 // الـDN المقتبس لازم يتقفل بالكامل، والتهريب لازم يكون صحيح: RFC 4514 (backslash + محرف
@@ -1118,9 +1129,11 @@ test('quoted DN values must close completely and escapes must be valid', () => {
 });
 
 test('an injected digest field inside a quoted DN value is still refused', () => {
-  const field = 'CN="x certificate SHA-256 digest: y", O=z';
-  const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
-  assert.match(checkApkSigner(out, KEY).message, /unparsable/);
+  for (const algorithm of ['SHA-256', 'Whirlpool', 'Tiger']) {
+    const field = `CN="x certificate ${algorithm} digest: y", O=z`;
+    const out = `${V2_ONLY_SUMMARY}V2 Signer: certificate DN: ${field}\nV2 Signer: certificate SHA-256 digest: ${KEY}\n`;
+    assert.match(checkApkSigner(out, KEY).message, /unparsable/, algorithm);
+  }
 });
 
 // التشخيص بيتقصّ قبل التعقيم: السطر الطويل ما بيتعقّمش كله، والحد على النص الخام.
