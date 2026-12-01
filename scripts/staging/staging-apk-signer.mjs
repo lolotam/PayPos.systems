@@ -1,25 +1,47 @@
 #!/usr/bin/env node
-// فحص شهادة توقيع الـAPK لنسخة `staging` من مخرجات `apksigner verify --print-certs` (#1398، O-6).
-// الفحص بيفرّق بين أربع حالات بدل رسالة واحدة: البصمة مش موجودة/مش مقروءة، أكتر من توقيع،
+// فحص شهادة توقيع الـAPK لنسخة `staging` من مخرجات `apksigner verify -v --print-certs` (#1398، #1431، O-6).
+// الفحص بيفرّق بين أربع حالات: البصمة مش موجودة/مش مقروءة، أكتر من توقيع، سجل مش معروف،
 // أو بصمة مختلفة عن بصمة المفتاح المعتمد. المساواة المطلوبة ما بتتخفّفش: أي حالة غير
 // المساواة التامة بتفشل. كل اللي بيتطبع هو مخرجات `apksigner` نفسها بعد إزالة محارف
 // التحكّم، ومفيش سر: apksigner بيطبع شهادات عامة وخلاصة تحقق بس.
 //
-// كل سطر بيحمل حقل بصمة لازم يبقى على شكل موثّق واحد بالظبط: اسم موقّع من قائمة السماح
-// (الشكل القديم `Signer #1`، وشكل أدوات البناء 37 `V2 Signer:`) وحقل واحد موثّق
-// (`certificate SHA-256 digest:`). أي سطر فيه حقل بصمة مش موثّق — أو فيه أكتر من حقل
-// بصمة — بيترفض (fail-closed) بدل ما يتجاهل، عشان مفيش سطر بصمة يفوت الفحص جنب سطر
-// صحيح. البصمة اللي بتتقارن هي SHA-256 لوحدها: SHA-1 وMD5 والـDN وبيانات المفتاح العام
-// وشهادة source stamp بيانات مرافقة بتتقفل من غير ما تتحسب توقيع التطبيق.
+// الشكل المدعوم (لغة واحدة، fail-closed): كل سطر مش فاضي لازم يطابق سجل واحد من السجلات
+// الموثّقة تحت بالظبط، وأي سجل تاني (حتى لو مفيهوش كلمة بصمة) بيتحسب تالف وبيرفض الفحص
+// بدل ما يتجاهل:
+//   - خلاصة التحقق: `Verifies` و`Verified using vN scheme (…): true|false` و
+//     `Verified for SourceStamp: true|false`.
+//   - عدّاد الموقّعين: `Number of signers: N`. أي سطر بيبدأ بـ`Number` ويذكر `signers` من
+//     غير الشكل ده (نقطتين ناقصة أو مبدّلة، فاصل غلط) عدّاد تالف: بيرفض.
+//   - تحذيرات: `WARNING: …`. نصها حر وبيتعامل معاه كنص خام: مبيقدّمش دليل أبداً.
+//   - سجل موقّع: اسم موقّع من قائمة السماح (الشكل القديم `Signer #1`، وأشكال أدوات
+//     البناء 37 `V2 Signer:` …) وبعده حقل واحد موثّق: بصمة (`certificate SHA-256 digest:`
+//     هي الدليل الوحيد؛ SHA-1 وMD5 وبصمات المفتاح العام بيانات مرافقة)، أو `certificate
+//     DN:`، أو خوارزمية المفتاح وحجمه. السطر لازم يطابق ده من أوله لآخره: أي حقل زيادة،
+//     فاصل غير موثّق، أو اسم خوارزمية مكتوب بشكل تاني بيخلي السطر مرفوض.
+//   - قيمة الـDN بتتفكّ لحقولها (`type=value` مفصولة بفاصلة أو `+` أو `;`، والمهرّب
+//     بـbackslash، والقيمة المقتبسة بعلامات تنصيص). DN مش مفكوك أو فيه حقل بصمة مدسوس
+//     (`certificate`/`public key` + اسم خوارزمية هاش معروف + `digest`) بيرفض. نص عادي زي
+//     `Certificate Tier 2 Digest Services` مش اسم خوارزمية، فبيفضل بيانات مرافقة.
 //
-// اسم الحقل الموثّق بيقبل أي مسافة أفقية بين كلماته (مسافة أو تاب)، واسم الخوارزمية
-// بيفضل بالشكل الموثّق بالظبط. قيمة الـDN نص حر: بتتقفل بس لو حملت حقل بصمة مدسوس —
-// شكله موضوع (شهادة أو مفتاح عام) واسم خوارزمية وكلمة `digest`، والتسلسل لازم يبقى
-// جوّه حقل واحد من حقول الـDN. الفاصل بعد `digest` مش شرط: النقطتان و`=` وغياب
-// الفاصل كلهم حقل مدسوس. الموضوع في حقل والفاصل في حقل تاني مش حقل مدسوس، عشان اسم
-// عادي زي `CN=Certificate Services, OU=Digest: Operations` ما يرفضش APK سليم. اسم سطر
-// العدّاد بيقبل كمان أي مسافة أفقية بين كلماته، وأي فاصل تاني (زي العمود الرأسي أو
-// مسافة قبل النقطتين) سطر تالف: بيتشخّص وبيرفض، ما بيختفيش من الفحص.
+// الشغل خطّي ومحدود: المدخل الأكبر من `MAX_INPUT_LENGTH` بيترفض قبل أي تقسيم (وقراءة الـCLI
+// من stdin بتتوقّف عند نفس الحد)، والسطر الأطول من `MAX_RECORD_LENGTH` أو الزيادة عن
+// `MAX_RECORDS` سجل (السطور الفاضية الفعلية بتتحسب كسجلات) تالف من غير ما يتمسح، ومسح
+// الـDN مرور واحد على القيمة.
+//
+// عدّاد الموقّعين: لازم `Number of signers: 1` مرة واحدة بالظبط (التكرار مرفوض حتى لو
+// متطابق)، أو من غير عدّاد لازم `Signer #1` صريح (مفيش تخمين من سطر من غير رقم).
+//
+// حدود الأدلة: شكل `V2 Signer:` اتشال من مخرجات حقيقية (Build Tools 37 على APK عام، الفيكسير
+// في الاختبار). أشكال V3.x المسموحة (`V3.0` و`V3.1` و`V3.2 Hybrid …`) منقولة من ثوابت
+// `ApkSignerTool` وما اتصادّتش على مخرجات حقيقية: غير متحقق منها، وبتفضل مسموحة بس بعدّاد
+// صريح. أسماء الحقول بتتطابق بحالة الحروف زي ما اتشافت (`certificate SHA-256 digest`).
+//
+// الـworkflow بيشترط نجاح `apksigner verify` (exit 0) قبل ما يستدعي `check` (خطوة
+// `Check the signed APK`)، فالسكربت ده بيفحص الشهادة والعدّاد بس، مش حكم التحقق نفسه.
+//
+// سطور بداية الـJVM في stderr (المدمج مع stdout) اللي بتتعرف بالاسم: `Picked up
+// JAVA_TOOL_OPTIONS:` و`_JAVA_OPTIONS` و`JDK_JAVA_OPTIONS` (بـ`NOTE: ` قدامها أو من
+// غيرها) و`OpenJDK …-Bit Server VM warning:` — دي بس، وبتتعامل كتحذير نصه حر، مش دليل.
 //
 //   check <KEYSTORE_SHA-256>  ← بيقرا مخرجات apksigner من stdin، ويطبع بصمة الـAPK (hex كبير
 //                               من غير نقطتين) على stdout لو طابقت، وإلا يفشل بتشخيص على stderr.
@@ -33,35 +55,22 @@ import { pathToFileURL } from 'node:url';
 // بيتخفى في التشخيص بدل ما يبقى حدّ سطر.
 const LINE_BOUNDARY = /\r\n|\n/;
 
-// كلمة `digest` هي اللي بتقول إن السطر ده فيه حقل بصمة. أي سطر على الشكل ده لازم
-// يبقى على الشكل الموثّق بالظبط؛ غير كده بيتحسب سطر تالف ويرفض الفحص كله (fail-closed).
-// التضييق على `certificate`/`public key` بيخلي تحذيرات `apksigner` العامة (زي تحذيرات
-// توقيع الـJAR) ماترفضش الفحص من غير سبب.
-//
-// `DIGEST_TEXT` بيكشف الكلمة في أي نص، و`DIGEST_WORD` بيقارن كلمة كاملة جوه الـDN.
-const DIGEST_WORD = 'digest';
-const DIGEST_TEXT = new RegExp(DIGEST_WORD, 'i');
-const CERTIFICATE_TEXT = /certificate/i;
-
 // المسافة الأفقية الوحيدة المقبولة في الفحص كله: مسافة أو تاب. نفس القاعدة في اسم
 // الموقّع، وبين كلمات اسم الحقل، وفي سطر العدّاد — فسطر فيه مسافة تانية (زي الـvertical tab)
 // بيرفض في كل الحالات بدل ما يعدّي في حالة ويتجاهل في التانية.
 const HORIZONTAL = '[ \\t]';
-
-// الفاصل بين كلمات اسم الحقل: مسافة أفقية واحدة أو أكتر (مسافة أو تاب). الأداة بتطبع
-// السطر بأفقيات مختلفة، فالسطر الموثّق بيقبل أي مسافة أفقية بين كلمات الحقل، واسم
-// الخوارزمية نفسه بيتقارن بالشكل الموثّق بالظبط.
 const TOKEN_SEPARATOR = `${HORIZONTAL}+`;
 
-// أي مسافة (أفقية أو عمودية) من غير سطر جديد. دي بتُستخدم في كشف السطر بس: السطر اللي
-// مسافته مش موثّقة لازم يتشخّص، ما يختفيش من الفحص.
+// أي مسافة (أفقية أو عمودية) من غير سطر جديد: بتُستخدم بس في فاصل `public key` جوّه الـDN.
 const ANY_WHITESPACE = '[^\\S\\n]';
 
-// كشف `public key` في السطر: أي مسافة بين الكلمتين مقبولة في الكشف، لأن السطر اللي
-// فاصله مش موثّق (زي العمود الرأسي) لازم يتشخّص كسطر بصمة ويرفض، ما يتجاهَلش ويفوت
-// الفحص جنب سطر صحيح. نفس القاعدة بتتستخدم في كشف الحقل المدسوس جوّه قيمة الـDN.
-const PUBLIC_KEY_SOURCE = `public${ANY_WHITESPACE}+key`;
-const PUBLIC_KEY_TEXT = new RegExp(PUBLIC_KEY_SOURCE, 'i');
+// حدود الشغل: apksigner الحقيقي بيطبع عشرات السطور، فأي سجل أطول أو أكتر من كده تالف.
+const MAX_RECORD_LENGTH = 4096;
+const MAX_RECORDS = 5000;
+// حد المدخل كله (حروف/بايت) قبل أي تقسيم: apksigner الحقيقي بيطبع كام كيلوبايت.
+const MAX_INPUT_LENGTH = 1024 * 1024;
+// الجزء اللي بيتعرض في التشخيص من مدخل أكبر من الحد.
+const DIAGNOSTIC_SOURCE_LIMIT = 64 * 1024;
 
 // أسماء الموقّعين الموثّقين بالظبط:
 //   - الشكل القديم: `Signer #1` و `Signer (minSdkVersion=…, maxSdkVersion=…)`.
@@ -72,14 +81,15 @@ const PUBLIC_KEY_TEXT = new RegExp(PUBLIC_KEY_SOURCE, 'i');
 //     بنفس الشكل، بس مفيش مخرجات متصادَّدة عليها في الفيكسير، فبتفضل مسموحة.
 //   - شهادة source stamp: `Source Stamp Signer:` (وبالنقطتين وبدونها) — دي شهادة
 //     Google مش توقيع التطبيق، فحقلاتها بتتقفل من غير ما تتحسب بصمة توقيع.
-const LEGACY_SIGNER_LABEL_SOURCES = [
-  'Signer #[0-9]+',
-  'Signer \\(minSdkVersion=[0-9]+(?:, maxSdkVersion=[0-9]+)?\\)',
-];
+// نطاق الـSDK اللي أدوات البناء بتطبعه جوّه اسم موقّع v3 (ثوابت `ApkSignerTool` في Build Tools
+// 35 و37): `(minSdkVersion=N[ (dev release=true)][, maxSdkVersion=N])`.
+const SDK_RANGE =
+  '\\(minSdkVersion=[0-9]+(?: \\(dev release=true\\))?(?:, maxSdkVersion=[0-9]+)?\\)';
+const LEGACY_SIGNER_LABEL_SOURCES = ['Signer #[0-9]+', `Signer ${SDK_RANGE}`];
 const SCHEME_SIGNER_LABEL_SOURCES = [
   'V[12] Signer:',
-  'V3(?:[.][01])? Signer:',
-  'V3[.]2 Hybrid (?:Classical|PQC) Signer:',
+  `V3(?:[.][01])? Signer:(?: ${SDK_RANGE})?`,
+  `V3[.]2 Hybrid (?:Classical|PQC) Signer:(?: ${SDK_RANGE})?`,
 ];
 const SOURCE_STAMP_LABEL_SOURCE = 'Source Stamp Signer:?';
 const LABEL_SOURCE = `(?:${[
@@ -87,8 +97,9 @@ const LABEL_SOURCE = `(?:${[
   ...SCHEME_SIGNER_LABEL_SOURCES,
   SOURCE_STAMP_LABEL_SOURCE,
 ].join('|')})`;
-const LEGACY_SIGNER_LABEL = new RegExp(`^(?:${LEGACY_SIGNER_LABEL_SOURCES.join('|')})$`, 'i');
-const SOURCE_STAMP_LABEL = new RegExp(`^${SOURCE_STAMP_LABEL_SOURCE}$`, 'i');
+const LEGACY_SIGNER_LABEL = new RegExp(`^(?:${LEGACY_SIGNER_LABEL_SOURCES.join('|')})$`);
+const NUMBERED_SIGNER_LABEL = /^Signer #([0-9]+)$/;
+const SOURCE_STAMP_LABEL = new RegExp(`^${SOURCE_STAMP_LABEL_SOURCE}$`);
 
 /**
  * يبني نمط قيمة البصمة: hex بطول الخوارزمية، أو نفس الـhex مقسّم بنقطتين (الشكل القديم).
@@ -120,10 +131,10 @@ function digestFieldSource(subject, algorithm, valuePattern) {
   return `${subject}${TOKEN_SEPARATOR}${algorithm}${TOKEN_SEPARATOR}digest:${HORIZONTAL}*(${valuePattern})`;
 }
 
-// الحقول الموثّقة جوه سطر الشهادة. `certificate SHA-256 digest` هو الدليل الوحيد على
+// الحقول الموثّقة جوه سجل الموقّع. `certificate SHA-256 digest` هو الدليل الوحيد على
 // توقيع التطبيق؛ الباقي بيانات مرافقة: بصمات SHA-1/MD5، الـDN، خوارزمية المفتاح وحجمه،
 // وبصمات المفتاح العام (دي بصمة المفتاح مش بصمة الشهادة). أي اسم خوارزمية تاني
-// (`SHA256` أو `SHA 256`) مش موثّق، فالسطر بيرفض بدل ما يتحسب `SHA-256` بالتصحيح.
+// (`SHA256` أو `SHA 256`) مش موثّق، فالسجل بيرفض بدل ما يتحسب `SHA-256` بالتصحيح.
 const DOCUMENTED_ROWS = [
   { kind: 'evidence', source: digestFieldSource(CERTIFICATE_SUBJECT, 'SHA-256', SHA_256_VALUE) },
   { kind: 'ancillary', source: digestFieldSource(CERTIFICATE_SUBJECT, 'SHA-1', SHA_1_VALUE) },
@@ -131,63 +142,68 @@ const DOCUMENTED_ROWS = [
   { kind: 'ancillary', source: digestFieldSource(PUBLIC_KEY_SUBJECT, 'SHA-256', SHA_256_VALUE) },
   { kind: 'ancillary', source: digestFieldSource(PUBLIC_KEY_SUBJECT, 'SHA-1', SHA_1_VALUE) },
   { kind: 'ancillary', source: digestFieldSource(PUBLIC_KEY_SUBJECT, 'MD5', MD5_VALUE) },
-  { kind: 'ancillary', source: `certificate${TOKEN_SEPARATOR}DN:${HORIZONTAL}*([^\\n]+)` },
-  { kind: 'ancillary', source: `key${TOKEN_SEPARATOR}algorithm:${HORIZONTAL}*([A-Za-z0-9-]+)` },
+  { kind: 'dn', source: `certificate${TOKEN_SEPARATOR}DN:${HORIZONTAL}*([^\\n]*)` },
+  { kind: 'ancillary', source: `key${TOKEN_SEPARATOR}algorithm:${HORIZONTAL}*([A-Za-z0-9._-]+)` },
   {
     kind: 'ancillary',
-    source: `key${TOKEN_SEPARATOR}size${TOKEN_SEPARATOR}\\(bits\\):${HORIZONTAL}*([0-9]+)`,
+    source: `key${TOKEN_SEPARATOR}size${TOKEN_SEPARATOR}\\(bits\\):${HORIZONTAL}*(-?[0-9]+)`,
   },
 ].map((row) => ({
   ...row,
-  pattern: new RegExp(
-    `^${HORIZONTAL}*(${LABEL_SOURCE})${HORIZONTAL}+${row.source}${HORIZONTAL}*$`,
-    'i',
-  ),
+  pattern: new RegExp(`^${HORIZONTAL}*(${LABEL_SOURCE})${HORIZONTAL}+${row.source}${HORIZONTAL}*$`),
 }));
 
-// حقل بصمة مدسوس جوّه قيمة الـDN. شكله: موضوع (شهادة أو مفتاح عام) + اسم خوارزمية +
-// كلمة `digest`، والتسلسل لازم يبقى متصل وجوه حقل واحد من حقول الـDN: الموضوع في `CN`
-// والفاصل في `OU` مش حقل واحد، فمش حقل مدسوس.
-//
-// الفاصل بعد `digest` مش شرط: النقطتان و`=` وغياب الفاصل كلهم حقل مدسوس، والحقل بيفضح
-// نفسه باسم الخوارزمية اللي قبل `digest`.
-//
-// كلمات الـDN: أقصى سلسلة من الحروف والأرقام والشرطة والشرطة السفلية. أي محرف تاني
-// (فاصلة، نقطتين، `=`، مسافة) بيفصل بين الكلمات، والفاصل المهرّب (بعده backslash) مش
-// فاصل بين الحقول.
-const DN_WORD = /[A-Za-z0-9_-]+/g;
-
-// كلمات الموضوع: `certificate` أو `public key` (والمسافة بين الكلمتين التانية أي
-// مسافة، زي الكشف عن سطر المفتاح العام).
-const PUBLIC_WORD = 'public';
-const KEY_WORD = 'key';
-
-// كلمتين الموضوع `public key` لازم تفصلهم مسافة، وإلا هما كلمتين مش موضوع واحد.
-const PUBLIC_KEY_GAP = new RegExp(`^${ANY_WHITESPACE}+$`);
-
-// اسم الخوارزمية بعد تجريد الفواصل: حروف وأرقام، لازم يبدأ بحرف. والرقم شرط: هو اللي
-// بيفرق بين اسم خوارزمية (`SHA-256`، `SHA 256`، `MD5`) ونص عادي (`Services`).
-const ALGORITHM_NAME = /^[A-Za-z][A-Za-z0-9]*$/;
-const ALGORITHM_DIGIT = /[0-9]/;
+// سجلات الخلاصة والعدّاد والتحذير. التحذير والمعلومة نصهم حر، وتوقيت source stamp رقم.
+const SUMMARY_RECORDS = [
+  /^[ \t]*Verifies[ \t]*$/,
+  /^[ \t]*Verified using v[0-9]+(?:[.][0-9]+)? scheme \([^()]*\): (?:true|false)[ \t]*$/,
+  /^[ \t]*Verified for SourceStamp: (?:true|false)[ \t]*$/,
+  /^[ \t]*Source Stamp Timestamp: [0-9]+[ \t]*$/,
+];
+const FREE_TEXT_RECORD = /^[ \t]*(?:WARNING|INFO): /;
+// سطور بداية الـJVM على stderr (مدموج مع المخرجات): الأشكال الموثّقة بس.
+const JVM_NOTICE_RECORD =
+  /^(?:(?:NOTE: )?Picked up (?:JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS): .*|OpenJDK [0-9]+-Bit Server VM warning: .*)$/;
+const BLANK_RECORD = /^[ \t]*$/;
 
 // سطر العدّاد: `Number of signers: 1` بس، واسمه بيقبل أي مسافة أفقية بين كلماته
-// (مسافة أو تاب) زي اسم الحقل الموثّق. أي قيمة تانية مش مقروءة، فالفحص بيرفض بدل ما
-// يعدّي على عدّاد ناقص أو غلط.
+// (مسافة أو تاب) زي اسم الحقل الموثّق.
 const DECLARED_SIGNER_COUNT = new RegExp(
   `^${HORIZONTAL}*Number${HORIZONTAL}+of${HORIZONTAL}+signers:${HORIZONTAL}*([0-9]+)${HORIZONTAL}*$`,
-  'i',
 );
-// سطر عدّاد مش على الشكل الموثّق (فاصل مش أفقي بين الكلمات، مسافة قبل النقطتين، مسافة
-// بادئة غلط، أو قيمة مش مقروءة) هو سطر تالف مش سطر غايب: لازم يتشخّص وبيرفض، ما
-// يختفيش من الفحص ويسيب التوقيع يعدّي.
-const SIGNER_COUNT_ROW = new RegExp(
-  `^${ANY_WHITESPACE}*Number${ANY_WHITESPACE}*of${ANY_WHITESPACE}*signers${ANY_WHITESPACE}*:`,
-  'i',
-);
-const NUMBERED_SIGNER = new RegExp(`^${HORIZONTAL}*Signer #([0-9]+)\\b`, 'i');
+// أي سطر بيبدأ بـ`Number` (بعد أي مسافة) ويذكر `signers` بعدها ومش على الشكل الموثّق
+// عدّاد تالف مش سطر غايب: النقطتان الناقصة أو المبدّلة، المسافة قبلها، الفاصل الرأسي،
+// والقيمة اللي مش رقم كلهم بيتشخّصوا ويرفضوا بدل ما يختفوا من الفحص.
+const SIGNER_COUNT_ROW = /^[^\S\n]*Number\b[\s\S]*\bsigners\b/i;
+
 const HEX_64 = /^[0-9A-F]{64}$/;
 const MAX_DIAGNOSTIC_LINES = 200;
 const MAX_LINE_LENGTH = 200;
+
+// كلمات الـDN: أقصى سلسلة من الحروف والأرقام والشرطة والشرطة السفلية. أي محرف تاني
+// (فاصلة، نقطتين، `=`، مسافة) بيفصل بين الكلمات.
+const DN_WORD = /[A-Za-z0-9_-]+/g;
+const DIGEST_WORD = 'digest';
+const PUBLIC_WORD = 'public';
+const KEY_WORD = 'key';
+// كلمتين الموضوع `public key` لازم تفصلهم مسافة، وإلا هما كلمتين مش موضوع واحد.
+const PUBLIC_KEY_GAP = new RegExp(`^${ANY_WHITESPACE}+$`);
+
+// أسماء خوارزميات الهاش المقيّدة (بعد تجريد الفواصل والمسافات): `SHA-256` و`SHA 256` و`SHA3`
+// و`BLAKE2b` و`MD5` و`RIPEMD160`. الأسماء المرقّمة بتتراجع في آخر 1 لـ3 كلمات قبل `digest`.
+// الاسم المجرّد زي `Tiger` ممكن يكون اسم شركة، فبنعتبره خوارزمية بس لو جه قبل `digest`
+// مباشرةً وبعدها فاصل حقل (`:` أو `=`).
+const HASH_ALGORITHM =
+  /^(?:sha[0-9]+|md[2-6]|blake(?:2[bs]?|3)[0-9]*|ripemd[0-9]+|sm3|keccak[0-9]+|shake[0-9]+)$/i;
+const BARE_HASH_FIELD = /^(?:blake|gost|tiger|whirlpool|sha)$/i;
+const MAX_ALGORITHM_WORDS = 3;
+
+// نوع حقل الـDN: اسم مختصر (`CN`, `OU`) أو OID بالنقط (`OID.2.5.4.5` أو `2.5.4.5`).
+const DN_ATTRIBUTE_TYPE = /^(?:[A-Za-z][A-Za-z0-9-]*|(?:OID[.])?[0-9]+(?:[.][0-9]+)*)$/i;
+const DN_DELIMITERS = new Set([',', '+', ';']);
+// التهريب الصحيح في قيمة DN (RFC 4514): backslash + محرف خاص، أو backslash + رقمين hex.
+const DN_ESCAPABLE = new Set([',', '+', '"', '\\', '<', '>', ';', '#', '=', ' ']);
+const DN_HEX_PAIR = /^[0-9A-Fa-f]{2}$/;
 
 /**
  * يوحّد بصمة لحروف hex كبيرة من غير نقطتين أو مسافات.
@@ -201,84 +217,177 @@ export function canonicalDigest(value) {
 
 /**
  * يقسّم مخرجات apksigner لسطر بحدود واحدة، عشان كل جزء من الفحص يقرأ نفس السطور
- * بنفس الحدود (وخلاص الـregex يبقى سطر سطر بدل ما يمتد على النص كله).
+ * بنفس الحدود.
  *
  * @param {string} output مخرجات apksigner
  * @returns {string[]} سطور المخرجات
  */
 function splitLines(output) {
-  return output.split(LINE_BOUNDARY);
+  const lines = output.split(LINE_BOUNDARY);
+  if (lines.at(-1) === '') lines.pop();
+  return lines;
 }
 
 /**
- * هل السطر ده ممكن يكون سطر بصمة؟ السطر اللي فيه كلمة `digest` مع `certificate` أو
- * `public key` (أي مسافة بين الكلمتين) شكله حقل بصمة، فلازم يبقى على الشكل الموثّق
- * بالظبط.
+ * يعدّي على تهريب واحد في قيمة DN: backslash وبعده محرف خاص (`,+"\<>;#= `) أو رقمين hex.
+ *
+ * @param {string} text نص الـDN
+ * @param {number} index مكان الـbackslash
+ * @returns {number} المكان بعد التهريب، أو `-1` لو التهريب مش صحيح
+ */
+function skipDnEscape(text, index) {
+  const next = text[index + 1];
+  if (next === undefined) return -1;
+  if (DN_ESCAPABLE.has(next)) return index + 2;
+  return DN_HEX_PAIR.test(text.slice(index + 1, index + 3)) ? index + 3 : -1;
+}
+
+/**
+ * يقرا قيمة DN مقتبسة كاملة: من علامة التنصيص الافتتاحية لحد الختامية، والتهريب جوّاها
+ * لازم يكون صحيح. القيمة اللي مفيهاش ختامية مرفوضة.
+ *
+ * @param {string} text نص الـDN
+ * @param {number} start مكان علامة التنصيص الافتتاحية
+ * @returns {number} المكان بعد علامة التنصيص الختامية، أو `-1` لو القيمة تالفة
+ */
+function scanQuotedDnValue(text, start) {
+  let cursor = start + 1;
+  while (cursor < text.length) {
+    const char = text[cursor];
+    if (char === '"') return cursor + 1;
+    cursor = char === '\\' ? skipDnEscape(text, cursor) : cursor + 1;
+    if (cursor < 0) return -1;
+  }
+  return -1;
+}
+
+/**
+ * يقرا قيمة DN من غير تنصيص لحد أول فاصل غير مهرّب. علامة تنصيص غير مهرّبة جوّه القيمة
+ * (مش في أولها) أو تهريب غلط بيرفضوها.
+ *
+ * @param {string} text نص الـDN
+ * @param {number} start أول محرف في القيمة
+ * @returns {number} مكان الفاصل (أو آخر النص)، أو `-1` لو القيمة تالفة
+ */
+function scanBareDnValue(text, start) {
+  let cursor = start;
+  while (cursor < text.length) {
+    const char = text[cursor];
+    if (char === '"') return -1;
+    if (DN_DELIMITERS.has(char)) break;
+    cursor = char === '\\' ? skipDnEscape(text, cursor) : cursor + 1;
+    if (cursor < 0) return -1;
+  }
+  return cursor;
+}
+
+/**
+ * يرجّع مكان أول محرف مش مسافة أفقية (مسافة أو تاب) من `start`.
  *
  * @param {string} text النص
- * @returns {boolean} هل السطر ممكن يكون سطر بصمة
+ * @param {number} start مكان البداية
+ * @returns {number} مكان أول محرف مش مسافة، أو طول النص
  */
-function looksLikeDigestField(text) {
-  return DIGEST_TEXT.test(text) && (CERTIFICATE_TEXT.test(text) || PUBLIC_KEY_TEXT.test(text));
+function skipSpaces(text, start) {
+  let cursor = start;
+  while (text[cursor] === ' ' || text[cursor] === '\t') cursor += 1;
+  return cursor;
 }
 
 /**
- * هل جوّه قيمة الـDN ده فيه حقل بصمة مدسوس؟
+ * يفك قيمة الـDN لقيم حقولها (`type=value`)، أو يرجّع `null` لو مش مفكوك. الفاصل
+ * المهرّب (بعده backslash) أو اللي جوّه قيمة مقتبسة مش فاصل بين الحقول. القيمة المقتبسة
+ * لازم تتقفل وما يجيش بعدها غير فاصل، والتهريب لازم يكون صحيح. مرور واحد على النص.
  *
- * حقول الـDN بتتقسم على الفواصل (فاصلة أو `+`)، والفاصل المهرّب (اللي بعده backslash)
- * مش فاصل: الحقل المدسوس لازم يبقى جوّه حقل واحد. المسح خطّي: مرور واحد على القيمة،
- * وممرور واحد على كل حقل جوّاها.
+ * @param {string} text نص الـDN بعد `certificate DN:`
+ * @returns {string[] | null} قيم الحقول، أو `null` لو شكل الـDN مش مفهوم
+ */
+function parseDnValues(text) {
+  const values = [];
+  if (text.trim() === '') return values;
+  let index = 0;
+  while (index <= text.length) {
+    const equals = text.indexOf('=', index);
+    if (equals < 0 || !DN_ATTRIBUTE_TYPE.test(text.slice(index, equals).trim())) return null;
+    const start = equals + 1;
+    const opening = skipSpaces(text, start);
+    let end;
+    if (text[opening] === '"') {
+      const closed = scanQuotedDnValue(text, opening);
+      if (closed < 0) return null;
+      end = skipSpaces(text, closed);
+      if (end < text.length && !DN_DELIMITERS.has(text[end])) return null;
+    } else {
+      end = scanBareDnValue(text, start);
+      if (end < 0) return null;
+    }
+    values.push(text.slice(start, end));
+    if (end === text.length) return values;
+    index = end + 1;
+  }
+  return null;
+}
+
+/**
+ * هل آخر كلمات النافذة (1 لـ3) بتكوّن اسم خوارزمية هاش معروف؟
  *
- * @param {string} value قيمة الحقل (نص الـDN)
+ * @param {string[]} words آخر كلمات الحقل بعد الموضوع، من غير فواصل
+ * @returns {boolean} هل فيه اسم هاش معروف في آخر النافذة
+ */
+function endsWithHashName(words) {
+  let name = '';
+  for (let index = words.length - 1; index >= 0; index -= 1) {
+    name = words[index] + name;
+    if (HASH_ALGORITHM.test(name)) return true;
+  }
+  return false;
+}
+
+/**
+ * هل جوّه قيمة حقل الـDN ده فيه حقل بصمة مدسوس؟
+ *
+ * التسلسل المدسوس: موضوع (`certificate` أو `public key`) في أي مكان قبل، وبعده اسم
+ * خوارزمية هاش معروف (1 لـ3 كلمات) مباشرة قبل كلمة `digest`. الاسم العادي (`Tier 2`,
+ * `Services`) مش خوارزمية، فالنص العادي بيمرّ. المسح خطّي: كلمة بكلمة، والنافذة محدودة
+ * بـ`MAX_ALGORITHM_WORDS` وبتتحسب مرة عند كل كلمة جديدة، فتكرار `digest` ما بيعيدش مسح
+ * اللي قبله.
+ *
+ * @param {string} value قيمة حقل واحد من حقول الـDN
  * @returns {boolean} هل فيه حقل بصمة مدسوس
  */
 function hasInjectedDigestField(value) {
-  let fieldStart = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    const char = value[index];
-    // المحرف اللي بعد الـbackslash مهرّب: فاصل مهرّب مش فاصل بين الحقول.
-    if (char === '\\') {
-      index += 1;
-      continue;
-    }
-    if (char !== ',' && char !== '+') continue;
-    if (hasInjectedDigestInField(value.slice(fieldStart, index))) return true;
-    fieldStart = index + 1;
-  }
-  return hasInjectedDigestInField(value.slice(fieldStart));
-}
-
-/**
- * هل جوّه حقل الـDN الواحد ده فيه حقل بصمة مدسوس؟
- *
- * التسلسل المدسوس: موضوع (شهادة أو مفتاح عام) + اسم خوارزمية + كلمة `digest`. اسم
- * الخوارزمية لازم يكون فيه رقم عشان يبقى اسم خوارزمية مش نص عادي، والفاصل بعد
- * `digest` مش شرط: النقطتان و`=` وغياب الفاصل كلهم نفس الحقل المدسوس.
- *
- * @param {string} field حقل واحد من حقول الـDN
- * @returns {boolean} هل فيه حقل بصمة مدسوس
- */
-function hasInjectedDigestInField(field) {
-  let subjectActive = false;
-  let algorithm = '';
+  let subjectSeen = false;
+  let words = [];
+  let hashNamed = false;
   let previousLower = '';
   let previousEnd = 0;
-  for (const match of field.matchAll(DN_WORD)) {
+  for (const match of value.matchAll(DN_WORD)) {
     const word = match[0];
-    const gap = field.slice(previousEnd, match.index);
-    previousEnd = match.index + word.length;
     const lower = word.toLowerCase();
-    const startsSubject =
+    const gap = value.slice(previousEnd, match.index);
+    previousEnd = match.index + word.length;
+    if (lower === DIGEST_WORD) {
+      if (subjectSeen && hashNamed) return true;
+      if (
+        subjectSeen &&
+        BARE_HASH_FIELD.test(words.at(-1) ?? '') &&
+        /^[ \t]*[:=]/.test(value.slice(previousEnd))
+      ) {
+        return true;
+      }
+      words = [];
+      hashNamed = false;
+    } else if (
       lower === CERTIFICATE_SUBJECT ||
-      (lower === KEY_WORD && previousLower === PUBLIC_WORD && PUBLIC_KEY_GAP.test(gap));
-    // الكلمه دي جزء من تسلسل الموضوع: العلامة والفواصل جوّه الحقل نفسه جزء من قيمته،
-    // فالفاصل المهرّب ما بيقطعش الحقل وما بيقطعش التسلسل.
-    if (subjectActive) {
-      if (lower === DIGEST_WORD && isAlgorithmName(algorithm)) return true;
-      algorithm += word.replace(/[^A-Za-z0-9]/g, '');
-    } else {
-      algorithm = '';
-      subjectActive = startsSubject;
+      (lower === KEY_WORD && previousLower === PUBLIC_WORD && PUBLIC_KEY_GAP.test(gap))
+    ) {
+      subjectSeen = true;
+      words = [];
+      hashNamed = false;
+    } else if (subjectSeen) {
+      words.push(word.replace(/[^A-Za-z0-9]/g, ''));
+      if (words.length > MAX_ALGORITHM_WORDS) words.shift();
+      hashNamed = endsWithHashName(words);
     }
     previousLower = lower;
   }
@@ -286,31 +395,32 @@ function hasInjectedDigestInField(field) {
 }
 
 /**
- * هل الاسم ده اسم خوارزمية؟ حروف وأرقام، لازم يبدأ بحرف وفيه رقم.
+ * هل قيمة الـDN ده مفكوكة وخالية من حقل بصمة مدسوس؟
  *
- * @param {string} name الاسم بعد تجريد الفواصل
- * @returns {boolean} هل هو اسم خوارزمية
+ * @param {string} text نص الـDN
+ * @returns {boolean} هل الـDN بيانات مرافقة سليمة
  */
-function isAlgorithmName(name) {
-  return ALGORITHM_NAME.test(name) && ALGORITHM_DIGIT.test(name);
+function isStructuredDn(text) {
+  const values = parseDnValues(text);
+  return values !== null && !values.some(hasInjectedDigestField);
 }
 
 /**
- * يحدّد سطر الشهادة: بصمة توقيع موثّقة، بيانات مرافقة موثّقة، أو سطر مش معروف.
+ * يصنّف سجل الموقّع الموثّق: بصمة توقيع، بيانات مرافقة، أو غير معروف.
  *
  * @param {string} line سطر مخرجات apksigner
  * @returns {{ kind: 'evidence' | 'ancillary' | 'unknown', label: string, value: string }} تصنيف السطر
  */
-function classifyRow(line) {
+function classifySignerRow(line) {
   for (const row of DOCUMENTED_ROWS) {
     const match = row.pattern.exec(line);
     if (match === null) continue;
     const label = match[1];
     const value = match[2] ?? '';
-    // القيمة لازم ما تحتويش حقل بصمة مدسوس: سطر زي `certificate DN: CN=certificate
-    // SHA-256 digest: …` فيه بصمة مش موثّقة، فبترفض بدل ما يتجاهل. الفحص ده بيغطي
-    // شهادة source stamp كمان: نفس الـDN المدسوس لازم يترفض تحت أي اسم موقّع.
-    if (hasInjectedDigestField(value)) return { kind: 'unknown', label, value };
+    // الـDN لازم يتفك لحقول من غير حقل بصمة مدسوس (يشمل شهادة source stamp كمان).
+    if (row.kind === 'dn') {
+      return { kind: isStructuredDn(value) ? 'ancillary' : 'unknown', label, value };
+    }
     // شهادة source stamp شهادة Google مش توقيع التطبيق، فحقلاتها مرافقة.
     if (SOURCE_STAMP_LABEL.test(label)) return { kind: 'ancillary', label, value };
     return { kind: row.kind, label, value };
@@ -319,38 +429,88 @@ function classifyRow(line) {
 }
 
 /**
- * يستخرج بصمات SHA-256 لشهادات التوقيع من مخرجات apksigner.
+ * يصنّف سطر واحد من المخرجات لسجل موثّق. أي سطر مش فاضي ومش من السجلات الموثّقة
+ * `unknown`، حتى لو مفيهوش كلمة بصمة.
  *
- * @param {string} output مخرجات `apksigner verify --print-certs` (stdout و stderr)
- * @returns {{ digests: string[], malformed: number, requiresCount: boolean }} البصمات وعدد السطور التالفة وحاجة العدّاد
+ * @param {string} line سطر مخرجات apksigner
+ * @returns {{ kind: string, label?: string, value?: string }} تصنيف السجل
  */
-export function parseSignerDigests(output) {
-  return parseSignerDigestLines(splitLines(output));
+function classifyRecord(line) {
+  if (line.length > MAX_RECORD_LENGTH) return { kind: 'unknown' };
+  if (BLANK_RECORD.test(line)) return { kind: 'blank' };
+  if (SUMMARY_RECORDS.some((pattern) => pattern.test(line))) return { kind: 'summary' };
+  const declared = DECLARED_SIGNER_COUNT.exec(line);
+  if (declared) return { kind: 'count', value: declared[1] };
+  if (FREE_TEXT_RECORD.test(line) || JVM_NOTICE_RECORD.test(line)) return { kind: 'warning' };
+  const row = classifySignerRow(line);
+  if (row.kind !== 'unknown') return row;
+  return { kind: SIGNER_COUNT_ROW.test(line) ? 'badCount' : 'unknown' };
 }
 
 /**
- * نفس `parseSignerDigests` بس على سطور جاهزة، عشان حدود السطر تفضل واحدة في الفحص كله.
+ * يمسح السطور مرة واحدة ويجمّع كل اللي الفحص محتاجه: البصمات والسجلات التالفة وعدّاد
+ * الموقّعين المعلن وأرقام الموقّعين المرقّمين.
  *
  * @param {string[]} lines سطور مخرجات apksigner
- * @returns {{ digests: string[], malformed: number, requiresCount: boolean }} البصمات وعدد السطور التالفة وحاجة العدّاد
+ * @returns {{ digests: string[], malformed: number, requiresCount: boolean, declaredCounts: string[], countMalformed: boolean, signerNumbers: Set<string> }} نتيجة المسح
  */
-function parseSignerDigestLines(lines) {
-  const digests = [];
-  let malformed = 0;
-  let requiresCount = false;
+function scanRecords(lines) {
+  const scan = {
+    digests: [],
+    malformed: 0,
+    requiresCount: false,
+    declaredCounts: [],
+    countMalformed: false,
+    signerNumbers: new Set(),
+  };
+  let records = 0;
   for (const line of lines) {
-    // السطر اللي مفيهوش حقل بصمة (خلاصة التحقق، سطر العدّاد، سطر DN نضيف) مش بيقدّم دليل.
-    if (!looksLikeDigestField(line)) continue;
-    const row = classifyRow(line);
-    if (row.kind === 'unknown') {
-      malformed += 1;
-      continue;
+    // السطر الفاضي الفعلي سجل برضه: مخرجات من ملايين السطور الفاضية بتتعدّ وبتترفض.
+    records += 1;
+    if (records > MAX_RECORDS) {
+      scan.malformed += 1;
+      break;
     }
-    if (row.kind === 'ancillary') continue;
-    digests.push(canonicalDigest(row.value));
-    // أسماء المخططات الجديدة مش بترقّم التوقيعات، فتحتاج عدّاد معلن واحد صريح.
-    if (!LEGACY_SIGNER_LABEL.test(row.label)) requiresCount = true;
+    const record = classifyRecord(line);
+    if (record.kind === 'blank') continue;
+    if (record.kind === 'count') scan.declaredCounts.push(record.value);
+    else if (record.kind === 'badCount') scan.countMalformed = true;
+    else if (record.kind === 'unknown') scan.malformed += 1;
+    else if (record.kind === 'evidence' || record.kind === 'ancillary') collectSigner(scan, record);
   }
+  return scan;
+}
+
+/**
+ * يسجّل سجل موقّع موثّق في نتيجة المسح: رقم الموقّع القديم، والبصمة لو دليل.
+ *
+ * @param {{ digests: string[], requiresCount: boolean, signerNumbers: Set<string> }} scan نتيجة المسح
+ * @param {{ kind: string, label: string, value: string }} record سجل الموقّع
+ * @returns {void}
+ */
+function collectSigner(scan, record) {
+  const numbered = NUMBERED_SIGNER_LABEL.exec(record.label);
+  if (numbered) scan.signerNumbers.add(numbered[1]);
+  if (
+    !numbered &&
+    !LEGACY_SIGNER_LABEL.test(record.label) &&
+    !SOURCE_STAMP_LABEL.test(record.label)
+  ) {
+    scan.requiresCount = true;
+  }
+  if (record.kind !== 'evidence') return;
+  scan.digests.push(canonicalDigest(record.value));
+}
+
+/**
+ * يستخرج بصمات SHA-256 لشهادات التوقيع من مخرجات apksigner.
+ *
+ * @param {string} output مخرجات `apksigner verify --print-certs` (stdout و stderr)
+ * @returns {{ digests: string[], malformed: number, requiresCount: boolean }} البصمات وعدد السجلات التالفة وحاجة العدّاد
+ */
+export function parseSignerDigests(output) {
+  if (output.length > MAX_INPUT_LENGTH) return { digests: [], malformed: 1, requiresCount: false };
+  const { digests, malformed, requiresCount } = scanRecords(splitLines(output));
   return { digests, malformed, requiresCount };
 }
 
@@ -377,7 +537,16 @@ export function neutralizeControlChars(text) {
  * @returns {string[]} سطور التشخيص
  */
 export function diagnosticLines(output) {
-  return diagnosticLinesFrom(splitLines(output));
+  const truncated = output.length > DIAGNOSTIC_SOURCE_LIMIT;
+  const shown = diagnosticLinesFrom(
+    splitLines(truncated ? output.slice(0, DIAGNOSTIC_SOURCE_LIMIT) : output),
+  );
+  if (truncated) {
+    shown.push(
+      `... the output is longer than ${DIAGNOSTIC_SOURCE_LIMIT} characters; the rest was not shown`,
+    );
+  }
+  return shown;
 }
 
 /**
@@ -387,46 +556,51 @@ export function diagnosticLines(output) {
  * @returns {string[]} سطور التشخيص
  */
 function diagnosticLinesFrom(lines) {
-  const kept = lines.length > 0 && lines[lines.length - 1] === '' ? lines.slice(0, -1) : lines;
-  const shown = kept.slice(0, MAX_DIAGNOSTIC_LINES).map((line) =>
-    neutralizeControlChars(line)
+  // القص قبل التعقيم: السطر الطويل ما بيتعقّمش كله، وكل سطر معروض حده 200 محرف خام.
+  const shown = lines.slice(0, MAX_DIAGNOSTIC_LINES).map((line) =>
+    neutralizeControlChars(line.slice(0, MAX_LINE_LENGTH))
       .replace(/::|##\[/g, (marker) => `\\x${marker.charCodeAt(0).toString(16)}${marker.slice(1)}`)
       .slice(0, MAX_LINE_LENGTH),
   );
-  if (kept.length > MAX_DIAGNOSTIC_LINES) {
+  if (lines.length > MAX_DIAGNOSTIC_LINES) {
     shown.push(
-      `... ${kept.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
+      `... ${lines.length - MAX_DIAGNOSTIC_LINES} more line(s) were not shown (the output is limited to ${MAX_DIAGNOSTIC_LINES} lines)`,
     );
   }
   return shown;
 }
 
 /**
- * بيتأكد إن `apksigner`.report توقيع واحد بس: عدّاد معلن `Number of signers: 1` أو
- * ترقيم التوقيعات القديم `Signer #1`. أي عدّاد تاني أو ترقيم أكبر من واحد = رفض.
- * أسماء المخططات الجديدة محتاجة عدّاد صريح واحد بالظبط، وسطر عدّاد مش مقروء رفض.
+ * بيتأكد إن `apksigner` report توقيع واحد بس، بدليل إيجابي صريح: عدّاد معلن واحد بالظبط
+ * `Number of signers: 1` (تكراره مرفوض حتى لو متطابق)، أو من غير عدّاد `Signer #1`
+ * صريح من غير أسماء مخططات جديدة. سجل من غير رقم لوحده مش دليل. أي عدّاد تاني أو ترقيم
+ * أكبر من واحد أو سطر عدّاد تالف = رفض.
  *
- * @param {string[]} lines سطور مخرجات apksigner
- * @param {boolean} requiresCount هل صيغة البصمة بتحتاج عدّاد صريح
+ * @param {{ requiresCount: boolean, declaredCounts: string[], countMalformed: boolean, signerNumbers: Set<string> }} scan نتيجة مسح السجلات
  * @returns {boolean} هل التوقيع واحد
  */
-function reportsSingleSigner(lines, requiresCount) {
-  const declaredCounts = [];
-  const signerNumbers = new Set();
-  for (const line of lines) {
-    const declared = DECLARED_SIGNER_COUNT.exec(line);
-    if (declared) {
-      declaredCounts.push(declared[1]);
-    } else if (SIGNER_COUNT_ROW.test(line)) {
-      // سطر عدّاد مش على الشكل الموثّق: العدّاد ما بيختفيش من الفحص، الفحص بيرفض.
-      return false;
-    }
-    const numbered = NUMBERED_SIGNER.exec(line);
-    if (numbered) signerNumbers.add(numbered[1]);
+function reportsSingleSigner(scan) {
+  if (scan.countMalformed || scan.declaredCounts.length > 1) return false;
+  if (scan.declaredCounts.length === 1) {
+    if (scan.declaredCounts[0] !== '1') return false;
+  } else if (scan.requiresCount || !scan.signerNumbers.has('1')) {
+    return false;
   }
-  if (requiresCount && declaredCounts.length !== 1) return false;
-  if (declaredCounts.some((count) => count !== '1')) return false;
-  return [...signerNumbers].every((number) => number === '1');
+  return [...scan.signerNumbers].every((number) => number === '1');
+}
+
+/**
+ * نتيجة الفشل لما المدخل أكبر من الحد (أو اتقطع عند القراءة): بيترفض من غير تقسيم.
+ *
+ * @param {string} output اللي اتقرا من المخرجات (ممكن يكون مقطوع)
+ * @returns {{ code: number, message: string, diagnostic: string[] }} النتيجة
+ */
+function oversizeFailure(output) {
+  return {
+    code: 1,
+    message: `the apksigner output is larger than ${MAX_INPUT_LENGTH} characters (not a real apksigner output)`,
+    diagnostic: diagnosticLines(output),
+  };
 }
 
 /**
@@ -482,9 +656,10 @@ function fingerprintMismatchFailure(apkDigest, expectedDigest, diagnostic) {
  *
  * @param {string} output مخرجات apksigner
  * @param {string} expected بصمة شهادة المفتاح (SHA-256)
+ * @param {{ inputTruncated?: boolean }} [options] `inputTruncated`: القراءة وقفت عند حد المدخل
  * @returns {{ code: number, apkDigest?: string, message: string, diagnostic: string[] }} النتيجة
  */
-export function checkApkSigner(output, expected) {
+export function checkApkSigner(output, expected, options = {}) {
   const want = canonicalDigest(expected);
   if (!HEX_64.test(want)) {
     return {
@@ -493,16 +668,19 @@ export function checkApkSigner(output, expected) {
       diagnostic: [],
     };
   }
-  const lines = splitLines(output);
-  const { digests, malformed, requiresCount } = parseSignerDigestLines(lines);
-  const diagnostic = diagnosticLinesFrom(lines);
-  if (!reportsSingleSigner(lines, requiresCount)) {
-    return { code: 1, message: 'apksigner did not report a single signer', diagnostic };
+  if (options.inputTruncated === true || output.length > MAX_INPUT_LENGTH) {
+    return oversizeFailure(output);
   }
-  if (digests.length === 0) return missingDigestFailure(malformed, diagnostic);
-  const distinct = [...new Set(digests)];
-  if (distinct.length !== 1 || malformed > 0) {
-    return distinctCertificatesFailure(distinct.length, malformed, diagnostic);
+  const lines = splitLines(output);
+  const scan = scanRecords(lines);
+  const diagnostic = diagnosticLinesFrom(lines);
+  const notSingle = { code: 1, message: 'apksigner did not report a single signer', diagnostic };
+  if (scan.countMalformed) return notSingle;
+  if (scan.digests.length === 0) return missingDigestFailure(scan.malformed, diagnostic);
+  if (!reportsSingleSigner(scan)) return notSingle;
+  const distinct = [...new Set(scan.digests)];
+  if (distinct.length !== 1 || scan.malformed > 0) {
+    return distinctCertificatesFailure(distinct.length, scan.malformed, diagnostic);
   }
   if (distinct[0] !== want) return fingerprintMismatchFailure(distinct[0], want, diagnostic);
   return {
@@ -513,19 +691,41 @@ export function checkApkSigner(output, expected) {
   };
 }
 
-async function readStdin() {
+/**
+ * يقرا stdin لحد `MAX_INPUT_LENGTH` بايت بس، ويقف بعده بدل ما يحمّل مدخل من غير سقف.
+ *
+ * @returns {Promise<{ text: string, truncated: boolean }>} اللي اتقرا، وهل اتقطع
+ */
+async function readBoundedStdin() {
   const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  return Buffer.concat(chunks).toString('utf8');
+  let size = 0;
+  let truncated = false;
+  for await (const chunk of process.stdin) {
+    const room = MAX_INPUT_LENGTH - size;
+    if (chunk.length > room) {
+      chunks.push(chunk.subarray(0, room));
+      truncated = true;
+      break;
+    }
+    chunks.push(chunk);
+    size += chunk.length;
+  }
+  return { text: Buffer.concat(chunks).toString('utf8'), truncated };
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const command = process.argv[2];
   if (command === 'dump') {
-    for (const line of diagnosticLines(await readStdin()))
-      process.stderr.write(`  apksigner: ${line}\n`);
+    const { text, truncated } = await readBoundedStdin();
+    for (const line of diagnosticLines(text)) process.stderr.write(`  apksigner: ${line}\n`);
+    if (truncated) {
+      process.stderr.write(
+        `  apksigner: ... the input is longer than ${MAX_INPUT_LENGTH} bytes; the rest was not read\n`,
+      );
+    }
   } else if (command === 'check') {
-    const verification = checkApkSigner(await readStdin(), process.argv[3] ?? '');
+    const { text, truncated } = await readBoundedStdin();
+    const verification = checkApkSigner(text, process.argv[3] ?? '', { inputTruncated: truncated });
     if (verification.code === 0) {
       process.stdout.write(`${verification.apkDigest}\n`);
     } else {
