@@ -190,10 +190,9 @@ const KEY_WORD = 'key';
 const PUBLIC_KEY_GAP = new RegExp(`^${ANY_WHITESPACE}+$`);
 
 // أسماء خوارزميات الهاش المقيّدة (بعد تجريد الفواصل والمسافات): `SHA-256` و`SHA 256` و`SHA3`
-// و`BLAKE2b` و`MD5` و`RIPEMD160`. لازم الاسم يحمل رقمه أو متغيّره: `BLAKE` و`GOST` و`Tiger`
-// و`Whirlpool` و`SHA` لوحدها كلمات عادية (أسماء ناس وشركات)، والاسم العادي اللي فيه رقم
-// (`Tier 2`, `Level2`) مش خوارزمية، فكلهم بيفضلوا نص عادي. الاسم بيتقارن بآخر 1 لـ3 كلمات
-// قبل `digest`.
+// و`BLAKE2b` و`MD5` و`RIPEMD160`. الأسماء المرقّمة بتتراجع في آخر 1 لـ3 كلمات قبل `digest`.
+// الاسم المجرّد زي `Tiger` ممكن يكون اسم شركة، فبنعتبره خوارزمية بس لو جه قبل `digest`
+// مباشرةً وبعدها فاصل حقل (`:` أو `=`).
 const HASH_ALGORITHM =
   /^(?:sha[0-9]+|md[2-6]|blake(?:2[bs]?|3)[0-9]*|ripemd[0-9]+|sm3|keccak[0-9]+|shake[0-9]+)$/i;
 const BARE_HASH_FIELD = /^(?:blake|gost|tiger|whirlpool|sha)$/i;
@@ -376,6 +375,8 @@ function hasInjectedDigestField(value) {
       ) {
         return true;
       }
+      words = [];
+      hashNamed = false;
     } else if (
       lower === CERTIFICATE_SUBJECT ||
       (lower === KEY_WORD && previousLower === PUBLIC_WORD && PUBLIC_KEY_GAP.test(gap))

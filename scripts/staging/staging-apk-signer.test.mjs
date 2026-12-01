@@ -756,6 +756,7 @@ test('ordinary and numbered DN prose, including bare hash-like names, stays anci
     'CN=Gost Certificate Digest Services',
     'CN=Certificate Tiger Digest',
     'CN=Certificate Whirlpool Digest Office',
+    'CN="Certificate Tiger Digest, Digest: Operations"',
     'CN=Public Key Sha Digest',
   ];
   for (const label of ['Signer #1', 'V2 Signer:', 'Source Stamp Signer:']) {
