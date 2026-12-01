@@ -38,7 +38,7 @@ function localDockerEndpoint(): string {
     process.platform === 'win32' ? /^npipe:\/\/\/\/\.\/pipe\/[^/\\]+$/ : /^unix:\/\/\/[^/]/;
   if (!localSocket.test(endpoint)) {
     throw new Error(
-      'Benchmark Docker endpoint must use a local Unix socket or Windows named pipe. Unset a TCP or SSH DOCKER_HOST first (docker context use does not override it), then select a local socket-based Docker context.',
+      'Benchmark Docker endpoint must use a local Unix socket or Windows named pipe. Unset a TCP or SSH DOCKER_HOST (docker context use does not override it), or set DOCKER_CONTEXT to a local socket-based context.',
     );
   }
   return endpoint;
