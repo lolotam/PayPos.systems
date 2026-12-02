@@ -381,5 +381,5 @@ it('FR-B02b refuses complete when a late-visible in-range session falls behind t
   expect(result.alreadyDone).toBe(0);
   expect(result.processed).toBe(1);
   expect(result.complete).toBe(false);
-  expect(logs.at(-1)).toContain('verifiedExpected=2 complete=false');
+  expect(logs.at(-1)).toContain('verifiedExpected=2 preCutoverUnresolved=0 complete=false');
 });

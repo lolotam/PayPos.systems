@@ -1,8 +1,9 @@
 import type { Tx } from '@pospay/db';
 
-import type {
-  ScheduleRatingRequest,
-  ScheduleRatingRequestPorts,
+import {
+  SessionRequestDayMismatchError,
+  type ScheduleRatingRequest,
+  type ScheduleRatingRequestPorts,
 } from '../use-cases/schedule-rating-request/schedule-rating-request.ts';
 
 // طبقة الـ jobs بتوصل لطبقة الـ use-cases بس، فأنواع منفذ الزيارات والساعة بتيجي من حزمة منافذ
@@ -23,7 +24,7 @@ export interface BootstrapDatabase {
 export interface BootstrapDeps {
   db: BootstrapDatabase;
   daySessions: DaySessionsPort;
-  schedule: Pick<ScheduleRatingRequest, 'execute'>;
+  schedule: Pick<ScheduleRatingRequest, 'execute' | 'unresolvedPreCutover'>;
   clock: Clock;
   log(line: string): void;
 }
@@ -95,17 +96,26 @@ async function processPage(
   page: SessionPage,
 ): Promise<void> {
   for (const session of page) {
-    // نفس مسار التسليم الحي: كل زيارة في معاملتها الخاصة، وأي خطأ بيوقف المهمة عند آخر checkpoint.
-    await deps.db.withTenant(params.companyId, (tx) =>
-      deps.schedule.execute(tx, {
-        companyId: params.companyId,
-        businessId: session.businessId,
-        customerId: session.customerId,
-        branchId: session.branchId,
-        occurredAt: session.occurredAt,
-        bootstrapCutoff: params.cutoff,
-      }),
-    );
+    const input = {
+      companyId: params.companyId,
+      businessId: session.businessId,
+      customerId: session.customerId,
+      branchId: session.branchId,
+      sessionId: session.sessionId,
+      requestDay: session.requestDay ?? null,
+      occurredAt: session.occurredAt,
+      ...(session.recordedAt === undefined ? {} : { recordedAt: session.recordedAt }),
+      bootstrapCutoff: params.cutoff,
+    };
+    try {
+      // نفس مسار التسليم الحي: كل زيارة في معاملتها الخاصة، وأي خطأ بيوقف المهمة عند آخر checkpoint.
+      await deps.db.withTenant(params.companyId, (tx) => deps.schedule.execute(tx, input));
+    } catch (error) {
+      if (!(error instanceof SessionRequestDayMismatchError)) throw error;
+      await deps.db.withTenant(params.companyId, (tx) =>
+        deps.schedule.execute(tx, { ...input, requestDay: error.persistedDay }),
+      );
+    }
   }
 }
 
@@ -182,8 +192,10 @@ export async function runRatingBootstrap(
     deps.daySessions.countSince(tx, params.companyId, range),
   );
   const complete = covered === frozenExpected && verifiedExpected === frozenExpected;
+  // عدّ مجمّع للزيارات التي بقيت بلا يوم مثبَّت (نتيجة `PRE_CUTOVER_UNRESOLVED`): بلا أي هوية،
+  // فلا يكشف زائراً ولا عميلاً ولا شركة، وهو عدّاد التشغيل لا بديل عن قاعدة البيانات.
   deps.log(
-    `processed=${processed} alreadyDone=${alreadyDone} expected=${frozenExpected} verifiedExpected=${verifiedExpected} complete=${complete}`,
+    `processed=${processed} alreadyDone=${alreadyDone} expected=${frozenExpected} verifiedExpected=${verifiedExpected} preCutoverUnresolved=${deps.schedule.unresolvedPreCutover} complete=${complete}`,
   );
   return {
     range,

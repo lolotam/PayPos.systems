@@ -63,6 +63,8 @@ interface RatingScheduleDeps {
   clock: Clock;
   daySessions: DaySessionsPort;
   ratingSwitch?: RatingRequestsSwitchPort;
+  /** سجلّ العامل لتسجيل عدّ الزيارات غير المثبَّتة؛ بلاه لا يُسجَّل شيء. */
+  logger?: Logger;
 }
 
 /**
@@ -120,12 +122,26 @@ export const performerLabelFormatter: PerformerLabelPort = {
   businessName: ratingBusinessName,
 };
 
+/**
+ * يبني مستهلك جدولة طلبات التقييم: كل حدث يعيد الجدولة من الحالة الموثوقة.
+ *
+ * وعدّاد الزيارات التي بقيت بلا يوم مثبَّت (نتيجة `PRE_CUTOVER_UNRESOLVED`) تراكمي داخل
+ * المستهلك، فيُسجَّل عدد مجمّع بلا أي هوية: لا شركة ولا عميل ولا زيارة.
+ */
 export function createRatingSchedulingConsumer(deps: RatingScheduleDeps): OutboxConsumer {
   const useCase = buildScheduleUseCase(deps);
   return {
     id: 'customers.rating-scheduling-v1',
     eventTypes: RATING_CLAIMS_TRIGGERS,
-    handle: (tx, event) => onServiceSessionEvent(useCase, tx, event),
+    handle: async (tx, event) => {
+      const unresolved = useCase.unresolvedPreCutover;
+      await onServiceSessionEvent(useCase, tx, event);
+      if (useCase.unresolvedPreCutover === unresolved) return;
+      deps.logger?.info(
+        { preCutoverUnresolved: useCase.unresolvedPreCutover },
+        'rating pre-cutover visit left unresolved',
+      );
+    },
   };
 }
 

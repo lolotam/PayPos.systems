@@ -1,4 +1,5 @@
 import type { IdGenerator } from '@pospay/ids';
+import type { Logger } from '@pospay/observability';
 
 import {
   createCommissionInputsConsumer,
@@ -33,6 +34,8 @@ export interface BusinessConsumerDeps {
   readonly clock: { now(): Date };
   readonly daySessions: SchedulingDeps['daySessions'];
   readonly commissions: Omit<CommissionDeps, 'ids' | 'clock'>;
+  /** سجلّ العامل لتسجيل عدّاد الزيارات غير المثبَّتة في جدولة طلبات التقييم. */
+  readonly logger?: Logger;
 }
 
 /**
@@ -58,7 +61,12 @@ export function businessConsumers(deps: BusinessConsumerDeps): readonly OutboxCo
     createDiscountSelfApprovalNoticeConsumer(newIds(), clock),
     createPackageRefundNoticeConsumer(newIds(), clock),
     createLowRatingNoticeConsumer(newIds(), clock),
-    createRatingSchedulingConsumer({ ids: newIds(), clock, daySessions: deps.daySessions }),
+    createRatingSchedulingConsumer({
+      ids: newIds(),
+      clock,
+      daySessions: deps.daySessions,
+      ...(deps.logger === undefined ? {} : { logger: deps.logger }),
+    }),
     createRatingSentConsumer(),
     createCommissionInputsConsumer({ ids: newIds(), clock, ...deps.commissions }),
     createCommissionReminderScheduleConsumer(),

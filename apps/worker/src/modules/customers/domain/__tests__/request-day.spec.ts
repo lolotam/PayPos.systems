@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { OpeningHoursValue } from '../opening-hours.ts';
-import { dayClose, dayEnd, requestDayOf } from '../request-day.ts';
+import {
+  dayClose,
+  dayEnd,
+  isCoveredByPreviousDayOvernightRequest,
+  requestDayOf,
+} from '../request-day.ts';
 
 const KUWAIT = 'Asia/Kuwait';
 
@@ -86,5 +91,140 @@ describe('dayClose and dayEnd', () => {
 
   it('uses the overnight close rather than midnight as the day end', () => {
     expect(dayEnd('2026-10-05', KUWAIT, overnight).toISOString()).toBe('2026-10-05T23:00:00.000Z');
+  });
+});
+
+describe('isCoveredByPreviousDayOvernightRequest', () => {
+  it('accepts a legacy overnight session scheduled by the previous day request and rejects post-hours new visits', () => {
+    const legacyScheduled = {
+      businessDate: '2026-10-05',
+      branchId: 'branch-a',
+      dueAt: new Date('2026-10-05T22:15:00Z'),
+      sendDeadline: new Date('2026-10-05T23:30:00Z'),
+      claimedAt: null,
+    };
+    const earlierEveningSent = {
+      businessDate: '2026-10-05',
+      branchId: 'branch-a',
+      dueAt: new Date('2026-10-05T18:00:00Z'),
+      sendDeadline: new Date('2026-10-05T23:30:00Z'),
+      claimedAt: new Date('2026-10-05T18:00:00Z'),
+    };
+    const visit = {
+      branchId: 'branch-a',
+      occurredAt: new Date('2026-10-05T21:15:00Z'),
+      recordedAt: new Date('2026-10-05T21:15:00Z'),
+    };
+    expect(isCoveredByPreviousDayOvernightRequest(visit, legacyScheduled, KUWAIT)).toBe(true);
+    expect(isCoveredByPreviousDayOvernightRequest(visit, earlierEveningSent, KUWAIT)).toBe(false);
+    expect(
+      isCoveredByPreviousDayOvernightRequest(
+        { ...visit, branchId: 'branch-dubai' },
+        { ...legacyScheduled, dueAt: new Date('2026-10-05T23:00:00Z') },
+        KUWAIT,
+      ),
+    ).toBe(false);
+    expect(
+      isCoveredByPreviousDayOvernightRequest(
+        visit,
+        {
+          ...legacyScheduled,
+          claimedAt: new Date('2026-10-05T21:00:00Z'),
+        },
+        KUWAIT,
+      ),
+    ).toBe(false);
+    expect(
+      isCoveredByPreviousDayOvernightRequest(
+        visit,
+        { ...legacyScheduled, sendDeadline: new Date('2026-10-05T20:59:00Z') },
+        KUWAIT,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('isCoveredByPreviousDayOvernightRequest evidence', () => {
+  it('PP-286 T-3: rejects a new visit absorbed by an unclaimed request whose due time is capped at the close', () => {
+    const cappedUnclaimed = {
+      businessDate: '2026-10-05',
+      branchId: 'branch-a',
+      dueAt: new Date('2026-10-05T23:00:00Z'),
+      sendDeadline: new Date('2026-10-05T23:30:00Z'),
+      claimedAt: null,
+    };
+    const newVisitAfterHoursChange = {
+      branchId: 'branch-a',
+      occurredAt: new Date('2026-10-05T22:50:00Z'),
+      recordedAt: new Date('2026-10-05T22:50:00Z'),
+    };
+    expect(isCoveredByPreviousDayOvernightRequest(newVisitAfterHoursChange, cappedUnclaimed, KUWAIT)).toBe(
+      false,
+    );
+    const uncappedUnclaimed = { ...cappedUnclaimed, dueAt: new Date('2026-10-05T22:30:00Z') };
+    expect(isCoveredByPreviousDayOvernightRequest(newVisitAfterHoursChange, uncappedUnclaimed, KUWAIT)).toBe(
+      false,
+    );
+    const visitBeforeTheLatestSession = {
+      ...newVisitAfterHoursChange,
+      occurredAt: new Date('2026-10-05T21:30:00Z'),
+      recordedAt: new Date('2026-10-05T21:30:00Z'),
+    };
+    expect(isCoveredByPreviousDayOvernightRequest(visitBeforeTheLatestSession, uncappedUnclaimed, KUWAIT)).toBe(
+      true,
+    );
+  });
+
+  it('PP-286 T-3: accepts a claimed request only for visits recorded before the claim', () => {
+    const claimed = {
+      businessDate: '2026-10-05',
+      branchId: 'branch-a',
+      dueAt: new Date('2026-10-05T23:00:00Z'),
+      sendDeadline: new Date('2026-10-05T23:30:00Z'),
+      claimedAt: new Date('2026-10-05T22:30:00Z'),
+    };
+    const recordedBeforeTheClaim = {
+      branchId: 'branch-a',
+      occurredAt: new Date('2026-10-05T21:30:00Z'),
+      recordedAt: new Date('2026-10-05T21:30:00Z'),
+    };
+    expect(isCoveredByPreviousDayOvernightRequest(recordedBeforeTheClaim, claimed, KUWAIT)).toBe(true);
+    expect(
+      isCoveredByPreviousDayOvernightRequest(
+        { ...recordedBeforeTheClaim, recordedAt: new Date('2026-10-05T22:50:00Z') },
+        claimed,
+        KUWAIT,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('isCoveredByPreviousDayOvernightRequest inclusion evidence', () => {
+  it('PP-286 T-3: an unclaimed request proves coverage only for a visit recorded before it was computed', () => {
+    // الطلب غير مسقوف: موعد استحقاقه 02:00 local، أي 23:00Z، وإغلاقه 03:00 local.
+    const unclaimed = {
+      businessDate: '2026-10-05',
+      branchId: 'branch-a',
+      dueAt: new Date('2026-10-05T23:00:00Z'),
+      sendDeadline: new Date('2026-10-06T00:00:00Z'),
+      claimedAt: null,
+    };
+    // زيارة 00:45 local سُجّلت 01:40 local: أي بعد لحظة جدولة الطلب، فالطلب لم يرها.
+    const recordedAfterTheRequest = {
+      branchId: 'branch-a',
+      occurredAt: new Date('2026-10-05T21:45:00Z'),
+      recordedAt: new Date('2026-10-05T22:40:00Z'),
+    };
+    expect(
+      isCoveredByPreviousDayOvernightRequest(recordedAfterTheRequest, unclaimed, KUWAIT),
+    ).toBe(false);
+    // الزيارة نفسها سُجّلت قبل جدولة الطلب فتدخله.
+    expect(
+      isCoveredByPreviousDayOvernightRequest(
+        { ...recordedAfterTheRequest, recordedAt: new Date('2026-10-05T21:45:00Z') },
+        unclaimed,
+        KUWAIT,
+      ),
+    ).toBe(true);
   });
 });

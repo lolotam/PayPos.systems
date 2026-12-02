@@ -213,6 +213,7 @@ const businessDeliver = createDeliverer(
       newIds: systemUuidV7,
       clock,
       daySessions: daySessionsReader,
+      logger,
       commissions: {
         businessTimeZone,
         employeeBusiness: readEmployeeBusiness,
