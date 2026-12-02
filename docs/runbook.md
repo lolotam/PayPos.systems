@@ -1229,8 +1229,11 @@ It is an operator run, once per company — not a BullMQ job — and it never se
 3. **What it prints.** One line with the frozen range (`range cutoff=… maxSessionId=… recordedAtOrBefore=…`), one
    `frozen expected=<n> alreadyDone=<n>` line with the counts taken when the range froze, one
    `checkpoint=<sessionId> processed=<n>` line after every page, and a final
-   `processed=<n> alreadyDone=<n> expected=<n> verifiedExpected=<n> complete=<true|false>` line. The exit code is **1**
-   when `complete=false`.
+   `processed=<n> alreadyDone=<n> expected=<n> verifiedExpected=<n> preCutoverUnresolved=<n> complete=<true|false>`
+   line. The exit code is **1** when `complete=false`.
+   `preCutoverUnresolved` counts the visits that were recorded before the cutover and that no request proves, so they
+   keep no rating day, no request and no performers (owner answer 2026-11-29, «ما نبعتش للزيارة دي»). It is an
+   aggregate with no identity in it: no company, no customer, no session, no row.
 4. **Restart.** Re-run with the last printed `--checkpoint` together with the printed `--max-session-id` and
    `--recorded-before`, so the range stays frozen and the counts stay comparable. A page that fails is read again
    from its checkpoint; the scheduling use case is idempotent.
@@ -1245,6 +1248,33 @@ It is an operator run, once per company — not a BullMQ job — and it never se
    committing after verification is covered by the already-running live consumer (step 1) and the atomic session-and-outbox write.
 6. **Until 59-2 ships**, the rating-request switch is off for every business, so the bootstrap schedules nothing
    yet; it only proves the frozen range and the coverage.
+
+## PP-286 T-3: the `0274` rating-day backfill and the cutover (staging only)
+
+Migration `0274` is the data step `service-session-rating-request-days`: it stamps `rating_request_day` and
+`rating_recorded_cutoff` on the pre-cutover visits (`rating_pre_cutover = true`) that a persisted rating request
+proves, and it leaves every other visit without a stored day. It runs inside the normal `migrate` step, on the
+migration owner for the company list only, and inside `withTenant` on `pospay_app` for every tenant read and write.
+
+The owner's card of 2026-12-02 (~01:40 Kuwait, «Drain كامل (المقترح)», **staging only**) fixes the order:
+
+1. **Drain** the in-flight rating consumers, and verify that **every** old worker replica is stopped — one replica
+   left running keeps writing the request rows the backfill reads as evidence.
+2. Take a **fresh PP-129 snapshot** before the migration.
+3. Run `0273` and `0274` in **one and the same `migrate` step**; `0273` alone is never deployed.
+4. Start the new worker only after that step succeeds.
+
+The step prints one aggregate line and nothing else:
+
+```
+[data-step:service-session-rating-request-days] companies=<n> read=<n> assigned=<n> unresolvedNoProof=<n> unresolvedAmbiguous=<n>
+```
+
+`unresolvedNoProof` counts the visits no persisted request proves, and `unresolvedAmbiguous` the visits the
+current-day request proves while the previous-day request could have covered them. Both stay without a stored day,
+and both counts carry no identity: no company, no customer, no session, no row. A non-zero `unresolvedAmbiguous` on a
+branch whose overnight hours were edited is expected; a large `unresolvedNoProof` is worth a look before the new
+worker starts.
 
 ## 59b-2c: dormant rating discovery and Redis-loss recovery
 

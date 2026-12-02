@@ -107,7 +107,7 @@ it('PP-286 T-3: rating_recorded_cutoff is set with the first rating_request_day 
   await owner`INSERT INTO service_sessions(company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,
     recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late)
     VALUES(${A.company},${cutoffSession},${A.business},${A.branch},${ids.customer},'Synthetic','***123',${USER},${ids.membership},now(),now(),current_date,'Asia/Kuwait',false)`;
-  // Ø­Ø¯ Ø¨Ù„Ø§ ÙŠÙˆÙ… Ø·Ù„Ø¨ Ù…Ø±ÙÙˆØ¶: Ø§Ù„Ø­Ø¯ ÙŠÙØ«Ø¨ÙŽÙ‘Øª Ù…Ø¹ Ø§Ù„ÙŠÙˆÙ… Ù„Ø§ ÙˆØ­Ø¯Ù‡.
+  // حد بلا يوم طلب مرفوض: الحد يُثبَّت مع اليوم لا وحده.
   await rejected(
     asA(sql`UPDATE service_sessions SET rating_recorded_cutoff = '2026-10-05T20:29:00Z'::timestamptz WHERE id = ${cutoffSession}`),
     /rating_recorded_cutoff requires rating_request_day/,
@@ -220,7 +220,9 @@ it('PP-286 T-3: backfillServiceSessionRatingRequestDays runs under withTenant, h
     { id: idsByCase.sRemovedHours, day: '2026-06-14' },
     { id: idsByCase.sNewAfterSent, day: null },
     { id: idsByCase.sPreDeployPostSentA, day: null },
-    { id: idsByCase.sEditedToOvernight, day: null },
+    // المواعيد صارت ليلية، لكن الطلب اليومي مُطالب به بعد تسجيل الزيارة، فهو يثبتها على
+    // يومها المحفوظ: اليوم يأتي من الدليل المحفوظ وحده لا من مواعيد الفرع الحالية.
+    { id: idsByCase.sEditedToOvernight, day: '2026-06-15' },
   ]);
   const rerun = await backfillServiceSessionRatingRequestDays(owner, db);
   expect(rerun.assigned).toBe(0);
@@ -260,9 +262,9 @@ it('PP-286 T-3: the backfill writes the persisted deadline of the proven same-br
     FROM service_sessions
     WHERE company_id = ${A.company} AND id IN (${idsByCase.sOvernightA}, ${idsByCase.sNoHours})
     ORDER BY id`;
-  // Ø§Ù„Ø·Ù„Ø¨ Ø§Ù„Ø°ÙŠ Ø£Ø«Ø¨Øª Ø§Ù„ÙŠÙˆÙ… Ù„ÙØ±Ø¹ Ø§Ù„Ø²ÙŠØ§Ø±Ø© Ù†ÙØ³Ù‡: Ø­Ø¯Ù‡ Ù‡Ùˆ Ø§Ù„Ù…ÙˆØ¹Ø¯ Ø§Ù„Ù†Ù‡Ø§Ø¦ÙŠ Ø§Ù„Ù…Ø­ÙÙˆØ¸ ÙÙŠÙ‡.
+  // الطلب الذي أثبت اليوم لفرع الزيارة نفسه: حده هو الموعد النهائي المحفوظ فيه.
   expect(rows[0]).toEqual({ id: idsByCase.sOvernightA, day: '2026-06-14', cutoff: '2026-06-14 23:30:00+00' });
-  // ÙØ±Ø¹ Ø¨Ù„Ø§ Ø¥ØºÙ„Ø§Ù‚ Ù…Ø¹Ø±ÙˆÙ: Ø·Ù„Ø¨Ù‡ Ø¨Ù„Ø§ Ù…ÙˆØ¹Ø¯ Ù†Ù‡Ø§Ø¦ÙŠ Ù…Ø­ÙÙˆØ¸ØŒ ÙÙ„Ø§ Ø¯Ù„ÙŠÙ„ Ø¹Ù„Ù‰ ÙŠÙˆÙ… ÙˆÙ„Ø§ Ø¹Ù„Ù‰ Ø­Ø¯ØŒ ÙÙŠØ¨Ù‚Ù‰ Ø§Ù„Ø§Ø«Ù†Ø§Ù† ÙØ§Ø±ØºÙŠÙ†.
+  // فرع بلا إغلاق معروف: طلبه بلا موعد نهائي محفوظ، فلا دليل على يوم ولا على حد، فيبقى الاثنان فارغين.
   expect(rows[1]).toEqual({ id: idsByCase.sNoHours, day: null, cutoff: null });
 });
 
@@ -322,7 +324,7 @@ const OVERNIGHT_HOURS: SeededHours = [7, 1, 2, 3, 4, 5, 6].map((w) => ({ weekday
 const DAYTIME_HOURS: SeededHours = [7, 1, 2, 3, 4, 5, 6].map((w) => ({ weekday: w, intervals: [{ opens: '10:00', closes: '23:59' }] }));
 const seedId = (n: number) => `01920000-0000-7000-8000-${String(n).padStart(12, '0')}`;
 
-/** ÙŠØ²Ø±Ø¹ ÙØ±ÙˆØ¹Ø§Ù‹ ÙˆØ²ÙŠØ§Ø±Ø© ÙˆØ·Ù„Ø¨Ø§Ù‹ ÙˆØ§Ø­Ø¯Ø§Ù‹ Ø¨Ø§Ø®ØªØ¨Ø§Ø± ÙˆØ§Ø­Ø¯ØŒ Ø¨Ù…Ø¹Ø±ÙØ§Øª Ù…Ø³ØªÙ‚Ù„Ø© Ø¹Ù† Ø¨Ø§Ù‚ÙŠ Ø§Ù„Ù…Ù„Ù. */
+/** يزرع فروعاً وزيارة وطلباً واحداً باختبار واحد، بمعرفات مستقلة عن باقي الملف. */
 async function seedCase(c: { branches: readonly [string, ...string[]]; hours: SeededHours | null; customer: string; phone: string; session: string; occurredAt: string; recordedAt?: string; requestId: string; businessDate: string; requestBranch?: string; dueAt: string; sendDeadline: string | null; status?: string; cancelReason?: string }): Promise<void> {
   await owner.begin(async (tx) => {
     for (const b of c.branches)
@@ -344,7 +346,7 @@ async function readStamped(customer: string): Promise<StampedRow[]> {
 
 it('PP-286 T-3: a capped unclaimed previous-day request proves no overnight coverage', async () => {
   const branch = seedId(4401), session = seedId(4402), customer = seedId(4403);
-  // Ø§Ù„Ù…ÙˆØ¹Ø¯ Ù…Ø³Ù‚ÙˆÙ Ø¨Ø³Ù‚Ù Ø§Ù„Ø¥ØºÙ„Ø§Ù‚: Ø§Ù„Ø·Ù„Ø¨ ØºÙŠØ± Ø§Ù„Ù…ÙØ·Ø§Ù„Ø¨ Ø¨Ù‡ Ù„Ø§ ÙŠØ«Ø¨Øª Ù…ØªÙ‰ Ø¬ÙØ¯ÙˆÙ„ØŒ ÙÙ„Ø§ ÙŠØ«Ø¨Øª ØªØºØ·ÙŠØ©.
+  // الموعد مسقوف بسقف الإغلاق: الطلب غير المُطالب به لا يثبت متى جُدول، فلا يثبت تغطية.
   await seedCase({ branches: [branch], hours: OVERNIGHT_HOURS, customer, phone: '+96550000401', session, occurredAt: '2026-06-14T21:30:00Z', requestId: seedId(4404), businessDate: '2026-06-14', dueAt: '2026-06-14T23:30:00Z', sendDeadline: '2026-06-15T00:00:00Z' });
   await backfillServiceSessionRatingRequestDays(owner, db);
   expect(await readStamped(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
@@ -361,7 +363,7 @@ it('PP-286 T-3: a cancelled previous-day or current-day request is no evidence a
 
 it('PP-286 T-3: the cutoff is the persisted deadline of the request, not the present-day close', async () => {
   const branch = seedId(4421), session = seedId(4422), customer = seedId(4423);
-  // Ø§Ù„Ù…ÙˆØ¹Ø¯ Ø§Ù„Ù…Ø­ÙÙˆØ¸ Ù…Ø®ØªÙ„Ù Ø¹Ù† Ø¥ØºÙ„Ø§Ù‚ Ø§Ù„Ø³Ø§Ø¹Ø§Øª Ø§Ù„Ø­Ø§Ù„ÙŠØ© (21:29Z)ØŒ ÙØ§Ù„Ù…Ø­ÙÙˆØ¸ Ù‡Ùˆ Ø§Ù„Ø­Ø¯.
+  // الموعد المحفوظ مختلف عن إغلاق الساعات الحالية (21:29Z)، فالمحفوظ هو الحد.
   await seedCase({ branches: [branch], hours: DAYTIME_HOURS, customer, phone: '+96550000421', session, occurredAt: '2026-06-14T10:00:00Z', requestId: seedId(4424), businessDate: '2026-06-14', dueAt: '2026-06-14T11:00:00Z', sendDeadline: '2026-06-14T21:00:00Z' });
   await backfillServiceSessionRatingRequestDays(owner, db);
   expect(await readStamped(customer)).toEqual([{ id: session, day: '2026-06-14', cutoff: '2026-06-14 21:00:00+00' }]);
@@ -369,10 +371,10 @@ it('PP-286 T-3: the cutoff is the persisted deadline of the request, not the pre
 
 it('PP-286 T-3: a request of another branch proves the day but not the bound, and a request without a deadline proves neither', async () => {
   const visitBranch = seedId(4431), otherBranch = seedId(4432), wrongBranchSession = seedId(4433), wrongBranchCustomer = seedId(4434);
-  // Ø·Ù„Ø¨ ÙØ±Ø¹ Ø¢Ø®Ø±: ÙŠØ«Ø¨Øª ÙŠÙˆÙ… Ø§Ù„Ø²ÙŠØ§Ø±Ø© ÙˆÙ„Ø§ ÙŠØ«Ø¨Øª Ø­Ø¯ ÙØ±Ø¹Ù‡Ø§.
+  // طلب فرع آخر: يثبت يوم الزيارة ولا يثبت حد فرعها.
   await seedCase({ branches: [visitBranch, otherBranch], hours: DAYTIME_HOURS, customer: wrongBranchCustomer, phone: '+96550000431', session: wrongBranchSession, occurredAt: '2026-06-14T10:00:00Z', requestId: seedId(4435), businessDate: '2026-06-14', requestBranch: otherBranch, dueAt: '2026-06-14T11:00:00Z', sendDeadline: '2026-06-14T21:00:00Z' });
   const noDeadlineBranch = seedId(4436), noDeadlineSession = seedId(4437), noDeadlineCustomer = seedId(4438);
-  // Ø·Ù„Ø¨ Ø¨Ù„Ø§ Ù…ÙˆØ¹Ø¯ Ù†Ù‡Ø§Ø¦ÙŠ Ù…Ø­ÙÙˆØ¸: ÙŠØ«Ø¨Øª Ø§Ù„ÙŠÙˆÙ… ÙˆÙ„Ø§ ÙŠØ«Ø¨Øª Ø­Ø¯Ø§Ù‹.
+  // طلب بلا موعد نهائي محفوظ: يثبت اليوم ولا يثبت حداً.
   await seedCase({ branches: [noDeadlineBranch], hours: DAYTIME_HOURS, customer: noDeadlineCustomer, phone: '+96550000436', session: noDeadlineSession, occurredAt: '2026-06-14T10:00:00Z', requestId: seedId(4439), businessDate: '2026-06-14', dueAt: '2026-06-14T11:00:00Z', sendDeadline: null });
   await backfillServiceSessionRatingRequestDays(owner, db);
   expect([...(await readStamped(wrongBranchCustomer)), ...(await readStamped(noDeadlineCustomer))]).toEqual([{ id: wrongBranchSession, day: '2026-06-14', cutoff: null }, { id: noDeadlineSession, day: null, cutoff: null }]);
@@ -380,9 +382,10 @@ it('PP-286 T-3: a request of another branch proves the day but not the bound, an
 
 it('PP-286 T-3: a claimed current-day request does not stamp an overnight-tail visit of the previous branch day', async () => {
   const branch = seedId(4441), session = seedId(4442), customer = seedId(4443);
-  // Ø°ÙŠÙ„ ÙØªØ±Ø© Ø§Ù„Ù„ÙŠÙ„ ÙŠØªØ¨Ø¹ ÙŠÙˆÙ… Ø¨Ø¯Ø§ÙŠØªÙ‡ (2026-06-14) Ù„Ø§ Ø§Ù„ÙŠÙˆÙ… Ø§Ù„Ù…Ø­Ù„ÙŠ Ù„Ù„Ø²ÙŠØ§Ø±Ø© (2026-06-15).
-  await seedCase({ branches: [branch], hours: OVERNIGHT_HOURS, customer, phone: '+96550000441', session, occurredAt: '2026-06-14T21:30:00Z', requestId: seedId(4444), businessDate: '2026-06-15', dueAt: '2026-06-14T22:30:00Z', sendDeadline: '2026-06-15T21:29:00Z' });
-  // Ø§Ù„Ø·Ù„Ø¨ Ø§Ù„Ø­Ø§Ù„ÙŠ Ù…ÙØ·Ø§Ù„Ø¨ Ø¨Ù‡: Ø§Ù„Ù…Ø·Ø§Ù„Ø¨Ø© ØªØ«Ø¨Øª Ø£Ù† Ø§Ù„Ø²ÙŠØ§Ø±Ø© Ø³ÙØ¬Ù‘Ù„Øª Ù‚Ø¨Ù„Ù‡Ø§ØŒ Ù„Ø§ Ø£Ù†Ù‡Ø§ ØªØ®ØµÙ‘ ÙŠÙˆÙ…Ù‡.
+  // ذيل فترة الليل يتبع يوم بدايته (2026-06-14) لا اليوم المحلي للزيارة (2026-06-15). وإغلاق
+  // الطلب المحفوظ يعبر منتصف الليل، فذاك هو الدليل المحفوظ على أن الطلب ليلية لا نهارية.
+  await seedCase({ branches: [branch], hours: OVERNIGHT_HOURS, customer, phone: '+96550000441', session, occurredAt: '2026-06-14T21:30:00Z', requestId: seedId(4444), businessDate: '2026-06-15', dueAt: '2026-06-14T22:30:00Z', sendDeadline: '2026-06-15T23:30:00Z' });
+  // الطلب الحالي مُطالب به: المطالبة تثبت أن الزيارة سُجّلت قبلها، لا أنها تخصّ يومه.
   await owner`UPDATE rating_requests SET status = 'SENDING', token_hash = decode(repeat('ef', 32), 'hex'), token_key_version = 1,
     claimed_at = '2026-06-14T22:30:00Z'::timestamptz, expires_at = '2026-06-21T22:30:00Z'::timestamptz, ready_event_id = id
     WHERE company_id = ${A.company} AND id = ${seedId(4444)}`;
@@ -390,7 +393,7 @@ it('PP-286 T-3: a claimed current-day request does not stamp an overnight-tail v
   expect(await readStamped(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
 });
 
-/** ÙŠØ¹Ø¨Ù‘Ø¦ Ø£ÙŠØ§Ù… Ø§Ù„Ø²ÙŠØ§Ø±Ø§Øª ÙˆÙŠÙ‚Ø±Ø£ Ù…Ø§ Ø®ÙØ²Ù‘Ù† Ù„Ù„Ø¹Ù…ÙŠÙ„. */
+/** يعبّئ أيام الزيارات ويقرأ ما خُزّن للعميل. */
 async function backfillRows(customer: string): Promise<StampedRow[]> {
   await backfillServiceSessionRatingRequestDays(owner, db);
   return readStamped(customer);
@@ -398,17 +401,18 @@ async function backfillRows(customer: string): Promise<StampedRow[]> {
 
 it('PP-286 T-3: an unclaimed request proves nothing for a visit recorded after it was computed', async () => {
   const branch = seedId(4451), session = seedId(4452), customer = seedId(4453);
-  // Ø°ÙŠÙ„ ÙØªØ±Ø© Ø§Ù„Ù„ÙŠÙ„: Ø²ÙŠØ§Ø±Ø© 00:30 local Ø¹Ù„Ù‰ 2026-06-15 ØªÙ†ØªÙ…ÙŠ Ù„ÙŠÙˆÙ… 2026-06-14. ÙˆØ·Ù„Ø¨ Ø°Ù„Ùƒ Ø§Ù„ÙŠÙˆÙ… ØºÙŠØ±
-  // Ù…Ø³Ù‚ÙˆÙØŒ ÙÙ…ÙˆØ¹Ø¯ Ø§Ø³ØªØ­Ù‚Ø§Ù‚Ù‡ 22:30Z Ø£ÙŠ Ø£Ù† Ù„Ø­Ø¸Ø© Ø¬Ø¯ÙˆÙ„ØªÙ‡ 21:30ZØŒ ÙˆØ§Ù„Ø²ÙŠØ§Ø±Ø© Ø³ÙØ¬Ù‘Ù„Øª 21:45Z Ø¨Ø¹Ø¯ Ø­Ø³Ø§Ø¨Ù‡.
+  // ذيل فترة الليل: زيارة 00:30 local على 2026-06-15 تنتمي ليوم 2026-06-14. وطلب ذلك اليوم غير
+  // مسقوف، فموعد استحقاقه 22:30Z أي أن لحظة جدولته 21:30Z، والزيارة سُجّلت 21:45Z بعد حسابه.
   await seedCase({ branches: [branch], hours: OVERNIGHT_HOURS, customer, phone: '+96550000451', session, occurredAt: '2026-06-14T21:30:00Z', recordedAt: '2026-06-14T21:45:00Z', requestId: seedId(4454), businessDate: '2026-06-14', dueAt: '2026-06-14T22:30:00Z', sendDeadline: '2026-06-14T23:30:00Z' });
   expect(await backfillRows(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
 });
 
 it('PP-286 T-3: an ambiguous legacy overnight stays unstamped when the next day has a competing request', async () => {
   const branch = seedId(4461), session = seedId(4462), customer = seedId(4463);
-  // Ø³Ø§Ø¹Ø§Øª Ø§Ù„ÙØ±Ø¹ ØµØ§Ø±Øª Ù†Ù‡Ø§Ø±ÙŠØ©ØŒ Ù„ÙƒÙ† Ø·Ù„Ø¨ Ø§Ù„ÙŠÙˆÙ… Ø§Ù„Ù…Ø¯Ù†ÙŠ Ø§Ù„Ø³Ø§Ø¨Ù‚ Ù…Ø­ÙÙˆØ¸ Ø¨Ø¥ØºÙ„Ø§Ù‚ Ù„ÙŠÙ„ÙŠ 02:00 ÙˆÙ…ÙˆØ¹Ø¯ Ù…Ø³Ù‚ÙˆÙ
-  // Ø¹Ù„ÙŠÙ‡ØŒ ÙÙ„Ø§ ÙŠØ«Ø¨Øª Ø´Ù…Ù„ Ø§Ù„Ø²ÙŠØ§Ø±Ø©ØŒ ÙˆÙŠØ¨Ù‚Ù‰ ØºØ§Ù…Ø¶Ø§Ù‹.
+  // ساعات الفرع صارت نهارية، لكن طلب اليوم المدني السابق محفوظ بإغلاق ليلي 02:00 وموعد مسقوف
+  // عليه، فلا يثبت شمل الزيارة، ويبقى غامضاً.
   await seedCase({ branches: [branch], hours: DAYTIME_HOURS, customer, phone: '+96550000461', session, occurredAt: '2026-06-14T21:15:00Z', requestId: seedId(4464), businessDate: '2026-06-14', dueAt: '2026-06-14T23:30:00Z', sendDeadline: '2026-06-15T00:00:00Z' });
   await owner`INSERT INTO rating_requests (company_id,id,business_id,customer_id,business_date,branch_id,due_at,send_deadline,status) VALUES (${A.company},${seedId(4465)},${A.business},${customer},'2026-06-15',${branch},'2026-06-15T15:00:00Z','2026-06-15T20:29:00Z','SCHEDULED')`;
   expect(await backfillRows(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
 });
+

@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import postgres from 'postgres';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -8,6 +9,8 @@ import { seedTwoTenants, TENANT, USER } from '../../test/tenancy-fixtures.ts';
 import { seedOrders, ORDER_IDS as ids } from '../../test/orders-fixture.ts';
 
 let testDb: TestDatabase, db: Database, owner: postgres.Sql;
+const asApp = (query: ReturnType<typeof sql>) =>
+  db.withTenant(A.company, (tx) => tx.execute(query), { userId: USER });
 const { A } = TENANT;
 const fresh = '01920000-0000-7000-8000-000000005099';
 
@@ -52,16 +55,20 @@ async function readStamped(customer: string): Promise<StampedRow[]> {
 }
 
 /**
- * ينتظر أن تُحجب كتابةٌ فعلاً خلف قفل، فيرى الاختبار الحجبَ لا مجرد تأخّر.
+ * ينتظر أن تُحجب كتابةٌ فعلاً خلف قفل في قاعدة بيانات هذا الاختبار، فيرى الاختبار الحجبَ لا
+ * مجرد تأخّر: المراقب مقصور على `datname = current_database()` ومستثنٍ اتصاله هو، ويتوقع نص
+ * الاستعلام المحجوب تحديداً فلا يحسبه استعلام آخر محجوب في القاعدة المشتركة.
  *
- * @returns نصوص الاستعلامات المحجوبة خلف قفل، أو نص فارغ إن لم يُحجب شيء
+ * @param expected جزء نص الاستعلام المحجوب المتوقع
+ * @returns نص الاستعلام المحجوب، أو نص فارغ إن لم يُحجب شيء
  */
-async function waitForLockedBackend(): Promise<string> {
+async function waitForLockedBackend(expected: string): Promise<string> {
   const deadline = Date.now() + 5000;
   for (;;) {
     const rows = await owner<{ text: string }[]>`
-      SELECT COALESCE((SELECT string_agg(query, ' | ') FROM pg_stat_activity
-        WHERE wait_event_type = 'Lock' AND state = 'active'), '') AS text`;
+      SELECT COALESCE(string_agg(query, ' | '), '') AS text FROM pg_stat_activity
+       WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
+         AND pid <> pg_backend_pid() AND query LIKE ${'%' + expected + '%'}`;
     const text = rows[0]?.text ?? '';
     if (text.length > 0) return text;
     if (Date.now() > deadline) return '';
@@ -214,16 +221,19 @@ it('PP-286 T-3: the backfill waits for a concurrent change of the request deadli
   await updated;
   let finished = false;
   const backfill = backfillServiceSessionRatingRequestDays(owner, db).then((r) => { finished = true; return r; });
+  const failures: unknown[] = [];
   try {
-    // التعبئة محجوبة فعلاً خلف قفل الطلب، لا متأخرة فقط. ونصّ الاستعلام المحجوب مبتور بحد
-    // PostgreSQL، فنتحقق من قراءة الدليل لا من ذيل الجملة.
-    expect(await waitForLockedBackend()).toContain('FROM rating_requests AS r');
+    // التعبئة محجوبة فعلاً خلف قفل الطلب، لا متأخرة فقط. والمراقب مقصور على قاعدة بيانات هذا
+    // الاختبار ويتوقع جملة قراءة الدليل بعينها، فنتحقق من قراءة الدليل لا من ذيل جملة أخرى.
+    expect(await waitForLockedBackend('FROM rating_requests AS r')).toContain('FROM rating_requests AS r');
     expect(finished).toBe(false);
   } finally {
     releaseUpdate();
-    await Promise.all([change, backfill]);
+    for (const entry of await Promise.allSettled([change, backfill]))
+      if (entry.status === 'rejected') failures.push(entry.reason);
     await changeOwner.end();
   }
+  if (failures.length > 0) throw failures[0];
   expect(await readStamped(customer)).toEqual([{ id: session, day: '2026-06-14', cutoff: '2026-06-14 22:00:00+00' }]);
 });
 
@@ -255,15 +265,21 @@ it('PP-286 T-3: the backfill locks only the request keys the batch needs', async
     await updateGate;
   });
   await updated;
-  const settled = await Promise.race([
-    backfillServiceSessionRatingRequestDays(owner, db).then(() => 'done'),
-    delay(5000).then(() => 'blocked'),
-  ]);
-  releaseUpdate();
-  await change;
-  await changeOwner.end();
+  const backfill = backfillServiceSessionRatingRequestDays(owner, db).then(() => 'done' as const);
+  const failures: unknown[] = [];
+  const outcome = await (async () => {
+    try {
+      return await Promise.race([backfill, delay(5000).then(() => 'blocked' as const)]);
+    } finally {
+      releaseUpdate();
+      for (const entry of await Promise.allSettled([change, backfill]))
+        if (entry.status === 'rejected') failures.push(entry.reason);
+      await changeOwner.end();
+    }
+  })();
+  if (failures.length > 0) throw failures[0];
   // التعبئة لا تقفل إلا مفاتيح الدفعة، فطلب 16 يونيو غير المرتبط بزيارتها لا يحجبها.
-  expect(settled).toBe('done');
+  expect(outcome).toBe('done');
 });
 
 it('PP-286 T-3: the pre-0273 write path commits on the migrated schema before the worker is recreated', async () => {
@@ -271,14 +287,16 @@ it('PP-286 T-3: the pre-0273 write path commits on the migrated schema before th
   await owner.begin(async (tx) => {
     await tx`INSERT INTO branches (company_id,id,business_id,name_en,timezone,opening_hours) VALUES (${A.company},${branch},${A.business},'Legacy branch','Asia/Kuwait',${tx.json(DAYTIME_HOURS)})`;
     await tx`INSERT INTO customers (company_id,id,name,phone,locale,created_at,updated_at) VALUES (${A.company},${customer},'Legacy','+965500005651','en',now(),now())`;
-    // مسار الكتابة القديم: لا يذكر أعمدة الكوكورت ولا حدود التسجيل، فيأخذ القيم الافتراضية.
-    await tx`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late)
-      VALUES (${A.company},${session},${A.business},${branch},${customer},'Legacy','***651',${USER},${ids.membership},'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14','Asia/Kuwait',false)`;
     await tx`INSERT INTO rating_requests (company_id,id,business_id,customer_id,business_date,branch_id,due_at,send_deadline,status)
       VALUES (${A.company},${requestId},${A.business},${customer},'2026-06-14',${branch},'2026-06-14T11:00:00Z','2026-06-14T21:00:00Z','SCHEDULED')`;
-    // مسار التحديث القديم: تغيير موعد الطلب النهائي، وهو ما كانت تفعله نسخة العامل القديمة.
-    await tx`UPDATE rating_requests SET send_deadline = '2026-06-14T22:00:00Z'::timestamptz WHERE company_id = ${A.company} AND id = ${requestId}`;
   });
+  // مسار الكتابة القديم: لا يذكر أعمدة الكوكورت ولا حدود التسجيل، فيأخذ القيم الافتراضية. وهو
+  // يكتب بدور العامل القديم (pospay_app) داخل معاملة المستأجر، لا باتصال المالك، فالاختبار
+  // يثبت أن ذلك الدور ما زال يستطيع الكتابة على المخطط بعد الترحيل.
+  await asApp(sql`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late)
+    VALUES (${A.company},${session},${A.business},${branch},${customer},'Legacy','***651',${USER},${ids.membership},'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14','Asia/Kuwait',false)`);
+  // مسار التحديث القديم: تغيير موعد الطلب النهائي، وهو ما كانت تفعله نسخة العامل القديمة.
+  await asApp(sql`UPDATE rating_requests SET send_deadline = '2026-06-14T22:00:00Z'::timestamptz WHERE company_id = ${A.company} AND id = ${requestId}`);
   const rows = await owner<{ preCutover: boolean; day: string | null }[]>`
     SELECT rating_pre_cutover AS "preCutover", rating_request_day::text AS day
     FROM service_sessions WHERE company_id = ${A.company} AND id = ${session}`;
@@ -310,19 +328,52 @@ it('PP-286 T-3: the pre-0273 write path waits for the migration table lock and c
     await lockGate;
   });
   await locked;
-  const write = owner.begin(async (tx) => {
-    // مسار الكتابة القديم ينتظر قفل الترحيل ثم يكتب بعد إفلاته.
-    await tx`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late)
-      VALUES (${A.company},${session},${A.business},${branch},${customer},'Legacy','***661',${USER},${ids.membership},'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14','Asia/Kuwait',false)`;
-  });
+  // مسار الكتابة القديم ينتظر قفل الترحيل ثم يكتب بعد إفلاته، بدور العامل القديم وداخل معاملة
+  // المستأجر، لا باتصال المالك.
+  const write = asApp(sql`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late)
+    VALUES (${A.company},${session},${A.business},${branch},${customer},'Legacy','***661',${USER},${ids.membership},'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14T10:00:00Z'::timestamptz,'2026-06-14','Asia/Kuwait',false)`);
+  const failures: unknown[] = [];
   try {
-    // الكتابة القديمة محجوبة فعلاً خلف قفل الترحيل، لا مجرد تأخّر زمني.
-    expect(await waitForLockedBackend()).toContain('INSERT INTO service_sessions');
+    // الكتابة القديمة محجوبة فعلاً خلف قفل الترحيل، لا مجرد تأخّر زمني، والمراقب يتوقع جملة
+    // الكتابة نفسها في قاعدة بيانات هذا الاختبار.
+    expect(await waitForLockedBackend('INSERT INTO service_sessions')).toContain(
+      'INSERT INTO service_sessions',
+    );
   } finally {
     releaseLock();
-    await Promise.all([migrationLock, write]);
+    for (const entry of await Promise.allSettled([migrationLock, write]))
+      if (entry.status === 'rejected') failures.push(entry.reason);
   }
+  if (failures.length > 0) throw failures[0];
   const rows = await owner<{ id: string }[]>`
     SELECT id FROM service_sessions WHERE company_id = ${A.company} AND id = ${session}`;
   expect(rows).toHaveLength(1);
+});
+
+it('PP-286 T-3: the persisted proof decides the day even when the branch hours were edited afterwards', async () => {
+  const branch = seedId(4471), session = seedId(4472), customer = seedId(4473);
+  // ساعات الفرع صارت ليلية في يوم 14 يونيو (18:00-02:00)، فالزيارة الليلية 00:30 local في
+  // 15 يونيو تقع في ذيل ذلك اليوم civilاً، بينما يثبّت طلب 15 يونيو المحفوظ أنّها زيارته.
+  const editedHours: SeededHours = [
+    { weekday: 7, intervals: [{ opens: '18:00', closes: '02:00' }] },
+    ...DAYTIME_HOURS.filter((day) => day.weekday !== 7),
+  ];
+  await seedCase({ branches: [branch], hours: editedHours, customer, phone: '+96550000471', session, occurredAt: '2026-06-14T21:30:00Z', requestId: seedId(4474), businessDate: '2026-06-15', dueAt: '2026-06-14T22:30:00Z', sendDeadline: '2026-06-15T20:30:00Z' });
+  // اليوم يثبته الدليل المحفوظ وحده: الموعد غير مسقوف بسقف الإغلاق، والزيارة سُجِّلت قبل
+  // موعد الاستحقاق بساعة بالضبط، فتشملها لقطة الطلب.
+  expect(await backfillRows(customer)).toEqual([
+    { id: session, day: '2026-06-15', cutoff: '2026-06-15 20:30:00+00' },
+  ]);
+});
+
+it('PP-286 T-3: a previous-day request of another branch still blocks an ambiguous current day', async () => {
+  const visitBranch = seedId(4481), requestBranch = seedId(4482), session = seedId(4483), customer = seedId(4484);
+  // الزيارة في فرع الزائرة والطلبات في فرع آخر: طلب 14 يونيو مُطالب به بعد تسجيل الزيارة وإغلاقه
+  // الليلي المحفوظ يعبر منتصف الليل، فهو قادر على شمل الزيارة، والطلب الذي يثبت 15 يونيو في
+  // فرع آخر لا يُنقل حدّه إلى فرع الزيارة. فاليوم غامض ولا يُثبَّت.
+  await seedCase({ branches: [visitBranch, requestBranch], hours: DAYTIME_HOURS, customer, phone: '+96550000481', session, occurredAt: '2026-06-14T21:30:00Z', recordedAt: '2026-06-14T21:35:00Z', requestId: seedId(4485), businessDate: '2026-06-14', requestBranch, dueAt: '2026-06-14T18:00:00Z', sendDeadline: '2026-06-14T23:30:00Z' });
+  await claimRequest(seedId(4485), '2026-06-14T22:00:00Z');
+  await owner`INSERT INTO rating_requests (company_id,id,business_id,customer_id,business_date,branch_id,due_at,send_deadline,status) VALUES (${A.company},${seedId(4486)},${A.business},${customer},'2026-06-15',${requestBranch},'2026-06-15T15:00:00Z','2026-06-15T20:30:00Z','SCHEDULED')`;
+  await claimRequest(seedId(4486), '2026-06-15T01:00:00Z');
+  expect(await backfillRows(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
 });

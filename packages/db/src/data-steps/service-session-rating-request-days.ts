@@ -10,16 +10,6 @@ const MINUTE_MS = 60_000;
 const RATING_DELAY_MS = 60 * MINUTE_MS;
 const SEND_GRACE_MS = 30 * MINUTE_MS;
 
-interface OpeningIntervalValue {
-  readonly opens: string;
-  readonly closes: string;
-}
-
-interface OpeningDayValue {
-  readonly weekday: number;
-  readonly intervals: readonly OpeningIntervalValue[];
-}
-
 type SessionCandidateRow = {
   readonly id: string;
   readonly business_id: string;
@@ -27,7 +17,6 @@ type SessionCandidateRow = {
   readonly customer_id: string;
   readonly occurred_at: Date | string;
   readonly recorded_at: Date | string;
-  readonly opening_hours: unknown;
   readonly visit_timezone: string | null;
 };
 
@@ -72,6 +61,23 @@ export interface ServiceSessionRatingRequestDaysResult {
   readonly read: number;
   /** عدد الزيارات التي ثُبِّت يوم طلب التقييم لها. */
   readonly assigned: number;
+  /** عدد الزيارات التي بقيت بلا يوم مثبَّت، لكل سبب، بلا أي هوية. */
+  readonly unresolved: Readonly<Record<UnresolvedReason, number>>;
+}
+
+/**
+ * سبب بقاء الزيارة من كوكورت ما قبل القطع بلا يوم مثبَّت: عدّ مجمّع بلا أي هوية، فلا
+ * يكشف زيارة ولا عميلاً ولا شركة، ويكفي أن يقرأه المشغّل عدداً لكل سبب.
+ */
+export type UnresolvedReason =
+  /** لا طلب محفوظ يثبت الشمول، فلا يوم يُشتق من مواعيد الفرع الحالية. */
+  | 'NO_COVERAGE_PROOF'
+  /** الطلب اليومي يثبت الزيارة، والطلب السابق قادر على شملها، فاليوم غامض ولا يُثبَّت. */
+  | 'PREVIOUS_DAY_AMBIGUOUS';
+
+/** عدّاد تجميعي لأسباب بقاء الزيارة بلا يوم مثبَّت. */
+function emptyUnresolvedCounts(): Record<UnresolvedReason, number> {
+  return { NO_COVERAGE_PROOF: 0, PREVIOUS_DAY_AMBIGUOUS: 0 };
 }
 
 function toDate(value: Date | string): Date {
@@ -102,16 +108,6 @@ function addCivilDays(date: string, days: number): string {
   return new Date(Date.parse(`${date}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
 }
 
-function isoWeekdayOf(date: string): number {
-  const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
-  return weekday === 0 ? 7 : weekday;
-}
-
-function clockMinutes(clock: string): number {
-  const [hours = '0', minutes = '0'] = clock.split(':');
-  return Number(hours) * 60 + Number(minutes);
-}
-
 /**
  * حد التسجيل الموثوق للزيارة: لا يأتي إلا من الموعد النهائي المحفوظ في الطلب الذي أثبت يوم
  * الزيارة، وبشرط أن يكون ذلك الطلب لفرع الزيارة نفسه. مواعيد الفرع الحالية لا تثبت شيئاً عن
@@ -123,48 +119,12 @@ function trustedCutoffOf(visitBranchId: string, request: ParsedRequest | undefin
   return request.sendDeadline;
 }
 
-function parseOpeningHours(value: unknown): readonly OpeningDayValue[] | null {
-  if (!Array.isArray(value)) return null;
-  const days: OpeningDayValue[] = [];
-  for (const entry of value) {
-    if (typeof entry !== 'object' || entry === null) continue;
-    const candidate = entry as { weekday?: unknown; intervals?: unknown };
-    if (typeof candidate.weekday !== 'number' || !Array.isArray(candidate.intervals)) continue;
-    const intervals: OpeningIntervalValue[] = [];
-    for (const item of candidate.intervals) {
-      if (typeof item !== 'object' || item === null) continue;
-      const interval = item as { opens?: unknown; closes?: unknown };
-      if (typeof interval.opens === 'string' && typeof interval.closes === 'string') {
-        intervals.push({ opens: interval.opens, closes: interval.closes });
-      }
-    }
-    days.push({ weekday: candidate.weekday, intervals });
-  }
-  return days;
-}
-
 function branchRequestDayOf(
   occurredAt: Date,
   timeZone: string,
-  openingHours: unknown,
-): { readonly localDate: string; readonly previousDate: string; readonly branchDay: string } {
+): { readonly localDate: string; readonly previousDate: string } {
   const local = localParts(occurredAt, timeZone);
-  const previousDate = addCivilDays(local.date, -1);
-  const parsedHours = parseOpeningHours(openingHours);
-  if (parsedHours === null || parsedHours.length === 0) {
-    return { localDate: local.date, previousDate, branchDay: local.date };
-  }
-  const previousDay = parsedHours.find((day) => day.weekday === isoWeekdayOf(previousDate));
-  const inOvernightTail = previousDay?.intervals.some(
-    (interval) =>
-      clockMinutes(interval.closes) < clockMinutes(interval.opens) &&
-      local.minutes < clockMinutes(interval.closes),
-  );
-  return {
-    localDate: local.date,
-    previousDate,
-    branchDay: inOvernightTail === true ? previousDate : local.date,
-  };
+  return { localDate: local.date, previousDate: addCivilDays(local.date, -1) };
 }
 
 /**
@@ -173,14 +133,19 @@ function branchRequestDayOf(
  * لحظة جدولته معروفة قبل موعد الاستحقاق بساعة — وأن تكون الزيارة قد سُجِّلت قبل تلك اللحظة؛
  * فالطلب لم يرَ ما سُجّل بعد حسابه.
  */
-function requestProvesCoverage(recordedAt: Date, request: ParsedRequest, closeMs: number): boolean {
+function requestProvesCoverage(
+  recordedAt: Date,
+  request: ParsedRequest,
+  closeMs: number | null,
+): boolean {
   if (request.claimedAt !== null) return recordedAt.getTime() <= request.claimedAt.getTime();
+  if (closeMs === null) return false;
   if (request.dueAt.getTime() >= closeMs) return false;
   return recordedAt.getTime() <= request.dueAt.getTime() - RATING_DELAY_MS;
 }
 
 /**
- * ذيل فترة الليل: زيارة تقع قبل وقت الإغلاق الليلي المحفوظ في يوم الطلب، فأنها من اليوم
+ * ذيل فترة الليل: زيارة تقع قبل وقت الإغلاق الليلي المحفوظ في يوم الطلب، فإنها من اليوم
  * المدني السابق لا من يومه، فلا يثبت طلبُ اليوم انتماءها.
  */
 function fallsInOvernightTail(
@@ -225,13 +190,12 @@ function matchesOvernightFallback(
  * الزيارة لا يمكن أن يكون شملها، فهذا عدم تطابق قاطع لا غموض.
  */
 function previousDayCouldHaveCovered(
-  branchId: string,
   occurredAt: Date,
   recordedAt: Date,
   previousDate: string,
   prevReq: ParsedRequest,
 ): boolean {
-  if (prevReq.branchId !== branchId || prevReq.sendDeadline === null) return false;
+  if (prevReq.sendDeadline === null) return false;
   if (prevReq.claimedAt !== null && recordedAt.getTime() > prevReq.claimedAt.getTime()) return false;
   const closeMs = prevReq.sendDeadline.getTime() - SEND_GRACE_MS;
   if (localParts(new Date(closeMs), prevReq.requestTimeZone).date <= previousDate) return false;
@@ -262,6 +226,13 @@ function matchesDirectPreviousDay(
  * مطابقة طلب اليوم على الدليل المحفوظ وحده: موعد نهائي محفوظ يحدّ لحظة الزيارة، وإثبات
  * الشمول نفسه، ولا ذيل فترة الليل — فزيارةٌ قبل الإغلاق الليلي المحفوظ في يوم الطلب من اليوم
  * المدني السابق، فلا يثبت طلبُ اليوم انتماءها.
+ *
+ * ومهلة التسجيل البالغة ثلاثين دقيقة بعد الإغلاق مقبولة: فالزيارة التي وقعت في المهلة تُقبل
+ * بدليل الطلب المحفوظ، وهي القاعدة نفسها في المسار الحي. وذيل فترة الليل يبقى محميّاً: هو من
+ * اليوم المدني السابق لا من يوم الطلب، فلا يقبله طلبُ اليوم.
+ *
+ * وطلبٌ بلا موعد نهائي محفوظ لا سقف له ولا مهلة، فيبقى الدليل المحفوظ الوحيد هو لحظة
+ * المطالبات: مُطالب به يثبت شمول الزيارة، وغير مُطالب به لا يثبت شيئاً.
  */
 function matchesCurrentDayRequest(
   occurredAt: Date,
@@ -269,58 +240,63 @@ function matchesCurrentDayRequest(
   currReq: ParsedRequest | undefined,
 ): boolean {
   if (currReq === undefined) return false;
-  if (currReq.sendDeadline === null) return false;
+  if (currReq.sendDeadline === null) return requestProvesCoverage(recordedAt, currReq, null);
   const closeMs = currReq.sendDeadline.getTime() - SEND_GRACE_MS;
   if (fallsInOvernightTail(occurredAt, closeMs, currReq)) return false;
-  if (occurredAt.getTime() >= closeMs) return false;
+  if (occurredAt.getTime() > closeMs + SEND_GRACE_MS) return false;
   return requestProvesCoverage(recordedAt, currReq, closeMs);
 }
 
+/**
+ * حسم يوم الزيارة من الدليل المحفوظ وحده: لا مواعيد الفرع الحالية ولا حساب اليوم المحلي
+ * يقرّران شيئاً. واليوم المرشَّح إما اليوم المدني المحسوب من تاريخ الزيارة في منطقتها، وإما
+ * اليوم المدني قبله، والقرار بينهما من الطلب الذي يثبت الشمول.
+ *
+ * فإن ثبت اليوم السابق من الدليل، فثبِّت؛ وإلا فإن ثبت اليوم المحسوب من الدليل، فثبِّت ما لم
+ * يكن الطلب السابق قادراً على شمل الزيارة — فغموضه يمنع تثبيت يوم على أساس توقيت الطلب التالي
+ * وحده. وما لم يثبت أي طلب، فتبقى الزيارة بلا يوم مثبَّت، وهي نافذة في المسار الحي لا في
+ * التعبئة.
+ */
 function resolveSessionDay(
   row: SessionCandidateRow,
   byCustomerDay: ReadonlyMap<string, ParsedRequest>,
-): { readonly day: string; readonly cutoff: Date | null } | null {
+): { readonly day: string; readonly cutoff: Date | null } | { readonly unresolved: UnresolvedReason } {
   const timeZone = row.visit_timezone ?? 'Asia/Kuwait';
   const occurredAt = toDate(row.occurred_at);
   const recordedAt = toDate(row.recorded_at);
-  const { localDate, previousDate, branchDay } = branchRequestDayOf(
-    occurredAt,
-    timeZone,
-    row.opening_hours,
-  );
+  const { localDate, previousDate } = branchRequestDayOf(occurredAt, timeZone);
   const keyPrefix = `${row.business_id}|${row.customer_id}|`;
   const prevReq = byCustomerDay.get(`${keyPrefix}${previousDate}`);
   const currReq = byCustomerDay.get(`${keyPrefix}${localDate}`);
-  const currMatches = matchesCurrentDayRequest(occurredAt, recordedAt, currReq);
 
-  if (prevReq !== undefined) {
-    if (matchesOvernightFallback(row.branch_id, occurredAt, recordedAt, previousDate, prevReq)) {
-      return { day: previousDate, cutoff: trustedCutoffOf(row.branch_id, prevReq) };
-    }
-    if (
-      branchDay === previousDate &&
-      matchesDirectPreviousDay(occurredAt, recordedAt, prevReq)
-    ) {
-      if (currMatches && currReq?.claimedAt !== null) return null;
-      return { day: previousDate, cutoff: trustedCutoffOf(row.branch_id, prevReq) };
-    }
+  // الاسترداد الليلي لنفس فرع الزيارة: الدليل المحفوظ وحده، والحدّ من فرع الزيارة نفسه.
+  if (
+    prevReq !== undefined &&
+    matchesOvernightFallback(row.branch_id, occurredAt, recordedAt, previousDate, prevReq)
+  ) {
+    return { day: previousDate, cutoff: trustedCutoffOf(row.branch_id, prevReq) };
   }
-  if (branchDay === localDate && currMatches) {
-    // التغطية الليلية التاريخية الغامضة: إن كان الطلب السابق قادراً على شمل الزيارة لكنه لا
-    // يثبتها، فلا يُكتب لليوم التالي يوم ثابت على أساس توقيت الطلب الحالي وحده، وتبقى الزيارة
-    // بلا يوم مثبَّت تُحسم وقت التشغيل بساعات الفرع الفعلية.
-    const ambiguous =
+  // مطابقة اليوم المدني السابق على الدليل المحفوظ وحده، بلا شرط على الفرع: فالطلب يثبت يوم
+  // العميل، والحدّ وحده لا يُستعير من فرع آخر فيبقى فارغاً.
+  if (prevReq !== undefined && matchesDirectPreviousDay(occurredAt, recordedAt, prevReq)) {
+    return { day: previousDate, cutoff: trustedCutoffOf(row.branch_id, prevReq) };
+  }
+  // مطابقة اليوم المحسوب على الدليل المحفوظ وحده.
+  if (matchesCurrentDayRequest(occurredAt, recordedAt, currReq)) {
+    // التغطية الليلية التاريخية الغامضة: إن كان الطلب السابق قادراً على شمل الزيارة — ولو من
+    // فرع آخر — فلا يُكتب لليوم المحسوب يوم ثابت على أساس توقيت الطلب الحالي وحده، وتبقى
+    // الزيارة بلا يوم مثبَّت.
+    if (
       prevReq !== undefined &&
-      previousDayCouldHaveCovered(row.branch_id, occurredAt, recordedAt, previousDate, prevReq);
-    if (ambiguous) return null;
+      previousDayCouldHaveCovered(occurredAt, recordedAt, previousDate, prevReq)
+    ) {
+      return { unresolved: 'PREVIOUS_DAY_AMBIGUOUS' };
+    }
     return { day: localDate, cutoff: trustedCutoffOf(row.branch_id, currReq) };
   }
-  // ذيل فترة الليل يتبع يوم بدايته: طلب اليوم المُطالب به يثبت فقط أن الزيارة سُجّلت قبل المطالبة،
-  // لا أنها تخصّ يومه، فقد استثنى حساب اليوم وقت المطالبة الزيارات الليلية لما قبله. فلا يُثبَّت
-  // للزيارة يوم اليوم المحسوب محلياً إلا بدليلٍ يغطيها فعلاً، وإلا بقيت بلا يوم مثبَّت وتُحسم وقت
-  // التشغيل بساعات الفرع الفعلية.
-  return null;
+  return { unresolved: 'NO_COVERAGE_PROOF' };
 }
+
 
 /**
  * يقرأ طلبات التقييم المرشَّحة دليلاً على تغطية الزيارات، مقفلاً صفوفها بترتيب معرّف فريد
@@ -343,11 +319,7 @@ async function loadCandidateRequests(
   >();
   for (const row of rows) {
     const timeZone = row.visit_timezone ?? 'Asia/Kuwait';
-    const { localDate, previousDate } = branchRequestDayOf(
-      toDate(row.occurred_at),
-      timeZone,
-      row.opening_hours,
-    );
+    const { localDate, previousDate } = branchRequestDayOf(toDate(row.occurred_at), timeZone);
     for (const businessDate of [previousDate, localDate]) {
       keys.set(`${row.business_id}|${row.customer_id}|${businessDate}`, {
         businessId: row.business_id,
@@ -437,11 +409,16 @@ async function backfillCompanyBatch(
   tx: Tx,
   companyId: string,
   afterId: string | null,
-): Promise<{ readonly read: number; readonly assigned: number; readonly lastId: string | null }> {
+): Promise<{
+  readonly read: number;
+  readonly assigned: number;
+  readonly unresolved: Record<UnresolvedReason, number>;
+  readonly lastId: string | null;
+}> {
   const afterFilter = afterId === null ? sql`TRUE` : sql`s.id > ${afterId}::uuid`;
   const rows = await tx.execute<SessionCandidateRow>(sql`
     SELECT s.id, s.business_id, s.branch_id, s.customer_id, s.occurred_at, s.recorded_at,
-           b.opening_hours, COALESCE(b.timezone, bu.timezone) AS visit_timezone
+           COALESCE(b.timezone, bu.timezone) AS visit_timezone
     FROM service_sessions AS s
     JOIN branches AS b ON b.company_id = s.company_id AND b.business_id = s.business_id AND b.id = s.branch_id
     JOIN businesses AS bu ON bu.company_id = b.company_id AND bu.id = b.business_id
@@ -451,24 +428,33 @@ async function backfillCompanyBatch(
     ORDER BY s.id ASC
     LIMIT ${BATCH_SIZE}
   `);
-  if (rows.length === 0) return { read: 0, assigned: 0, lastId: null };
+  if (rows.length === 0)
+    return { read: 0, assigned: 0, unresolved: emptyUnresolvedCounts(), lastId: null };
   const requests = await loadCandidateRequests(tx, companyId, rows);
+  const unresolved = emptyUnresolvedCounts();
   const updates = rows.flatMap((row) => {
     const resolved = resolveSessionDay(row, requests);
-    return resolved === null ? [] : [{ id: row.id, day: resolved.day, cutoff: resolved.cutoff }];
+    if ('unresolved' in resolved) {
+      unresolved[resolved.unresolved] += 1;
+      return [];
+    }
+    return [{ id: row.id, day: resolved.day, cutoff: resolved.cutoff }];
   });
   const assigned = await bulkAssignSessionDays(tx, companyId, updates);
-  return { read: rows.length, assigned, lastId: rows.at(-1)?.id ?? null };
+  return { read: rows.length, assigned, unresolved, lastId: rows.at(-1)?.id ?? null };
 }
 
 /**
- * يعبّئ `service_sessions.rating_request_day` للزيارات السابقة التي تطابق طلب تقييم قائماً في معاملات
- * مستأجر محدودة الحجم (`withTenant` على `pospay_app`)، بالاعتماد على مواعيد فرع الزيارة نفسها لا على
- * `rating_requests.branch_id`، وتلمس كوكورت ما قبل القطع وحده (`rating_pre_cutover = true`).
+ * يعبّئ `service_sessions.rating_request_day` للزيارات السابقة التي يثبتها طلب تقييم محفوظ، في
+ * معاملات مستأجر محدودة الحجم (`withTenant` على `pospay_app`)، بالاعتماد على الدليل المحفوظ في
+ * `rating_requests` وحده لا على مواعيد فرع الزيارة ولا على `rating_requests.branch_id`، وتلمس
+ * كوكورت ما قبل القطع وحده (`rating_pre_cutover = true`).
+ *
+ * وما لا يثبته الدليل يبقى بلا يوم مثبَّت ويُعدّ بسببه، فتكتمل صورة التعبئة بلا هوية أي زيارة.
  *
  * @param owner اتصال الترحيل لاكتشاف معرفات الشركات فقط
  * @param app واجهة التطبيق المقيدة بعزل الشركات
- * @returns أعداد الشركات والزيارات المقروءة والموسومة دون أسماء
+ * @returns أعداد الشركات والزيارات المقروءة والموسومة وأسباب البقاء بلا يوم، دون أسماء
  */
 export async function backfillServiceSessionRatingRequestDays(
   owner: postgres.Sql,
@@ -479,7 +465,12 @@ export async function backfillServiceSessionRatingRequestDays(
   if (role?.bypass !== true) throw new ServiceSessionRatingRequestDaysRoleRefusedError();
 
   const companies = await owner<{ id: string }[]>`SELECT id FROM companies ORDER BY id`;
-  const counts = { companies: companies.length, read: 0, assigned: 0 };
+  const counts = {
+    companies: companies.length,
+    read: 0,
+    assigned: 0,
+    unresolved: emptyUnresolvedCounts(),
+  };
   for (const { id: companyId } of companies) {
     let afterId: string | null = null;
     for (;;) {
@@ -488,6 +479,8 @@ export async function backfillServiceSessionRatingRequestDays(
       );
       counts.read += batch.read;
       counts.assigned += batch.assigned;
+      for (const reason of Object.keys(counts.unresolved) as UnresolvedReason[])
+        counts.unresolved[reason] += batch.unresolved[reason];
       if (batch.lastId === null || batch.read < BATCH_SIZE) break;
       afterId = batch.lastId;
     }

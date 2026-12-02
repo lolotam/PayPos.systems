@@ -615,8 +615,11 @@ its row unstamped.
 same-branch request, the first assignment stores that request's persisted `send_deadline` as the visit's
 recording cutoff instead of a cutoff recomputed from the edited hours: the proven deadline is the bound that
 made the visit eligible, so the next claim keeps the visit and its performers. The deadline is never taken from
-`updated_at`, never from the recording timestamp, and never from another branch; a request of another branch may
-prove the day but never the bound.
+`updated_at`, never from the recording timestamp, and never from another branch. The live overnight recovery
+requires the **same branch** for the day and for the bound alike (`isCoveredByPreviousDayOvernightRequest` and
+`resolveUnassignedDay` both refuse a request of another branch). The `0274` backfill is the one place where a
+request of another branch may prove the **day** — its direct previous-day match is a customer-day proof, not an
+overnight-tail one — but it never takes the **bound** from another branch either, so the cutoff stays empty.
 
 *Ambiguous overnight stays unstamped in the backfill.* The `0274` data step distinguishes an ambiguous historical
 overnight from a definite mismatch: when the previous day's request could have covered the visit but cannot prove
@@ -697,22 +700,29 @@ occurred at or after the request's own close is not covered by that request, eve
 `send_deadline`, and the minimum due time applies to the direct match as well as to the overnight fallback. The current
 branch hours never widen a match.
 
-*Coverage proof applies to the current-day request too.* A current-day candidate needs a persisted deadline and the
-same coverage proof the live path uses: a claimed request proves coverage only for a visit recorded at or before
-`claimed_at`, an unclaimed request only when its stored `due_at` is not capped at the close and the visit was
-**recorded** no later than the request's scheduling instant. A request with no stored deadline proves neither the day
-nor the bound, so the visit stays unstamped.
+*Coverage proof applies to the current-day request too.* A current-day candidate needs the same coverage proof the
+live path uses: a claimed request proves coverage only for a visit recorded at or before `claimed_at`, an unclaimed
+request only when its stored `due_at` is not capped at the close and the visit was **recorded** no later than the
+request's scheduling instant. A request with no stored deadline has no close and no scheduling instant, so it proves
+nothing at all unless it was claimed: the claim snapshot is then the only persisted proof, and it proves the day but
+never a bound, so the cutoff stays empty.
 
-*Current hours do not attribute a historical overnight visit.* A current-day request whose persisted close is an
-overnight close cannot prove a visit that falls in its overnight tail: the tail belongs to the previous civil day, and
-the request's own day state excluded it. When the branch's hours were edited before the migration, that tail visit now
-computes to the current civil day, so without this rule the request's timing alone would freeze it on the wrong day. A
-visit whose persisted history cannot establish its day stays unstamped, and a pre-cutover visit then stays unresolved
-for good (2026-11-29 addendum).
+*The same-day request accepts the thirty-minute recording grace.* A visit that occurred inside the grace after the
+request's persisted close is still inside that request's day, so a claimed same-day request proves it. The overnight
+tail stays protected: the tail belongs to the previous civil day, and a request whose persisted close crosses midnight
+cannot prove a visit that falls in it.
+
+*The current hours attribute nothing.* The branch's present hours no longer gate a match, in either direction. A
+visit whose day is proved by a stored request keeps that day even when the hours were edited before the migration —
+under the old rule an edited branch left such a proved visit unstamped for good, and the live path and the backfill
+disagreed about the same visit. Conversely, hours that once favoured a day no request proves no longer give it one.
+The day comes from the persisted request evidence alone, and the branch hours are not read by the step at all.
 
 *Ambiguity is not mismatch.* The previous day's request vetoes a current-day attribution only while it could have
 covered the visit. A request claimed before the visit was recorded cannot have covered it, so the veto is not a veto:
-the current-day request that independently proves the visit keeps it.
+the current-day request that independently proves the visit keeps it. The veto does not depend on the branch: a request
+of another branch can still have covered the visit, so it keeps the day ambiguous, while the bound is never taken from
+another branch in any case.
 
 *Bounded request locks.* The backfill locks only the request rows it reads as evidence, and it now reads only the
 `(business_id, customer_id, business_date)` keys the batch actually needs — two candidate dates per visit. A backdated
@@ -722,7 +732,16 @@ worker's request updates beyond the batch. The lock order stays request-then-ses
 *Deterministic lock proof.* The concurrency regression test now uses a separate connection for the concurrent deadline
 change, observes the blocked evidence read in `pg_stat_activity` with a bounded wait instead of a fixed sleep, and
 releases the gate and closes the connection in `finally`. It therefore fails when the request lock is removed, and it
-never strands the owner transaction when the assertion fails.
+never strands the owner transaction when the assertion fails. The observer is scoped to the test's own database
+(`datname = current_database()`), excludes its own backend, and waits for the expected statement, so a blocked
+session of another worktree on the shared server can neither fail nor satisfy the assertion. The pre-`0273` write
+path runs as the runtime role inside the tenant transaction, not as the migration owner, so the test proves that the
+old application can still write on the migrated schema.
+
+*Every visit that stays without a stored day is counted.* The step prints one aggregate line with the number of
+visits that no request proves and the number that stay ambiguous, both without any identity: no company, no customer,
+no session, no row. The runbook records the line, so an operator can see the shape of the backfill without reading a
+single visit.
 
 *Old-worker compatibility.* The `0273` schema is additive: the pre-`0273` write path still commits on the migrated
 schema, because the new columns are nullable or defaulted, no runtime role gained a DML privilege on them, and the

@@ -191,12 +191,10 @@ export const REVIEWED_DATA_STEPS: Readonly<Record<string, DataStepEntry>> = {
     coverage: 'NONE',
     run: async (owner, app) => {
       try {
-        const { companies, read, assigned } = await backfillServiceSessionRatingRequestDays(
-          owner,
-          app,
-        );
+        const { companies, read, assigned, unresolved } =
+          await backfillServiceSessionRatingRequestDays(owner, app);
         console.log(
-          `[data-step:service-session-rating-request-days] companies=${companies} read=${read} assigned=${assigned}`,
+          `[data-step:service-session-rating-request-days] companies=${companies} read=${read} assigned=${assigned} unresolvedNoProof=${unresolved.NO_COVERAGE_PROOF} unresolvedAmbiguous=${unresolved.PREVIOUS_DAY_AMBIGUOUS}`,
         );
       } catch (error) {
         throw sanitizedStepError('service-session-rating-request-days', error);
