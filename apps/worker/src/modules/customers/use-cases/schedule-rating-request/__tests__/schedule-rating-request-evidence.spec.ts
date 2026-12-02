@@ -44,6 +44,7 @@ function useCaseWith(ports: Partial<ScheduleRatingRequestPorts>): ScheduleRating
         activeLines: async () => [],
         readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
         assignRequestDay: async (_tx, _c, _b, _s, requestDay, recordedCutoff) => ({
+          status: 'STORED',
           requestDay,
           recordedCutoff,
         }),
@@ -77,7 +78,7 @@ it('PP-286 T-3: the triggering visit keeps the verified recovery cutoff even wit
       readRecordedAt: async () => new Date('2026-10-03T21:40:00Z'),
       assignRequestDay: async (_tx, _c, _b, id, requestDay, recordedCutoff) => {
         assigned.push({ id, day: requestDay, cutoff: recordedCutoff });
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -130,7 +131,7 @@ it('PP-286 T-3: a revivable cancelled request proves neither the day nor the cut
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, id, requestDay, recordedCutoff) => {
         assigned.push({ id, day: requestDay, cutoff: recordedCutoff });
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,

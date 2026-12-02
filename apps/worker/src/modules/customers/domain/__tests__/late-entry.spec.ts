@@ -80,6 +80,36 @@ describe('isLateEntry historical cutoff', () => {
       }),
     ).toBe(false);
   });
+
+  it('PP-286 T-3: a visit that occurred before the current close keeps its request deadline', () => {
+    // الزيارة وقعت قبل الإغلاق الحالي، فليست في ذيل فترة الليل، والطلب المحفوظ يثبت أنها
+    // سُجِّلت قبل موعده النهائي: فلا يُرفض تسجيلها لمجرد أن ساعات الفرع قصرت إغلاقها.
+    const occurredAt = new Date('2026-10-05T18:45:00Z');
+    const requestDeadline = new Date('2026-10-05T20:30:00Z');
+    const shortened: OpeningHoursValue = [
+      { weekday: 1, intervals: [{ opens: '09:00', closes: '19:00' }] },
+    ];
+    expect(
+      isLateEntry(new Date('2026-10-05T19:40:00Z'), DAY, KUWAIT, shortened, occurredAt, {
+        request: requestDeadline,
+      }),
+    ).toBe(false);
+    expect(
+      isLateEntry(new Date('2026-10-05T20:31:00Z'), DAY, KUWAIT, shortened, occurredAt, {
+        request: requestDeadline,
+      }),
+    ).toBe(true);
+  });
+
+  it('PP-286 T-3: the request deadline never shortens the current-hours limit', () => {
+    const occurredAt = new Date('2026-10-05T18:45:00Z');
+    const earlyRequestDeadline = new Date('2026-10-05T18:00:00Z');
+    expect(
+      isLateEntry(new Date('2026-10-05T19:29:00Z'), DAY, KUWAIT, mondayHours, occurredAt, {
+        request: earlyRequestDeadline,
+      }),
+    ).toBe(false);
+  });
 });
 
 describe('trustedRecordedCutoff', () => {

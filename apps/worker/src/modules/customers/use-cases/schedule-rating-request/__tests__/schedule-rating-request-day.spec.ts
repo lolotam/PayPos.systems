@@ -51,6 +51,7 @@ function useCaseWith(ports: Partial<ScheduleRatingRequestPorts>): ScheduleRating
         activeLines: async () => [],
         readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
         assignRequestDay: async (_tx, _c, _b, _s, requestDay, recordedCutoff) => ({
+          status: 'STORED',
           requestDay,
           recordedCutoff,
         }),
@@ -79,7 +80,7 @@ it('PP-286 T-3: keeps the first calculated request day of a late triggering visi
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, id, requestDay, recordedCutoff) => {
         assigned.push(`${id}:${requestDay}`);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -140,7 +141,7 @@ it('PP-286 T-3: a late triggering visit keeps its first calculated day with an e
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, id, requestDay, recordedCutoff) => {
         assigned.push({ id, day: requestDay, cutoff: recordedCutoff });
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -175,7 +176,7 @@ it('PP-286 T-3: a late triggering visit keeps its first calculated day with a re
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, id, requestDay, recordedCutoff) => {
         assigned.push(`${id}:${requestDay}`);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -221,7 +222,7 @@ it('PP-286 T-3: a cancelled previous-day request fails the locked legacy recheck
       readRecordedAt: async () => new Date('2026-10-05T21:15:00Z'),
       assignRequestDay: async (_tx, _c, _b, id, requestDay, recordedCutoff) => {
         assigned.push(`${id}:${requestDay}`);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -266,7 +267,7 @@ it('PP-286 T-3: stamps the trusted recording cutoff of the visit own branch with
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, _id, requestDay, recordedCutoff) => {
         cutoffs.push(recordedCutoff);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -301,7 +302,7 @@ it('PP-286 T-3: a branch without a known close gets no trusted recording cutoff'
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, _id, requestDay, recordedCutoff) => {
         cutoffs.push(recordedCutoff);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -341,7 +342,7 @@ it.each([
       readRecordedAt: async () => new Date('2026-10-05T21:50:00Z'),
       assignRequestDay: async (_tx, _c, _b, _id, requestDay, recordedCutoff) => {
         cutoffs.push(recordedCutoff);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,

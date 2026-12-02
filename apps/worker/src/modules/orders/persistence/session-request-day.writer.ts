@@ -1,11 +1,18 @@
 import type { Tx } from '@pospay/db';
 import { sql } from 'drizzle-orm';
 
-/** القيم المحفوظة فعلياً على صف الزيارة بعد تثبيت يوم الطلب وحد تسجيل فرعها. */
-export interface StoredSessionRequestDay {
-  readonly requestDay: string;
-  readonly recordedCutoff: Date | null;
-}
+/**
+ * نتيجة تثبيت يوم الطلب: القيم المحفوظة على صف الزيارة، أو بقاؤها بلا يوم مثبَّت.
+ * الحالة الثانية هي نتيجة `PRE_CUTOVER_UNRESOLVED` بعينها: الزيارة من كوكورت ما قبل القطع
+ * ولم يثبُت لها يوم، فلا يُكتب لها يوم ولا حد، وتبقى بلا طلب تقييم ولا نسبة.
+ */
+export type SessionRequestDayWriteResult =
+  | { readonly status: 'STORED'; readonly requestDay: string; readonly recordedCutoff: Date | null }
+  | {
+      readonly status: 'PRE_CUTOVER_UNRESOLVED';
+      readonly requestDay: null;
+      readonly recordedCutoff: null;
+    };
 
 type StoredRequestDayRow = {
   readonly rating_request_day: string | null;
@@ -45,8 +52,9 @@ async function readStoredSessionRequestDay(
  * منفصل ومستأجر محدود، فتفوز الكتابة الأولى.
  *
  * والكتابة لا تمسّ زيارة من كوكورت ما قبل القطع: علامة `rating_pre_cutover` تجعلها غير قابلة
- * للتثبيت هنا، فتب الزيارة بلا يوم مثبَّت إلى الأبد — إلا إذا أثبتت خطوة التعبئة `0274` يومَها
- * فتصير محفوظاً على الصف كغيرها.
+ * للتثبيت هنا، فتبقى الزيارة بلا يوم مثبَّت إلى الأبد — إلا إذا أثبتت خطوة التعبئة `0274` يومَها
+ * فتصير محفوظاً على الصف كغيرها. وهذا هو مسار الرجوع الحقيقي: القراءة المنفصلة ترى أن اليوم
+ * ما زال فارغاً، فتردّ النتيجة `PRE_CUTOVER_UNRESOLVED` صريحةً بدل أن تبتلع الرفض.
  *
  * @param tx معاملة المستأجر
  * @param companyId الشركة المالكة للزيارة
@@ -54,7 +62,7 @@ async function readStoredSessionRequestDay(
  * @param sessionId معرّف الزيارة
  * @param requestDay يوم الطلب المحسوب لأول مرة بصيغة YYYY-MM-DD
  * @param recordedCutoff حد التسجيل الموثوق لفرع الزيارة أو null بلا إغلاق معروف
- * @returns القيم المحفوظة، أو null إن كانت الزيارة من كوكورت ما قبل القطع بلا يوم مثبَّت
+ * @returns القيم المحفوظة، أو `PRE_CUTOVER_UNRESOLVED` لزيارة من كوكورت ما قبل القطع بلا يوم مثبَّت
  */
 export async function assignSessionRequestDay(
   tx: Tx,
@@ -63,7 +71,7 @@ export async function assignSessionRequestDay(
   sessionId: string,
   requestDay: string,
   recordedCutoff: Date | null,
-): Promise<StoredSessionRequestDay | null> {
+): Promise<SessionRequestDayWriteResult> {
   const cutoff = recordedCutoff === null ? null : recordedCutoff.toISOString();
   const updated = await tx.execute<StoredRequestDayRow>(sql`
     UPDATE service_sessions
@@ -77,6 +85,7 @@ export async function assignSessionRequestDay(
   const row = updated[0];
   if (row !== undefined && row.rating_request_day !== null) {
     return {
+      status: 'STORED',
       requestDay: row.rating_request_day,
       recordedCutoff:
         row.rating_recorded_cutoff === null ? null : new Date(row.rating_recorded_cutoff),
@@ -84,8 +93,10 @@ export async function assignSessionRequestDay(
   }
   const stored = await readStoredSessionRequestDay(tx, companyId, businessId, sessionId);
   if (stored === null) throw new Error('SERVICE_SESSION_NOT_FOUND');
-  if (stored.rating_request_day === null) return null;
+  if (stored.rating_request_day === null)
+    return { status: 'PRE_CUTOVER_UNRESOLVED', requestDay: null, recordedCutoff: null };
   return {
+    status: 'STORED',
     requestDay: stored.rating_request_day,
     recordedCutoff:
       stored.rating_recorded_cutoff === null ? null : new Date(stored.rating_recorded_cutoff),

@@ -24,7 +24,7 @@ export interface BootstrapDatabase {
 export interface BootstrapDeps {
   db: BootstrapDatabase;
   daySessions: DaySessionsPort;
-  schedule: Pick<ScheduleRatingRequest, 'execute'>;
+  schedule: Pick<ScheduleRatingRequest, 'execute' | 'unresolvedPreCutover'>;
   clock: Clock;
   log(line: string): void;
 }
@@ -192,8 +192,10 @@ export async function runRatingBootstrap(
     deps.daySessions.countSince(tx, params.companyId, range),
   );
   const complete = covered === frozenExpected && verifiedExpected === frozenExpected;
+  // عدّ مجمّع للزيارات التي بقيت بلا يوم مثبَّت (نتيجة `PRE_CUTOVER_UNRESOLVED`): بلا أي هوية،
+  // فلا يكشف زائراً ولا عميلاً ولا شركة، وهو عدّاد التشغيل لا بديل عن قاعدة البيانات.
   deps.log(
-    `processed=${processed} alreadyDone=${alreadyDone} expected=${frozenExpected} verifiedExpected=${verifiedExpected} complete=${complete}`,
+    `processed=${processed} alreadyDone=${alreadyDone} expected=${frozenExpected} verifiedExpected=${verifiedExpected} preCutoverUnresolved=${deps.schedule.unresolvedPreCutover} complete=${complete}`,
   );
   return {
     range,

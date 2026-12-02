@@ -42,4 +42,5 @@ export const WORKER_LOG_EVENTS = [
   'rating claims schedule failed',
   'rating claims queue error',
   'rating claims job failed',
+  'rating pre-cutover visit left unresolved',
 ] as const;

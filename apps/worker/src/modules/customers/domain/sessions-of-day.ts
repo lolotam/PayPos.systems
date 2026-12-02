@@ -360,6 +360,19 @@ export interface AssignedRequestDay {
 }
 
 /**
+ * نتيجة تثبيت يوم طلب التقييم لزيارة: القيم المحفوظة على صفها، أو بقاؤها بلا يوم مثبَّت.
+ * الحالة الثانية هي `PRE_CUTOVER_UNRESOLVED` بعينها: الزيارة من كوكورت ما قبل القطع ولم يثبُت
+ * لها يوم، فلا تُنسب إلى طلب تقييم ولا تُطلب ولا تُنسب إلى منفذيه.
+ */
+export type AssignedRequestDayResult =
+  | { readonly status: 'STORED'; readonly requestDay: string; readonly recordedCutoff: Date | null }
+  | {
+      readonly status: 'PRE_CUTOVER_UNRESOLVED';
+      readonly requestDay: null;
+      readonly recordedCutoff: null;
+    };
+
+/**
  * يعكس أيام الطلب المثبَّتة حديثاً على البنود النشطة غير المحفوظ يومها بعد.
  *
  * @param lines البنود النشطة المقروءة داخل المعاملة

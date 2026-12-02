@@ -592,8 +592,11 @@ its row unstamped.
 same-branch request, the first assignment stores that request's persisted `send_deadline` as the visit's
 recording cutoff instead of a cutoff recomputed from the edited hours: the proven deadline is the bound that
 made the visit eligible, so the next claim keeps the visit and its performers. The deadline is never taken from
-`updated_at`, never from the recording timestamp, and never from another branch; a request of another branch may
-prove the day but never the bound.
+`updated_at`, never from the recording timestamp, and never from another branch. The live overnight recovery
+requires the **same branch** for the day and for the bound alike (`isCoveredByPreviousDayOvernightRequest` and
+`resolveUnassignedDay` both refuse a request of another branch). The `0274` backfill is the one place where a
+request of another branch may prove the **day** — its direct previous-day match is a customer-day proof, not an
+overnight-tail one — but it never takes the **bound** from another branch either, so the cutoff stays empty.
 
 **Addendum 2026-11-29 — PP-286 T-3 pre-cutover cohort marker (`service_sessions.rating_pre_cutover`).**
 
@@ -629,14 +632,25 @@ visit whose day the backfill proved keeps its stored day and is scheduled on it 
 visit recorded after the cutover is unaffected even when its own occurrence is backdated.
 
 *The writer is the second line of defence.* `assignSessionRequestDay` conditions its update on
-`rating_pre_cutover = false` and returns `null` when the visit has no stored day, so a runtime call can never stamp a
-pre-cutover visit. The scheduler and the claim drop such a visit from the day's session set instead of treating it as
-an unassigned one, so a refused write never turns into a day derived from the present hours. The `0274` backfill writes
-the proven day and its cutoff in its own bulk statement and is not affected by this guard; it only touches the
-pre-cutover cohort (`rating_pre_cutover = true`), so a visit recorded between the two migrations is left to the runtime
-rules.
+`rating_pre_cutover = false` and returns `PRE_CUTOVER_UNRESOLVED` when the visit has no stored day, so a
+runtime call can never stamp a pre-cutover visit. The scheduler and the claim drop such a visit from the day's session
+set instead of treating it as an unassigned one, so a refused write never turns into a day derived from the present
+hours. The `0274` backfill writes the proven day and its cutoff in its own bulk statement and is not affected by this
+guard; it only touches the pre-cutover cohort (`rating_pre_cutover = true`), so a visit recorded between the two
+migrations is left to the runtime rules.
+
+*The outcome is counted, not swallowed.* `PRE_CUTOVER_UNRESOLVED` is a decision the operator has to be able to see, so
+it is counted where it actually happens — on the writer's fallback path, when the separate scoped read finds the visit
+still without a stored day — and the count is carried out of the use case as an aggregate number with no identity in
+it: no company, no customer, no session, no row. The live consumer logs the running total and the bootstrap prints it in
+its summary line. The counting happens in the composition path, never inside the pure domain helper that recognises the
+cohort, and nothing about a rejected visit is written to a log line that could identify it.
 
 *Deployment.* `0273` and `0274` ship together: both run in the same `migrate` step of the DEP-1 pipeline before the
 upgraded worker starts, and `0273` alone is never deployed. The marker only means "before the cutover" if the cohort
 was sealed before any new visit could be recorded, and the backfill that proves the old days must have run before the
-upgraded worker reads the day state.
+upgraded worker reads the day state. The owner's card of 2026-12-02 (~01:40 Kuwait, «Drain كامل (المقترح)»,
+staging only) settles the cutover order: the in-flight rating consumers are drained, every old worker replica is
+verified stopped, a fresh PP-129 snapshot is taken, then `0273` and `0274` run in one and the same `migrate` step, and
+only then does the new worker start. The old worker stays stopped for the whole window, because it would otherwise keep
+writing request rows that the backfill has already read as evidence.

@@ -54,6 +54,11 @@ export function trustedRecordedCutoff(
  * يُقاس على التسجيل مباشرةً، فلا تمدّه ساعات الفرع الحالية ولا حدود الطلبات الأخرى، لا حين
  * تطول ساعات الفرع ولا حين تُمسح. وغيابه لا يضيف أهلية فوق قاعدة الساعات الحالية وحد الطلب الخاص بفرع الزيارة.
  *
+ * وحد الطلب التاريخي المغطّي للزيارة يسري في كل الأحوال، لا في ذيل فترة الليل وحده: فالطلب
+ * المحفوظ يثبت أن الزيارة سُجِّلت قبل موعده النهائي، فلا يُرفض تسجيلها لمجرد أن ساعات الفرع
+ * الحالية قصرت إغلاقها. وهو مقيَّد بفرع الزيارة، فلا يُقاس على فرع آخر، وهو لا يشدّ الحدّ أبداً:
+ * فالساعات الحالية تبقى الحدّ الأقصر إن كان أقصر.
+ *
  * @param recordedAt لحظة تسجيل الزيارة لا لحظة حدوثها
  * @param requestDay يوم الطلب المثبَّت أو المحسوب
  * @param timeZone المنطقة الفعّالة للفرع
@@ -81,11 +86,11 @@ export function isLateEntry(
     localParts(occurredAt, timeZone).date > requestDay &&
     end.getTime() < occurredAt.getTime()
   ) {
-    cutoffMs = Math.max(
-      cutoffMs,
-      occurredAt.getTime() + RECORDING_GRACE_MS,
-      cutoffs?.request?.getTime() ?? 0,
-    );
+    cutoffMs = Math.max(cutoffMs, occurredAt.getTime() + RECORDING_GRACE_MS);
   }
+  // حد الطلب التاريخي المغطّي للزيارة: يرفع الحدّ ولا يشدّه، فلا يُرفض تسجيلٌ قبل موعده
+  // النهائي لمجرد أن ساعات الفرع الحالية قصرت إغلاقها، ولا يُقبل تسجيلٌ بعده.
+  const requestCutoff = cutoffs?.request ?? null;
+  if (requestCutoff !== null) cutoffMs = Math.max(cutoffMs, requestCutoff.getTime());
   return recordedAt.getTime() > cutoffMs;
 }

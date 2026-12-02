@@ -1,4 +1,7 @@
-import type { ActiveLine, AssignedRequestDay } from '../domain/sessions-of-day.ts';
+import type {
+  ActiveLine,
+  AssignedRequestDayResult,
+} from '../domain/sessions-of-day.ts';
 
 /** نطاق مجمد يمنع اختلاط كتابات حية جديدة بصفحات الـ bootstrap. */
 export interface BootstrapRange {
@@ -87,7 +90,7 @@ export interface DaySessionsPort<Transaction = unknown> {
    * @param sessionId معرّف الزيارة
    * @param requestDay يوم الطلب المحسوب لأول مرة بصيغة YYYY-MM-DD
    * @param recordedCutoff حد التسجيل الموثوق لفرع الزيارة أو null بلا إغلاق معروف
-   * @returns يوم الطلب المثبَّت وحد التسجيل المحفوظ للزيارة، أو null إن كانت الزيارة من كوكورت
+   * @returns القيم المحفوظة على الزيارة، أو `PRE_CUTOVER_UNRESOLVED` إن كانت الزيارة من كوكورت
    *   ما قبل القطع بلا يوم مثبَّت فلا يُكتب لها يوم
    */
   assignRequestDay?(
@@ -97,7 +100,7 @@ export interface DaySessionsPort<Transaction = unknown> {
     sessionId: string,
     requestDay: string,
     recordedCutoff: Date | null,
-  ): Promise<AssignedRequestDay | null>;
+  ): Promise<AssignedRequestDayResult>;
   /**
    * يرجع صفحة keyset من كل زيارات النطاق المجمد؛ الجدولة تفحص البنود النشطة عشان الإلغاء ما يغيّرش عدّ التغطية.
    *

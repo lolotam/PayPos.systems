@@ -140,7 +140,7 @@ it('PP-286 T-3: assignSessionRequestDay persists once and keeps the first cutoff
       cutoff,
     ),
   );
-  expect(stored).toEqual({ requestDay: '2026-05-10', recordedCutoff: cutoff });
+  expect(stored).toEqual({ status: 'STORED', requestDay: '2026-05-10', recordedCutoff: cutoff });
   expect(
     await f.db.withTenant(f.tenant.company, (tx) =>
       assignSessionRequestDay(
@@ -152,7 +152,7 @@ it('PP-286 T-3: assignSessionRequestDay persists once and keeps the first cutoff
         new Date('2026-05-11T20:29:00.000Z'),
       ),
     ),
-  ).toEqual({ requestDay: '2026-05-10', recordedCutoff: cutoff });
+  ).toEqual({ status: 'STORED', requestDay: '2026-05-10', recordedCutoff: cutoff });
   expect(
     await f.db.withTenant(f.tenant.company, (tx) =>
       readSessionRequestDayState(tx, f.tenant.company, f.tenant.business, first.sessionId),
@@ -226,7 +226,7 @@ it('PP-286 T-3: an already stamped visit is not rewritten and its winning pair i
       new Date('2026-05-14T20:29:00.000Z'),
     ),
   );
-  expect(again).toEqual({ requestDay: '2026-05-13', recordedCutoff: cutoff });
+  expect(again).toEqual({ status: 'STORED', requestDay: '2026-05-13', recordedCutoff: cutoff });
 
   // رقم نسخة الصف لا يتغير: لم يُكتب الصف مرة أخرى ولا تفوقت عليه محفزاته.
   const after = await f.owner<{ version: string }[]>`
@@ -293,7 +293,7 @@ it('PP-286 T-3: a visit without a trusted cutoff keeps it null and gains no elig
       null,
     ),
   );
-  expect(stored).toEqual({ requestDay: '2026-05-12', recordedCutoff: null });
+  expect(stored).toEqual({ status: 'STORED', requestDay: '2026-05-12', recordedCutoff: null });
   const lines = await read(f.tenant.business, CUSTOMER, occurredAt, hour(occurredAt));
   expect(lines[0]?.ratingRecordedCutoff).toBeNull();
   await rejected(

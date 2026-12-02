@@ -104,7 +104,7 @@ it('persists a missing session requestDay when claiming a scheduled request', as
       ],
       assignRequestDay: async (_tx, cId, bId, sessionId, requestDay, recordedCutoff) => {
         assigned.push({ companyId: cId, businessId: bId, sessionId, requestDay });
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
     },
   });
@@ -136,7 +136,7 @@ it('reuses a stored requestDay without reassigning even when overnight hours are
       ],
       assignRequestDay: async () => {
         assignCalls += 1;
-        return { requestDay: '2026-10-05', recordedCutoff: null };
+        return { status: 'STORED', requestDay: '2026-10-05', recordedCutoff: null };
       },
     },
     claims: {
@@ -196,7 +196,7 @@ it('assigns missing same-day sessions in ascending sessionId order without touch
       ],
       assignRequestDay: async (_tx, _cId, _bId, sessionId, requestDay, recordedCutoff) => {
         assignedIds.push(sessionId);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
     },
   });
@@ -235,7 +235,7 @@ it('recovers and assigns an unassigned legacy overnight session at claim time wh
         assignRequestDay: async (_tx, _cId, _bId, sessionId, requestDay, recordedCutoff) => {
           assignedIds.push(`${sessionId}:${requestDay}`);
           cutoffs.push(recordedCutoff);
-          return { requestDay, recordedCutoff };
+          return { status: 'STORED', requestDay, recordedCutoff };
         },
       },
     }),
@@ -269,7 +269,11 @@ it('PP-286 T-3: a visit whose day cannot be stamped gets no rating request and n
         },
       ],
       // الكاتب يرفض تثبيت يوم لزيارة من كوكورت ما قبل القطع بلا يوم مثبَّت.
-      assignRequestDay: async () => null,
+      assignRequestDay: async () => ({
+        status: 'PRE_CUTOVER_UNRESOLVED',
+        requestDay: null,
+        recordedCutoff: null,
+      }),
     },
     claims: {
       ...base.claims,

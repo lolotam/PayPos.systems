@@ -19,64 +19,35 @@ import {
   type ActiveLine,
   type AssignedRequestDay,
   type BranchSchedule,
-  type DaySession,
   type LegacyOvernightCoverage,
   type UnassignedSessionTrigger,
 } from '../../domain/sessions-of-day.ts';
 import { addCivilDays } from '../../domain/zoned-time.ts';
 import { loadLegacyOvernightCoverage } from '../previous-day-coverage.ts';
-import type { BranchScheduleHoursPort } from '../../ports/branch-schedule-hours.port.ts';
 import type { Clock, IdGenerator } from '../../ports/clock.port.ts';
-import type { DaySessionsPort, SessionRequestDayState } from '../../ports/day-sessions.port.ts';
+import type { SessionRequestDayState } from '../../ports/day-sessions.port.ts';
 import type {
   RatingRequestKey,
-  RatingRequestRepository,
   RatingRequestRow,
 } from '../../ports/rating-request.repository.ts';
-import type { RatingRequestsSwitchPort } from '../../ports/rating-requests-switch.port.ts';
 
 export { SessionRequestDayMismatchError };
 
-export type ScheduleOutcome =
-  | 'SWITCH_OFF'
-  | 'NOTHING_TO_SCHEDULE'
-  | 'LEFT_AS_IS'
-  | 'SCHEDULED'
-  | 'NO_ACTIVE_LINE'
-  | 'PAST_DEADLINE'
-  | 'PRE_CUTOVER_UNRESOLVED';
+export type {
+  DayState,
+  ResolvedUnassignedDay,
+  ScheduleOutcome,
+  ScheduleRatingRequestInput,
+  ScheduleRatingRequestPorts,
+} from './schedule-rating-request.types.ts';
 
-export interface ScheduleRatingRequestInput {
-  readonly companyId: string;
-  readonly businessId: string;
-  readonly customerId: string;
-  readonly branchId: string;
-  readonly occurredAt: Date;
-  readonly recordedAt?: Date;
-  readonly sessionId?: string;
-  readonly requestDay?: string | null;
-  readonly bootstrapCutoff?: Date;
-}
-
-export interface ScheduleRatingRequestPorts {
-  readonly switch: RatingRequestsSwitchPort;
-  readonly hours: BranchScheduleHoursPort;
-  readonly daySessions: DaySessionsPort;
-  readonly requests: RatingRequestRepository;
-}
-
-interface DayState {
-  readonly sessions: readonly DaySession[];
-  readonly placeByBranch: ReadonlyMap<string, BranchSchedule>;
-  readonly lines: readonly ActiveLine[];
-}
-
-interface ResolvedUnassignedDay {
-  readonly day: string;
-  readonly computedDay: string;
-  readonly usedLegacyOvernight: boolean;
-  readonly recordedAt?: Date | undefined;
-}
+import type {
+  DayState,
+  ResolvedUnassignedDay,
+  ScheduleOutcome,
+  ScheduleRatingRequestInput,
+  ScheduleRatingRequestPorts,
+} from './schedule-rating-request.types.ts';
 
 function sameSchedule(
   row: RatingRequestRow,
@@ -92,11 +63,22 @@ function sameSchedule(
 
 /** يعيد حساب طلب يوم التقييم من حالة الزيارات الموثوقة تحت قفل الصف. */
 export class ScheduleRatingRequest {
+  /**
+   * عدد الزيارات التي بقيت بلا يوم مثبَّت لأنها من كوكورت ما قبل القطع. العدد عدّ مجمّع بلا
+   * أي هوية: لا شركة ولا عميل ولا زيارة، فيسجَّل عدداً فقط.
+   */
+  private unresolvedPreCutoverCount = 0;
+
   constructor(
     private readonly ports: ScheduleRatingRequestPorts,
     private readonly ids: IdGenerator,
     private readonly clock: Clock,
   ) {}
+
+  /** عدد الزيارات التي بقيت بلا يوم مثبَّت منذ إنشاء هذا المجدول. */
+  get unresolvedPreCutover(): number {
+    return this.unresolvedPreCutoverCount;
+  }
 
   async execute(tx: Tx, input: ScheduleRatingRequestInput): Promise<ScheduleOutcome> {
     if (!(await this.ports.switch.enabled(tx, input.companyId, input.businessId)))
@@ -104,7 +86,12 @@ export class ScheduleRatingRequest {
     const visit = await this.readVisitState(tx, input);
     // زيارة من كوكورت ما قبل القطع بلا يوم مثبَّت: يومها لم يثبُته أي طلب تاريخي، فلا يُشتق
     // لها يوم من مواعيد الفرع الحالية ولا تُنسب لطلب تقييم ولا تُطلب.
-    if (visit !== null && isUnresolvedPreCutoverVisit(visit)) return 'PRE_CUTOVER_UNRESOLVED';
+    if (visit !== null && isUnresolvedPreCutoverVisit(visit)) {
+      // نتيجة `PRE_CUTOVER_UNRESOLVED` صريحةً: الزيارة من كوكورت ما قبل القطع بلا يوم مثبَّت،
+      // فلا تُنسب لطلب تقييم ولا تُطلب. وهي تُعدّ هنا فلا تسقط في مسار صامت.
+      this.unresolvedPreCutoverCount += 1;
+      return 'PRE_CUTOVER_UNRESOLVED';
+    }
     const place = await this.ports.hours.hours(tx, input.companyId, input.branchId);
     if (place === null) throw new Error('RATING_BRANCH_NOT_FOUND');
     const dbDay = visit?.requestDay ?? null;
@@ -316,8 +303,12 @@ export class ScheduleRatingRequest {
       day,
       recordedCutoff,
     );
-    // الزيارة من كوكورت ما قبل القطع لا تُثبَّت لها يوم، فتبقى بلا يوم ولا طلب تقييم.
-    if (persisted === null) return;
+    // الزيارة من كوكورت ما قبل القطع لا تُثبَّت لها يوم، فتبقى بلا يوم ولا طلب تقييم، وهي
+    // نتيجة `PRE_CUTOVER_UNRESOLVED` تُعدّ ولا تسقط في مسار صامت.
+    if (persisted.status === 'PRE_CUTOVER_UNRESOLVED') {
+      this.unresolvedPreCutoverCount += 1;
+      return;
+    }
     if (persisted.requestDay !== day)
       throw new SessionRequestDayMismatchError(input.sessionId, day, persisted.requestDay);
   }
@@ -417,15 +408,20 @@ export class ScheduleRatingRequest {
         day,
         pending.recordedCutoff,
       );
-      // زيارة من كوكورت ما قبل القطع لا تُثبَّت لها يوم، فتبقى خارج يوم الطلب بلا نسبة.
-      if (persisted === null) {
+      // زيارة من كوكورت ما قبل القطع لا تُثبَّت لها يوم، فتبقى خارج يوم الطلب بلا نسبة، وهي
+      // نتيجة `PRE_CUTOVER_UNRESOLVED` تُعدّ ولا تسقط في مسار صامت.
+      if (persisted.status === 'PRE_CUTOVER_UNRESOLVED') {
+        this.unresolvedPreCutoverCount += 1;
         refused.add(pending.sessionId);
         continue;
       }
       if (pending.sessionId === input.sessionId && persisted.requestDay !== day) {
         throw new SessionRequestDayMismatchError(pending.sessionId, day, persisted.requestDay);
       }
-      assignedBySessionId.set(pending.sessionId, persisted);
+      assignedBySessionId.set(pending.sessionId, {
+        requestDay: persisted.requestDay,
+        recordedCutoff: persisted.recordedCutoff,
+      });
     }
     return withAssignedRequestDays(withoutRefusedSessions(lines, refused), assignedBySessionId);
   }
