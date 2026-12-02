@@ -704,8 +704,8 @@ branch hours never widen a match.
 live path uses: a claimed request proves coverage only for a visit recorded at or before `claimed_at`, an unclaimed
 request only when its stored `due_at` is not capped at the close and the visit was **recorded** no later than the
 request's scheduling instant. A request with no stored deadline has no close and no scheduling instant, so it proves
-nothing at all unless it was claimed: the claim snapshot is then the only persisted proof, and it proves the day but
-never a bound, so the cutoff stays empty.
+nothing at all, claimed or not: the stored deadline is the only persisted bound the step can read, and without it
+there is neither proof nor a cutoff.
 
 *The same-day request accepts the thirty-minute recording grace.* A visit that occurred inside the grace after the
 request's persisted close is still inside that request's day, so a claimed same-day request proves it. The overnight
@@ -723,6 +723,14 @@ covered the visit. A request claimed before the visit was recorded cannot have c
 the current-day request that independently proves the visit keeps it. The veto does not depend on the branch: a request
 of another branch can still have covered the visit, so it keeps the day ambiguous, while the bound is never taken from
 another branch in any case.
+
+*Two proofs leave the visit unstamped.* The step pins one day per visit, so a visit whose stored evidence supports two
+different days keeps both `rating_request_day` and `rating_recorded_cutoff` `NULL` instead of one of the two days. A
+current-day request that proves the visit is such a competing proof whether it is claimed or unclaimed: while the
+previous day's request pins the previous civil day, the current-day request would pin the current one, so neither is
+pinned and the visit is counted as ambiguous. The claim is not the test — the stored coverage proof is — so an
+unclaimed current-day request that proves coverage competes exactly like a claimed one. A current-day request with no
+stored deadline proves nothing and therefore never competes.
 
 *Bounded request locks.* The backfill locks only the request rows it reads as evidence, and it now reads only the
 `(business_id, customer_id, business_date)` keys the batch actually needs — two candidate dates per visit. A backdated

@@ -29,6 +29,10 @@ afterAll(async () => {
 
 type SeededHours = { weekday: number; intervals: { opens: string; closes: string }[] }[];
 
+/**
+ * مواعيد الفروع الليلية 18:00-02:00: وهي مواعيد الفرع الحالية في كل الحالات، فلا يقرّرها
+ * شيء — يوم الزيارة يثبته الدليل المحفوظ وحده.
+ */
 const OVERNIGHT_HOURS: SeededHours = [7, 1, 2, 3, 4, 5, 6].map((w) => ({
   weekday: w,
   intervals: [{ opens: '18:00', closes: '02:00' }],
@@ -48,10 +52,8 @@ type StampedRow = { id: string; day: string | null; cutoff: string | null };
  * @returns صفوف الزيارات مرتبة بمعرّفها
  */
 async function readStamped(customer: string): Promise<StampedRow[]> {
-  const rows = await owner<StampedRow[]>`
-    SELECT id, rating_request_day::text AS day, rating_recorded_cutoff::text AS cutoff
+  return owner<StampedRow[]>`SELECT id, rating_request_day::text AS day, rating_recorded_cutoff::text AS cutoff
     FROM service_sessions WHERE company_id = ${A.company} AND customer_id = ${customer} ORDER BY id`;
-  return rows;
 }
 
 /**
@@ -65,10 +67,7 @@ async function readStamped(customer: string): Promise<StampedRow[]> {
 async function waitForLockedBackend(expected: string): Promise<string> {
   const deadline = Date.now() + 5000;
   for (;;) {
-    const rows = await owner<{ text: string }[]>`
-      SELECT COALESCE(string_agg(query, ' | '), '') AS text FROM pg_stat_activity
-       WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active'
-         AND pid <> pg_backend_pid() AND query LIKE ${'%' + expected + '%'}`;
+    const rows = await owner<{ text: string }[]>`SELECT COALESCE(string_agg(query, ' | '), '') AS text FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active' AND pid <> pg_backend_pid() AND query LIKE ${'%' + expected + '%'}`;
     const text = rows[0]?.text ?? '';
     if (text.length > 0) return text;
     if (Date.now() > deadline) return '';
@@ -127,9 +126,7 @@ async function backfillRows(customer: string): Promise<StampedRow[]> {
  * @returns لا شيء
  */
 async function claimRequest(requestId: string, claimedAt: string): Promise<void> {
-  await owner`UPDATE rating_requests SET status = 'SENDING', token_hash = decode(md5(id::text) || md5(id::text), 'hex'),
-    token_key_version = 1, claimed_at = ${claimedAt}::timestamptz,
-    expires_at = (${claimedAt}::timestamptz + interval '7 days'), ready_event_id = id
+  await owner`UPDATE rating_requests SET status = 'SENDING', token_hash = decode(md5(id::text) || md5(id::text), 'hex'), token_key_version = 1, claimed_at = ${claimedAt}::timestamptz, expires_at = (${claimedAt}::timestamptz + interval '7 days'), ready_event_id = id
     WHERE company_id = ${A.company} AND id = ${requestId}`;
 }
 
@@ -379,15 +376,6 @@ it('PP-286 T-3: a previous-day request of another branch still blocks an ambiguo
 });
 
 /**
- * مواعيد الفروع في كل حالات الجدول: ليلية 18:00-02:00. فهي مواعيد الفرع الحالية بعد
- * التعديل، فلا يقرّرها شيء: يوم الزيارة يثبته الدليل المحفوظ وحده.
- */
-const EDITED_OVERNIGHT_HOURS: SeededHours = [7, 1, 2, 3, 4, 5, 6].map((w) => ({
-  weekday: w,
-  intervals: [{ opens: '18:00', closes: '02:00' }],
-}));
-
-/**
  * طلب تقييم محفوظ في حالة الجدول: [يوم الطلب، موعد الاستحقاق، الموعد النهائي أو null، لحظة
  * المطالبات أو null، رقم الفرع]. ورقم الفرع صفر هو فرع الزيارة، والرقم واحد فرع آخر.
  */
@@ -408,7 +396,7 @@ interface DayProofCase {
  *
  * - موعد نهائي فارغ لا يثبت شيئاً: لا الطلب الليلي السابق ولا الطلب اليومي المُطالب به.
  * - الدليلان المتنافسان: يومان مدعومان فلا يُثبَّت يوم واحد، في الاسترداد الليلي وفي المطابقة
- *   المباشرة.
+ *   المباشرة، سواء كان طلب اليوم مُطالباً به أو غير مُطالب به.
  * - المواعيد الحالية بعد التعديل لا تقرّر: الطلب المحفوظ لثلاثاء يثبت الثلاثاء.
  * - يوم证明了 به طلب فرع آخر: اليوم يُثبَّت ولا يُستعير حدّ ذلك الفرع.
  * - مهلة اليوم نفسه: زيارة بعد الإغلاق بدقائق يغطيها الطلب اليومي المُطالب به.
@@ -443,6 +431,17 @@ const DAY_PROOF_CASES: readonly DayProofCase[] = [
     requests: [
       ['2026-06-14', '2026-06-15T02:00:00Z', '2026-06-15T05:00:00Z', '2026-06-15T01:00:00Z', 1],
       ['2026-06-15', '2026-06-15T15:00:00Z', '2026-06-15T20:30:00Z', '2026-06-15T01:00:00Z', 0],
+    ],
+    expectedDay: null,
+    expectedCutoff: null,
+  },
+  {
+    label: 'an unclaimed current-day request that proves coverage competes with the proven previous day',
+    occurredAt: '2026-06-14T21:30:00Z',
+    recordedAt: '2026-06-14T21:35:00Z',
+    requests: [
+      ['2026-06-14', '2026-06-14T23:00:00Z', '2026-06-15T02:30:00Z', null, 0],
+      ['2026-06-15', '2026-06-15T15:00:00Z', '2026-06-15T20:30:00Z', null, 0],
     ],
     expectedDay: null,
     expectedCutoff: null,
@@ -490,14 +489,13 @@ async function seedDayProofCase(
   index: number,
   c: DayProofCase,
 ): Promise<{ readonly customer: string; readonly session: string }> {
-  const visitBranch = seedId(5800 + index * 2);
-  const otherBranch = seedId(5801 + index * 2);
+  const visitBranch = seedId(5800 + index * 2), otherBranch = seedId(5801 + index * 2);
   const customer = seedId(5900 + index);
   const session = seedId(6000 + index);
   const branchOf = (branchIndex: number): string => (branchIndex === 0 ? visitBranch : otherBranch);
   await owner.begin(async (tx) => {
     for (const branch of [visitBranch, otherBranch])
-      await tx`INSERT INTO branches (company_id,id,business_id,name_en,timezone,opening_hours) VALUES (${A.company},${branch},${A.business},'Synthetic branch','Asia/Kuwait',${tx.json(EDITED_OVERNIGHT_HOURS)})`;
+      await tx`INSERT INTO branches (company_id,id,business_id,name_en,timezone,opening_hours) VALUES (${A.company},${branch},${A.business},'Synthetic branch','Asia/Kuwait',${tx.json(OVERNIGHT_HOURS)})`;
     await tx`INSERT INTO customers (company_id,id,name,phone,locale,created_at,updated_at) VALUES (${A.company},${customer},'Synthetic',${`+9655000${6200 + index}`},'en',now(),now())`;
     await tx`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late,rating_pre_cutover) VALUES (${A.company},${session},${A.business},${visitBranch},${customer},'Synthetic','***123',${USER},${ids.membership},${c.occurredAt}::timestamptz,${c.recordedAt}::timestamptz,'2026-06-14','Asia/Kuwait',false,true)`;
     for (const [i, r] of c.requests.entries())

@@ -251,9 +251,10 @@ function matchesCurrentDayRequest(
  * اليوم المدني قبله، والقرار بينهما من الطلب الذي يثبت الشمول.
  *
  * والدليل المحفوظ يثبت يوماً واحداً لا أكثر: فإن دعم طلبان محفوظان يومين مختلفين للزيارة
- * نفسها، فلا يُثبَّت يوم واحد لها وتبقى بلا يوم مثبَّت. فطلب اليوم المُطالب به ينافس طلب
- * اليوم السابق إن كان كلاهما يثبت الزيارة، والعكس كذلك. والطلب غير المُطالب به لا ينافس
- * على هذا التقدير، فهو لا يثبت أن العميل تلقّى طلباً لذلك اليوم.
+ * نفسها، فلا يُثبَّت يوم واحد لها وتبقى بلا يوم مثبَّت. فطلب اليوم الذي يثبت الزيارة ينافس
+ * طلب اليوم السابق إن كان كلاهما يثبت الزيارة، والعكس كذلك. والمُطالب به ليس شرطاً في
+ * المنافسة: فالطلب اليومي غير المُطالب به الذي يثبت الزيارة يثبت يوماً ثانياً مخالفاً لليوم
+ * الذي يثبته طلب اليوم السابق، فيبقى اليوم غامضاً.
  *
  * فإن ثبت اليوم السابق من الدليل، فثبِّت؛ وإلا فإن ثبت اليوم المحسوب من الدليل، فثبِّت ما لم
  * يكن الطلب السابق قادراً على شمل الزيارة — فغموضه يمنع تثبيت يوم على أساس توقيت الطلب التالي
@@ -271,26 +272,23 @@ function resolveSessionDay(
   const keyPrefix = `${row.business_id}|${row.customer_id}|`;
   const prevReq = byCustomerDay.get(`${keyPrefix}${previousDate}`);
   const currReq = byCustomerDay.get(`${keyPrefix}${localDate}`);
-  // الدليل المُنافس: طلب اليوم المُطالب به الذي يثبت الزيارة نفسها. فهو يثبت يوماً ثانياً
-  // مخالفاً لليوم الذي يثبته طلب اليوم السابق، فلا يُثبَّت يوم واحد منهما. وطلبٌ بلا موعد
-  // نهائي محفوظ لا يثبت شيئاً فلا ينافس.
-  const competingClaimedCurrent =
-    currReq !== undefined &&
-    currReq.claimedAt !== null &&
-    matchesCurrentDayRequest(occurredAt, recordedAt, currReq);
+  // الدليل المُنافس: طلب اليوم الذي يثبت الزيارة نفسها، مُطالباً به كان أو غير مُطالب به. فهو
+  // يثبت يوماً ثانياً مخالفاً لليوم الذي يثبته طلب اليوم السابق، فلا يُثبَّت يوم واحد منهما.
+  // وطلبٌ بلا موعد نهائي محفوظ لا يثبت شيئاً فلا ينافس.
+  const competingCurrent = matchesCurrentDayRequest(occurredAt, recordedAt, currReq);
 
   // الاسترداد الليلي لنفس فرع الزيارة: الدليل المحفوظ وحده، والحدّ من فرع الزيارة نفسه.
   if (
     prevReq !== undefined &&
     matchesOvernightFallback(row.branch_id, occurredAt, recordedAt, previousDate, prevReq)
   ) {
-    if (competingClaimedCurrent) return { unresolved: 'PREVIOUS_DAY_AMBIGUOUS' };
+    if (competingCurrent) return { unresolved: 'PREVIOUS_DAY_AMBIGUOUS' };
     return { day: previousDate, cutoff: trustedCutoffOf(row.branch_id, prevReq) };
   }
   // مطابقة اليوم المدني السابق على الدليل المحفوظ وحده، بلا شرط على الفرع: فالطلب يثبت يوم
   // العميل، والحدّ وحده لا يُستعير من فرع آخر فيبقى فارغاً.
   if (prevReq !== undefined && matchesDirectPreviousDay(occurredAt, recordedAt, prevReq)) {
-    if (competingClaimedCurrent) return { unresolved: 'PREVIOUS_DAY_AMBIGUOUS' };
+    if (competingCurrent) return { unresolved: 'PREVIOUS_DAY_AMBIGUOUS' };
     return { day: previousDate, cutoff: trustedCutoffOf(row.branch_id, prevReq) };
   }
   // مطابقة اليوم المحسوب على الدليل المحفوظ وحده.
