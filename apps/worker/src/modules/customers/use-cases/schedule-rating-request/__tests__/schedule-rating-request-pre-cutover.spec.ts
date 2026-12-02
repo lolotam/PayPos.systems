@@ -82,7 +82,9 @@ function harness(options: {
         }),
         assignRequestDay: async (_tx, _c, _b, id, requestDay) => {
           if (options.refuseSessionIds?.includes(id) === true) {
-            return { status: 'PRE_CUTOVER_UNRESOLVED' };
+            // النتيجة الحقيقية تحمل الحقلين الفارغين مع الحالة: فالزيارة بلا يوم مثبَّت ولا حد
+            // موثوق، والاختصار هنا يجعل المحاكي يكذب العقد على قارئه.
+            return { status: 'PRE_CUTOVER_UNRESOLVED', requestDay: null, recordedCutoff: null };
           }
           assigned.push(`${id}:${requestDay}`);
           return { status: 'STORED', requestDay, recordedCutoff: null };
