@@ -223,3 +223,49 @@ it.each([
   expect(await paymentRows(statementId)).toHaveLength(0);
   expect(await paidAudits(statementId)).toHaveLength(0);
 });
+
+// PP-288: نقل قيم @pospay/contracts لطبقة persistence غيّر مكان التحقق من شكل الرد، فالبايتات
+// المتسلسلة للرد لازم تفضل زي ما هي بالظبط: ترتيب المفاتيح (ترتيب jsonb: الطول وبعدين البايت)،
+// وترتيب صفوف الدفع، وصيغة كل قيمة. الـ paid_at بس هو وقت قاعدة البيانات فبينكتب من الرد نفسه.
+const LEGACY_PAID_RESPONSE = (values: {
+  readonly paidAt: string;
+  readonly business: string;
+  readonly userId: string;
+  readonly employee: string;
+}) =>
+  `{"period":"2028-01","status":"PAID","paid_at":"${values.paidAt}","paid_by":"${values.userId}",` +
+  `"paid_on":"2026-11-03","payments":[{"employee_id":"${values.employee}","paid_amount":"41.005",` +
+  `"exact_payable":"41.003"}],"paid_note":"مع المرتب نهاية الشهر","paid_total":"41.005",` +
+  `"business_id":"${values.business}","paid_method":"CASH"}`;
+
+it('the paid response keeps its exact bytes, and the replay of the same key returns the same bytes', async () => {
+  const statementId = await f.approvedStatementWithCommission('2028-01');
+  const response = await f.pay('2028-01', markPaidInput(), 'cm-bytes');
+  expect(response.status).toBe(200);
+  const paidAt = response.body['paid_at'] as string;
+  expect(paidAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  expect(response.text).toBe(
+    LEGACY_PAID_RESPONSE({ paidAt, business: f.business, userId: f.userId, employee: f.employee }),
+  );
+  // الجسم المخزن للإعادة هو رد الشاشة نفسه: مفاتيح الرد العامة، مش النتيجة الداخلية.
+  const [stored] = await f.h.owner`SELECT response_body FROM idempotency_keys
+    WHERE company_id=${f.company} AND key='cm-bytes'`;
+  const storedBody = stored?.['response_body'] as Record<string, unknown>;
+  expect(Object.keys(storedBody).sort()).toEqual([
+    'business_id',
+    'paid_at',
+    'paid_by',
+    'paid_method',
+    'paid_note',
+    'paid_on',
+    'paid_total',
+    'payments',
+    'period',
+    'status',
+  ]);
+  const replay = await f.pay('2028-01', markPaidInput(), 'cm-bytes');
+  expect(replay.status).toBe(200);
+  expect(replay.text).toBe(response.text);
+  expect(await paymentRows(statementId)).toHaveLength(1);
+  expect(await paidAudits(statementId)).toHaveLength(1);
+});

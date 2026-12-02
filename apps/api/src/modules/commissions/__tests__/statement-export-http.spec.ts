@@ -76,6 +76,7 @@ it('CM-55e: the requester downloads once with the xlsx type and one audit entry;
   );
   expect(file.headers['content-disposition']).toContain('commission-statement-2026-10.xlsx');
   expect(file.headers['cache-control']).toBe('no-store');
+  expect(file.headers['x-content-type-options']).toBe('nosniff');
   expect(file.rawPayload.toString()).toBe('synthetic-xlsx-bytes');
   expect(await exportAudits(f, renderId)).toHaveLength(1);
   expect((await collectExport(f, f.branchCookie, renderId)).statusCode).toBe(410);

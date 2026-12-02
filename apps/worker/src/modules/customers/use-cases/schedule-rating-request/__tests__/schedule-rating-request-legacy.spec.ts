@@ -38,6 +38,7 @@ function makeUseCase(overrides: Partial<ScheduleRatingRequestPorts>): ScheduleRa
         activeLines: async () => [],
         readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
         assignRequestDay: async (_tx, _c, _b, _s, requestDay, recordedCutoff) => ({
+          status: 'STORED',
           requestDay,
           recordedCutoff,
         }),
@@ -78,7 +79,7 @@ it('PP-286 T-3: uses daySessions.readRecordedAt and revalidates claimedAt under 
       readRecordedAt: async () => new Date('2026-10-05T21:20:00Z'),
       assignRequestDay: async (_tx, _c, _b, _id, d, recordedCutoff) => (
         assigned.push(d),
-        { requestDay: d, recordedCutoff }
+        { status: 'STORED', requestDay: d, recordedCutoff }
       ),
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -131,7 +132,7 @@ it('PP-286 T-3: reads original recordedAt via port even when event payload has a
       readRecordedAt: async () => new Date('2026-10-05T21:20:00Z'),
       assignRequestDay: async (_tx, _c, _b, id, day, recordedCutoff) => (
         assigned.push({ id, day }),
-        { requestDay: day, recordedCutoff }
+        { status: 'STORED', requestDay: day, recordedCutoff }
       ),
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -185,6 +186,7 @@ it('PP-286 T-3: keeps an anchored 00:45 overnight visit recorded at 01:50 SCHEDU
       ],
       readRequestDayState: async () => ({ requestDay: '2026-10-05', preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, _id, d, recordedCutoff) => ({
+        status: 'STORED',
         requestDay: d,
         recordedCutoff,
       }),

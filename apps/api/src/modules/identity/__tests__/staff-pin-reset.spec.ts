@@ -41,6 +41,7 @@ const phoneIdentity = createPhoneIdentity('synthetic'.repeat(8), 'synthetic-h');
 const NEW_PIN = '5678';
 const GRANT_PIN = '1234';
 const jobs: { challengeId: string; attemptId: string }[] = [];
+const outcomes: string[] = [];
 const fixtureSecrets = new Set([GRANT_PIN, NEW_PIN]);
 const otherCompanyIds: string[] = [];
 const otherBranchIds: string[] = [];
@@ -69,6 +70,9 @@ beforeAll(async () => {
           enqueue: async (job) => {
             jobs.push(job);
           },
+        },
+        onOutcome: (outcome) => {
+          outcomes.push(outcome);
         },
         strategies: {
           identify: phoneIdentity.identify,
@@ -291,8 +295,26 @@ describe('what the recovery leaves behind', () => {
       challenge_id: string;
     };
     const code = await codeOf(requested.challenge_id);
-    for (let attempt = 0; attempt < 5; attempt += 1)
-      await resetWith(requested.challenge_id, '000001');
+    // الكود الغلط مشتق من الكود الحقيقي بآخر رقم مختلف، عشان يبقى مضمون إنه غلط: كده الرد
+    // الأخير بيثبت استنفاد المحاولات، مش رفض إعادة استهلاك كود صح.
+    const wrongCode = code.replace(/\d$/, (digit) => String((Number(digit) + 1) % 10));
+    expect(wrongCode).not.toBe(code);
+    const wrongStatuses: number[] = [];
+    for (let attempt = 0; attempt < 4; attempt += 1)
+      wrongStatuses.push((await resetWith(requested.challenge_id, wrongCode)).statusCode);
+    // الـ 401 لوحده ما بيفرّقش بين كود غلط وتحدّي مستنفد، فحالة التحدّي بتتقرا قبل المحاولة الخامسة وبعدها:
+    // كده الاختبار بيثبت إن الاستنفاد بيحصل عند الخامسة بالظبط، مش قبلها.
+    expect(await authDb.find(requested.challenge_id)).toMatchObject({
+      status: 'ACTIVE',
+      failedAttempts: 4,
+    });
+    wrongStatuses.push((await resetWith(requested.challenge_id, wrongCode)).statusCode);
+    expect(wrongStatuses).toEqual([401, 401, 401, 401, 401]);
+    expect(await authDb.find(requested.challenge_id)).toMatchObject({
+      status: 'EXHAUSTED',
+      failedAttempts: 5,
+      codeMac: null,
+    });
     expect((await resetWith(requested.challenge_id, code)).statusCode).toBe(401);
   });
 });
@@ -364,9 +386,12 @@ describe('the channels do not depend on each other', () => {
     expect(whatsapp.statusCode).toBe(503);
     expect((whatsapp.json() as { code: string }).code).toBe('OTP_UNAVAILABLE');
     const jobsBefore = jobs.length;
+    const outcomesBefore = outcomes.length;
     const email = await requestCode('channels@example.test');
     expect(email.statusCode).toBe(202);
     expect(jobs).toHaveLength(jobsBefore + 1);
     expect(jobs.at(-1)?.challengeId).toBe((email.json() as { challenge_id: string }).challenge_id);
+    // الطابور قبل المهمة مش كفاية: لازم الإرسال نفسه يتأذن، وإلا الإيميل ما بيطلعش رغم إن واتساب بس هو المقفول.
+    expect(outcomes.slice(outcomesBefore)).toEqual(['AUTHORIZED']);
   });
 });

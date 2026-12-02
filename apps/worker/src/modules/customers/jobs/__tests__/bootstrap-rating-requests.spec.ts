@@ -41,6 +41,7 @@ it('retries the transaction once with persistedDay when SessionRequestDayMismatc
             throw new SessionRequestDayMismatchError(sessionId, '2026-10-05', '2026-10-04');
           return 'SCHEDULED';
         },
+        unresolvedPreCutover: 0,
       },
       clock: { now: () => new Date('2026-10-05T12:00:00Z') },
       log: () => undefined,

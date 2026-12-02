@@ -1,8 +1,4 @@
-import {
-  COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND,
-  documentKindNeedsRenderer,
-  type CommissionStatementExportRequest,
-} from '@pospay/contracts';
+import type { CommissionStatementExportRequest } from '@pospay/contracts';
 
 import type { Clock } from '../../../../shared/ports/clock.port.ts';
 import type { IdGenerator } from '../../../../shared/ports/id-generator.port.ts';
@@ -77,11 +73,9 @@ export class RequestStatementExportUseCase {
 
   // نوع bytes ما بيعدّيش على Chromium، فنبض عامل الـ PDF مش شرط قبوله.
   private async admit(companyId: string, userId: string): Promise<void> {
-    if (
-      documentKindNeedsRenderer(COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND) &&
-      !(await this.transport.rendererAlive())
-    )
+    if (this.transport.needsRenderer && !(await this.transport.rendererAlive())) {
       throw new StatementExportError('TRANSPORT_UNAVAILABLE');
+    }
     const allowed = await this.rateLimiter.hit(
       `commission-statement-export:${companyId}:${userId}`,
       REQUESTS_PER_HOUR,
@@ -100,7 +94,7 @@ export class RequestStatementExportUseCase {
       await this.transport.queue({
         companyId,
         renderId,
-        kind: COMMISSION_STATEMENT_EXPORT_DOCUMENT_KIND,
+        kind: this.transport.kind,
         requestedBy: userId,
         filename: statementExportFilename(period),
       });

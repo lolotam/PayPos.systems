@@ -175,9 +175,11 @@ it('resolveUnassignedSessions collects same-day unassigned sessions and extraSes
     { ...line('session-a', 'line-a', '2026-10-05T09:00:00Z'), requestDay: '2026-10-05' },
     line('session-other', 'line-o', '2026-10-06T10:00:00Z'),
   ];
-  const withExtra = resolveUnassignedSessions(lines, places(schedule), '2026-10-05', 'session-b', undefined, 'branch-1');
+  const triggerB = { sessionId: 'session-b', branchId: 'branch-1' };
+  const withExtra = resolveUnassignedSessions(lines, places(schedule), '2026-10-05', triggerB);
   expect(resolvedIds(withExtra)).toEqual(['session-b', 'session-c']);
-  const withoutExtra = resolveUnassignedSessions(lines, places(schedule), '2026-10-05', 'session-a', undefined, 'branch-1');
+  const triggerA = { sessionId: 'session-a', branchId: 'branch-1' };
+  const withoutExtra = resolveUnassignedSessions(lines, places(schedule), '2026-10-05', triggerA);
   expect(resolvedIds(withoutExtra)).toEqual(['session-c']);
 });
 
@@ -197,16 +199,10 @@ it('PP-286 T-3: keeps the triggering visit in the assignment order even when the
     line('session-eligible', 'line-eligible', '2026-10-05T11:00:00Z'),
   ];
   // الزيارة المحفِّزة متأخرة، فأهلية الجدولة لا تمنع تثبيت أول يوم محسوب لها.
+  const trigger = { sessionId: 'session-trigger', branchId: 'branch-1' };
   expect(
     resolvedIds(
-      resolveUnassignedSessions(
-        lines,
-        places(schedule),
-        '2026-10-05',
-        'session-trigger',
-        undefined,
-        'branch-1',
-      ),
+      resolveUnassignedSessions(lines, places(schedule), '2026-10-05', trigger, undefined),
     ),
   ).toEqual(['session-eligible', 'session-trigger']);
 });

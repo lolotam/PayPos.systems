@@ -120,13 +120,16 @@ function resolveUnassignedLineDay(
 
 /**
  * حد التسجيل الموثوق للزيارة عند تثبيت يومها: الاسترداد التاريخي يثبت الانتماء بطلب فرع
- * الزيارة نفسه، فموعده النهائي المحفوظ هو حدّها الموثوق؛ وغيره فلا دليل إلا إغلاق فرع
- * الزيارة في يومها، فلا يُشتق حدٌ من لحظة تسجيل الزيارة ولا من فرع آخر.
+ * الزيارة نفسه، فموعده النهائي المحفوظ هو حدّها الموثوق؛ والزيارة المحفِّزة التي ثبت
+ * انتماؤها تحت قفل الطلب تأخذ الحد نفسه حتى بلا بنود نشطة، لأن الحد المُثبَّت لا يُصحَّح
+ * لاحقاً؛ وغيره فلا دليل إلا إغلاق فرع الزيارة في يومها، فلا يُشتق حدٌ من لحظة تسجيل
+ * الزيارة ولا من فرع آخر.
  *
  * @param provenRequest الطلب الذي أثبت انتماء الزيارة في الاسترداد التاريخي أو undefined
  * @param branchId فرع الزيارة
  * @param day يوم الطلب الذي ستُثبَّت له الزيارة
  * @param place مواعيد فرع الزيارة ومنطقته
+ * @param verifiedCutoff الحد الموثوق المُثبَت تحت قفل الطلب أو undefined بلا حد مُثبَت
  * @returns حد التسجيل الموثوق أو null بلا حد معروف
  */
 function recordedCutoffForAssignment(
@@ -134,10 +137,12 @@ function recordedCutoffForAssignment(
   branchId: string,
   day: string,
   place: BranchSchedule,
+  verifiedCutoff?: Date | undefined,
 ): Date | null {
   if (provenRequest !== undefined && provenRequest.branchId === branchId) {
     return provenRequest.sendDeadline;
   }
+  if (verifiedCutoff !== undefined) return verifiedCutoff;
   return trustedRecordedCutoff(day, place.timeZone, place.openingHours);
 }
 
@@ -227,6 +232,16 @@ export interface ResolvedUnassignedSession {
   readonly recordedCutoff: Date | null;
 }
 
+/** الزيارة المحفِّزة للجدولة: أول يوم محسوب لها هو يوم الطلب المطلوب، وقد لا تكون لها بنود نشطة. */
+export interface UnassignedSessionTrigger {
+  /** معرّف الزيارة المحفِّزة. */
+  readonly sessionId: string;
+  /** فرع الزيارة المحفِّزة. */
+  readonly branchId: string;
+  /** الحد الموثوق المُثبَت تحت قفل الطلب للزيارة المحفِّزة، أو undefined بلا حد مُثبَت. */
+  readonly recordedCutoff?: Date | undefined;
+}
+
 /**
  * يستخرج الزيارات غير المثبَّت يومها والتابعة ليوم الطلب المطلوب بترتيب قفل موحّد، مع حد
  * التسجيل الموثوق لكل زيارة: الموعد النهائي المحفوظ للطلب التاريخي الذي أثبت انتماءها إن وُجد،
@@ -235,19 +250,17 @@ export interface ResolvedUnassignedSession {
  * @param lines البنود النشطة داخل نافذة البحث
  * @param placeByBranch خريطة مواعيد ومنطقة كل فرع ظاهر في البنود
  * @param day يوم الطلب بصيغة YYYY-MM-DD
- * @param extraSessionId زيارة محفِّزة أول يوم محسوب لها هو يوم الطلب المطلوب؛ تُدرَج في الترتيب ما
+ * @param trigger الزيارة المحفِّزة أول يوم محسوب لها هو يوم الطلب المطلوب؛ تُدرَج في الترتيب ما
  * لم يكن لها يوم محفوظ بعد، حتى لو استبعدها شرط التأخر، لأن أهلية الجدولة قرارٌ غير هوية اليوم
  * @param legacyOvernight سياق الطلب القائم لاسترداد الزيارات الليلية القديمة غير الموسومة بعد تعديل الساعات
- * @param extraBranchId فرع الزيارة المحفِّزة إن لم تكن بنودها داخل النافذة
  * @returns الزيارات الفريدة مرتبة تصاعدياً لتفادي تعارض ترتيب الأقفال
  */
 export function resolveUnassignedSessions(
   lines: readonly ActiveLine[],
   placeByBranch: ReadonlyMap<string, BranchSchedule>,
   day: string,
-  extraSessionId?: string,
-  legacyOvernight?: LegacyOvernightCoverage,
-  extraBranchId?: string,
+  trigger?: UnassignedSessionTrigger | undefined,
+  legacyOvernight?: LegacyOvernightCoverage | undefined,
 ): ResolvedUnassignedSession[] {
   const pendingSessionIds = new Set<string>();
   const alreadyAssignedIds = new Set<string>();
@@ -287,13 +300,20 @@ export function resolveUnassignedSessions(
   }
   // الزيارة المحفِّزة: يومها المحسوب أول مرة هو يوم الطلب المطلوب، فاستبعادها بشرط التأخر لا ينقلها
   // إلى يوم آخر، ولا يصلح أن يُكتب لها يوم غير المحسوب.
-  if (extraSessionId !== undefined && !alreadyAssignedIds.has(extraSessionId)) {
-    pendingSessionIds.add(extraSessionId);
+  if (trigger !== undefined && !alreadyAssignedIds.has(trigger.sessionId)) {
+    pendingSessionIds.add(trigger.sessionId);
   }
   return [...pendingSessionIds]
     .sort()
     .map((sessionId) =>
-      assignmentOf(sessionId, branchBySessionId, resolutionBySessionId, placeByBranch, day, extraBranchId),
+      assignmentOf(
+        sessionId,
+        branchBySessionId,
+        resolutionBySessionId,
+        placeByBranch,
+        day,
+        trigger,
+      ),
     );
 }
 
@@ -305,7 +325,7 @@ export function resolveUnassignedSessions(
  * @param resolutionBySessionId حسم يوم كل زيارة غير مثبَّتة
  * @param placeByBranch خريطة مواعيد ومنطقة كل فرع ظاهر في البنود
  * @param day يوم الطلب الذي ستُثبَّت له الزيارة
- * @param extraBranchId فرع الزيارة المحفِّزة إن لم تكن بنودها داخل النافذة
+ * @param trigger الزيارة المحفِّزة وحدّها الموثوق المُثبَت تحت قفل الطلب
  * @returns الحسم: معرّف الزيارة وحد التسجيل
  */
 function assignmentOf(
@@ -314,12 +334,13 @@ function assignmentOf(
   resolutionBySessionId: ReadonlyMap<string, UnassignedLineDay>,
   placeByBranch: ReadonlyMap<string, BranchSchedule>,
   day: string,
-  extraBranchId?: string,
+  trigger?: UnassignedSessionTrigger | undefined,
 ): ResolvedUnassignedSession {
-  const branchId = branchBySessionId.get(sessionId) ?? extraBranchId;
+  const branchId = branchBySessionId.get(sessionId) ?? trigger?.branchId;
   if (branchId === undefined) throw new RangeError('BRANCH_SCHEDULE_MISSING');
   const place = placeByBranch.get(branchId);
   if (place === undefined) throw new RangeError('BRANCH_SCHEDULE_MISSING');
+  const isTrigger = trigger !== undefined && trigger.sessionId === sessionId;
   return {
     sessionId,
     recordedCutoff: recordedCutoffForAssignment(
@@ -327,6 +348,7 @@ function assignmentOf(
       branchId,
       day,
       place,
+      isTrigger ? trigger.recordedCutoff : undefined,
     ),
   };
 }
@@ -336,6 +358,19 @@ export interface AssignedRequestDay {
   readonly requestDay: string;
   readonly recordedCutoff: Date | null;
 }
+
+/**
+ * نتيجة تثبيت يوم طلب التقييم لزيارة: القيم المحفوظة على صفها، أو بقاؤها بلا يوم مثبَّت.
+ * الحالة الثانية هي `PRE_CUTOVER_UNRESOLVED` بعينها: الزيارة من كوكورت ما قبل القطع ولم يثبُت
+ * لها يوم، فلا تُنسب إلى طلب تقييم ولا تُطلب ولا تُنسب إلى منفذيه.
+ */
+export type AssignedRequestDayResult =
+  | { readonly status: 'STORED'; readonly requestDay: string; readonly recordedCutoff: Date | null }
+  | {
+      readonly status: 'PRE_CUTOVER_UNRESOLVED';
+      readonly requestDay: null;
+      readonly recordedCutoff: null;
+    };
 
 /**
  * يعكس أيام الطلب المثبَّتة حديثاً على البنود النشطة غير المحفوظ يومها بعد.

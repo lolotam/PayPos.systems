@@ -39,6 +39,7 @@ function createUseCase(overrides: Partial<ScheduleRatingRequestPorts>): Schedule
         activeLines: async () => [],
         readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
         assignRequestDay: async (_tx, _c, _b, _s, requestDay, recordedCutoff) => ({
+          status: 'STORED',
           requestDay,
           recordedCutoff,
         }),
@@ -88,7 +89,7 @@ function spyPorts(initialRow: RatingRequestRow | null) {
         order.push(`assignRequestDay:${id}`);
         assigned.push(id);
         storedDay = requestDay;
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -152,7 +153,7 @@ it('persists session rating_request_day when no active lines exist to schedule',
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, id, requestDay, recordedCutoff) => {
         empty.assigned.push(id);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -197,7 +198,7 @@ it('assigns triggering session and unassigned same-day sessions in ascending ses
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, id, requestDay, recordedCutoff) => {
         assigned.push(id);
-        return { requestDay, recordedCutoff };
+        return { status: 'STORED', requestDay, recordedCutoff };
       },
       sessionsSince: async () => [],
       countSince: async () => 0,
@@ -233,6 +234,7 @@ it('throws SessionRequestDayMismatchError when assignRequestDay returns a differ
       ],
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async () => ({
+        status: 'STORED',
         requestDay: '2026-10-04',
         recordedCutoff: null,
       }),
@@ -288,7 +290,7 @@ function postEveningSentHarness(newVisit0015: Date) {
       readRequestDayState: async () => ({ requestDay: null, preCutover: false }),
       assignRequestDay: async (_tx, _c, _b, _id, requestDay, recordedCutoff) => (
         assignedDays.push(requestDay),
-        { requestDay, recordedCutoff }
+        { status: 'STORED', requestDay, recordedCutoff }
       ),
       sessionsSince: async () => [],
       countSince: async () => 0,

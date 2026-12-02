@@ -403,11 +403,14 @@ export class ClaimRatingRequest<Transaction = unknown> {
           pending.recordedCutoff,
         );
         // زيارة من كوكورت ما قبل القطع لا تُثبَّت لها يوم، فتبقى بلا نسبة ولا منفذين.
-        if (persisted === null) {
+        if (persisted.status === 'PRE_CUTOVER_UNRESOLVED') {
           refused.add(pending.sessionId);
           continue;
         }
-        assignedBySessionId.set(pending.sessionId, persisted);
+        assignedBySessionId.set(pending.sessionId, {
+          requestDay: persisted.requestDay,
+          recordedCutoff: persisted.recordedCutoff,
+        });
       }
     }
     return withAssignedRequestDays(withoutRefusedSessions(lines, refused), assignedBySessionId);

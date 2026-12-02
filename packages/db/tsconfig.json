@@ -7,5 +7,14 @@
     "erasableSyntaxOnly": true,
     "noEmit": true
   },
-  "include": ["src", "schema", "scripts", "test", "drizzle.config.ts", "vitest.config.ts"]
+  "include": [
+    "src",
+    "schema",
+    "scripts",
+    "test",
+    "drizzle.config.ts",
+    "vitest.config.ts",
+    "bench",
+    "vitest.benchmark.config.ts"
+  ]
 }

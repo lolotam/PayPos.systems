@@ -113,6 +113,40 @@ export function isUnresolvedPreCutoverVisit(visit: {
 }
 
 /**
+ * يحدد إن كان صف الطلب يصلح دليلاً تاريخياً: الطلب الملغى يبقى متاحاً لإحياءه، لكنه لا
+ * يثبت يوم زيارة ولا حدّ تسجيل، فلا يدخل في التغطية التاريخية ولا في حدود التسجيل.
+ *
+ * @param request صف الطلب المقفول تحت القفل
+ * @param request.status حالة الطلب المقفول
+ * @returns true عندما يكون الطلب دليلاً تاريخياً
+ */
+export function isHistoricalEvidenceRequest(request: { readonly status: string }): boolean {
+  return request.status !== 'CANCELLED';
+}
+
+/**
+ * حد التسجيل الموثوق المُثبَت للزيارة المحفِّزة: الاسترداد التاريخي يثبت انتماءها بطلب فرع
+ * الزيارة نفسه تحت قفل الطلب، فموعده النهائي المحفوظ هو حدّها الموثوق حتى بلا بنود نشطة؛
+ * وإلا فلا حد مُثبَت، فلا يُشتق حدٌ من ساعات الفرع الحالية ولا من لحظة تسجيل الزيارة.
+ *
+ * @param usedLegacyOvernight هل حُسم اليوم باسترداد تاريخي
+ * @param request صف الطلب المقفول تحت القفل
+ * @param request.branchId فرع الطلب المقفول
+ * @param request.sendDeadline الموعد النهائي المحفوظ للطلب
+ * @param branchId فرع الزيارة المحفِّزة
+ * @returns الحد الموثوق أو undefined بلا حد مُثبَت
+ */
+export function verifiedRecoveryCutoff(
+  usedLegacyOvernight: boolean,
+  request: { readonly branchId: string; readonly sendDeadline: Date | null } | null,
+  branchId: string,
+): Date | undefined {
+  if (!usedLegacyOvernight) return undefined;
+  if (request === null || request.branchId !== branchId) return undefined;
+  return request.sendDeadline ?? undefined;
+}
+
+/**
  * يتحقق مما إذا كانت زيارة غير موسومة بيوم طلب قد شملها طلب اليوم المدني السابق لفرعها نفسه فعلياً قبل إزالة الساعات الليلية.
  * لا يكفي الموعد المسقوف بالإغلاق وحده دليلاً على الشمول: الطلب المُطالب به يثبت الشمول بلقطة المؤدين
  * وقت المطالبات، والطلب غير المُطالب به لا يثبت شيئاً إلا إذا كان موعد الاستحقاق غير مسقوف بسقف الإغلاق

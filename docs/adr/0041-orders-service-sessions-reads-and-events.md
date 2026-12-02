@@ -663,17 +663,28 @@ visit whose day the backfill proved keeps its stored day and is scheduled on it 
 visit recorded after the cutover is unaffected even when its own occurrence is backdated.
 
 *The writer is the second line of defence.* `assignSessionRequestDay` conditions its update on
-`rating_pre_cutover = false` and returns `null` when the visit has no stored day, so a runtime call can never stamp a
-pre-cutover visit. The scheduler and the claim drop such a visit from the day's session set instead of treating it as
-an unassigned one, so a refused write never turns into a day derived from the present hours. The `0274` backfill writes
-the proven day and its cutoff in its own bulk statement and is not affected by this guard; it only touches the
-pre-cutover cohort (`rating_pre_cutover = true`), so a visit recorded between the two migrations is left to the runtime
-rules.
+`rating_pre_cutover = false` and returns `PRE_CUTOVER_UNRESOLVED` when the visit has no stored day, so a
+runtime call can never stamp a pre-cutover visit. The scheduler and the claim drop such a visit from the day's session
+set instead of treating it as an unassigned one, so a refused write never turns into a day derived from the present
+hours. The `0274` backfill writes the proven day and its cutoff in its own bulk statement and is not affected by this
+guard; it only touches the pre-cutover cohort (`rating_pre_cutover = true`), so a visit recorded between the two
+migrations is left to the runtime rules.
+
+*The outcome is counted, not swallowed.* `PRE_CUTOVER_UNRESOLVED` is a decision the operator has to be able to see, so
+it is counted where it actually happens — on the writer's fallback path, when the separate scoped read finds the visit
+still without a stored day — and the count is carried out of the use case as an aggregate number with no identity in
+it: no company, no customer, no session, no row. The live consumer logs the running total and the bootstrap prints it in
+its summary line. The counting happens in the composition path, never inside the pure domain helper that recognises the
+cohort, and nothing about a rejected visit is written to a log line that could identify it.
 
 *Deployment.* `0273` and `0274` ship together: both run in the same `migrate` step of the DEP-1 pipeline before the
 upgraded worker starts, and `0273` alone is never deployed. The marker only means "before the cutover" if the cohort
 was sealed before any new visit could be recorded, and the backfill that proves the old days must have run before the
-upgraded worker reads the day state.
+upgraded worker reads the day state. The owner's card of 2026-12-02 (~01:40 Kuwait, «Drain كامل (المقترح)»,
+staging only) settles the cutover order: the in-flight rating consumers are drained, every old worker replica is
+verified stopped, a fresh PP-129 snapshot is taken, then `0273` and `0274` run in one and the same `migrate` step, and
+only then does the new worker start. The old worker stays stopped for the whole window, because it would otherwise keep
+writing request rows that the backfill has already read as evidence.
 
 **Addendum 2026-12-02 — PP-286 T-3 fix round: the `0274` backfill proves a visit only from persisted history.**
 
@@ -721,8 +732,10 @@ alone because it only touches the pre-cutover cohort. The regression test exerci
 migrated schema, and against a held `ACCESS EXCLUSIVE` lock, to show that an old write waits for the migration and
 commits after it.
 
-*Deployment and the open drain decision.* The DEP-1 procedure keeps the old worker running through `migrate` and until
+*Deployment and the drain decision.* The DEP-1 procedure keeps the old worker running through `migrate` and until
 the new image is recreated in staging and production, which is compatible with the schema but not with the evidence:
 the old worker can still change the request rows the backfill reads, and it ignores the days the backfill pinned. The
-safe procedure therefore needs a decision from the owner on whether the rating consumers are drained for the migration
-window (see the fix-round decision card). This ADR records the technical facts; the decision itself is the owner's.
+owner's card of 2026-12-02 (~01:40 Kuwait, «Drain كامل (المقترح)», staging only) decides that window: the rating
+consumers are drained before the migration and stay paused until the upgraded worker takes over. The order itself
+(drain, every old replica verified stopped, a fresh PP-129 snapshot, `0273` and `0274` in one `migrate`, then the new
+worker) is recorded in `docs/specs/060-ratings-and-staff-app/owner-questions.ar.md` and in `docs/runbook.md`.

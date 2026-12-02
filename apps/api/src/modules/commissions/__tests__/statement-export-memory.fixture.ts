@@ -1,6 +1,7 @@
 import type { DocumentRenderState } from '@pospay/contracts';
 
 import type { RateLimiter } from '../../../shared/ports/rate-limiter.port.ts';
+import { bindStatementExportTransport } from '../persistence/statement-export-transactions.ts';
 import type {
   StatementExportDocumentStore,
   StatementExportJob,
@@ -19,6 +20,8 @@ interface MemoryDocument {
 export interface MemoryState {
   queueFails: boolean;
   rendererAlive: boolean;
+  /** عدد مرات فحص نبض الرندرر؛ نوع الـ bytes ما يفحصش أصلاً. */
+  rendererChecks: number;
   limitHits: number;
   limitAllows: boolean;
 }
@@ -31,8 +34,12 @@ function memoryTransport(
   queued: StatementExportJob[],
   state: MemoryState,
 ): StatementExportTransport {
-  return {
-    rendererAlive: async () => state.rendererAlive,
+  // الربط نفسه اللي في الإنتاج: نوع المستند وسياسته في الرندرر جايين من العقد، مش من الـ fixture.
+  return bindStatementExportTransport({
+    rendererAlive: async () => {
+      state.rendererChecks += 1;
+      return state.rendererAlive;
+    },
     queue: async (job) => {
       if (state.queueFails) throw new Error('queue unavailable');
       queued.push(job);
@@ -44,7 +51,7 @@ function memoryTransport(
       });
     },
     markFailed: async () => true,
-  };
+  });
 }
 
 function memoryStore(documents: Documents): StatementExportDocumentStore {
@@ -91,6 +98,7 @@ export function memoryDocuments() {
   const state: MemoryState = {
     queueFails: false,
     rendererAlive: false,
+    rendererChecks: 0,
     limitHits: 0,
     limitAllows: true,
   };

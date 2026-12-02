@@ -54,6 +54,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # خطوات الحارس هنا بتشغّل سكريبتات Node.js 24: النسخة من .nvmrc زي باقي الشغلانات، من
+      # غير تثبيت dependencies ولا cache. والـ workflow كله لسه من غير أي حق كتابة على الـ PR.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+
       # Fails closed: أي base مش معروف أو أي خطأ في git بيتحسب تغيير، زي ci.yml بالظبط.
       - id: diff
         env:
@@ -110,29 +116,14 @@ jobs:
           echo "app=$app" >> "$GITHUB_OUTPUT"
           echo "ios_pr=$ios_pr" >> "$GITHUB_OUTPUT"
 
-      # العدّ بيشتغل على تشغيلات الـ workflow ده بس، فأي runner على macOS في workflow تاني
-      # لازم يتشال — وإلا دقايق macOS بتيتنحس من غير ما الحارس يشوفها.
+      # العدّ بيشتغل على تشغيلات الـ workflow ده بس، فأي runner على macOS أو reusable workflow أو تعبير ديناميكي
+      # أو runner مش معتمد في workflow تاني لازم يتشال — وإلا دقايق macOS بتتعدى من غير ما الحارس يشوفها (#615، #1411).
       - name: no macOS runner in another workflow
-        run: |
-          set -euo pipefail
-          offending=0
-          for file in .github/workflows/*.yml .github/workflows/*.yaml; do
-            if [ ! -f "$file" ]; then
-              continue
-            fi
-            if [ "$file" = ".github/workflows/mobile.yml" ]; then
-              continue
-            fi
-            if grep -nE '^[[:space:]]*runs-on:.*macos' "$file"; then
-              echo "::error::$file runs on macOS, and the guard counts only mobile.yml"
-              offending=1
-            fi
-          done
-          [ "$offending" -eq 0 ]
+        run: node apps/business/scripts/macos-guard.mjs scan-workflows .github/workflows
 
       # قواعد الحارس الست لازم تتثبت على كل تشغيل للـ workflow ده، مش بس بإيد واحدة.
       - name: macOS guard tests
-        run: node --test apps/business/scripts/macos-guard.test.mjs apps/business/scripts/macos-guard-github.test.mjs apps/business/scripts/native-flavour.test.mjs
+        run: node --test apps/business/scripts/macos-guard.test.mjs apps/business/scripts/macos-guard-accounting.test.mjs apps/business/scripts/macos-guard-admission.test.mjs apps/business/scripts/macos-guard-github.test.mjs apps/business/scripts/macos-guard-hardening.test.mjs apps/business/scripts/macos-guard-history.test.mjs apps/business/scripts/macos-guard-pagination.test.mjs apps/business/scripts/macos-guard-runner.test.mjs apps/business/scripts/macos-guard-slots.test.mjs apps/business/scripts/macos-guard-time.test.mjs apps/business/scripts/macos-guard-workflow.test.mjs apps/business/scripts/macos-guard-flow-whitespace.test.mjs apps/business/scripts/native-flavour.test.mjs apps/business/scripts/native-flavour-node.test.mjs apps/business/scripts/mobile-workflow-release.test.mjs
 
   android:
     name: android ${{ matrix.flavour }}
@@ -215,10 +206,10 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # قرار القبول بيتاخد على Ubuntu قبل أي runner على macOS (ADR-0055 قرار 6). المستودع العام
-  # مفيش دقايق مجانية بتفتّح، فمفيش حجز ولا عدّ؛ المستودع الخاص بيحجز خانة من K.
+  # قرار القبول بيتاخد على Ubuntu قبل أي runner على macOS (ADR-0055 قرار 6). بيقرأ التاريخ مرة واحدة
+  # للنسختين مع بعض عشان نحدّ طلبات GitHub API (#618).
   macos-preflight:
-    name: macOS admission ${{ matrix.flavour }}
+    name: macOS admission
     needs: changes
     if: needs.changes.outputs.app == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -226,10 +217,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        flavour: [staging, production]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -241,14 +228,14 @@ jobs:
       - name: Admit
         env:
           MACOS_GUARD_MODE: ${{ toJSON(github.event.repository.private) == 'false' && inputs.guard != 'enforce' && 'public' || 'enforce' }}
-          MACOS_GUARD_FLAVOUR: ${{ matrix.flavour }}
+          MACOS_GUARD_FLAVOURS: staging,production
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node apps/business/scripts/macos-guard.mjs admit
 
   # نفس القرار على الـ PR، بس من غير حق الكتابة: فالمستودع العام بيمشي، والخاص بيرفض
   # (فحص iOS على الـ PR بيتعمل بispatch على فرع الـ PR).
   macos-preflight-pr:
-    name: macOS admission (PR) ${{ matrix.flavour }}
+    name: macOS admission (PR)
     needs: changes
     if: needs.changes.outputs.app == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.ios_pr == 'true'
     runs-on: ubuntu-latest
@@ -256,10 +243,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        flavour: [staging, production]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -268,7 +251,7 @@ jobs:
       - name: Admit
         env:
           MACOS_GUARD_MODE: ${{ toJSON(github.event.repository.private) == 'false' && inputs.guard != 'enforce' && 'public' || 'enforce' }}
-          MACOS_GUARD_FLAVOUR: ${{ matrix.flavour }}
+          MACOS_GUARD_FLAVOURS: staging,production
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node apps/business/scripts/macos-guard.mjs admit
 
@@ -454,11 +437,12 @@ jobs:
         run: node apps/business/ios/ui-tests/orchestrate-counter-auth.mjs
 
   # تحرير الخانة شغلانة لوحدها، عشان شغلانة الـ iOS ما تمسكش حق الكتابة على المستودع وهي
-  # بتثبّت وتبني كود تالت. بتشتغل بعد الـ iOS على طول (نجحت أو فشلت)، وبتعمل حاجة واحدة.
+  # بتثبّت وتبني كود تالت. بعد قبول ناجح بتحرّر الخانة حتى لو بناء iOS فشل.
+  # لو القبول فشل والتراجع عن حجزه ما تمّش، مهلة الحجز بتحدّ مدة بقاء الخانة مشغولة.
   macos-release:
     name: release the macOS slot ${{ matrix.flavour }}
     needs: [macos-preflight, ios]
-    if: always() && github.event_name != 'pull_request' && needs.macos-preflight.result != 'skipped'
+    if: always() && github.event_name != 'pull_request' && needs.macos-preflight.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -10,6 +10,7 @@ const branchId = '01920000-0000-7000-8000-0000000000d4';
 const customerId = '01920000-0000-7000-8000-0000000000e5';
 const sessionId = '01920000-0000-7000-8000-0000000000f6';
 const employeeId = '01920000-0000-7000-8000-000000000a17';
+const otherSessionId = '01920000-0000-7000-8000-000000009f7';
 
 // ساعات ليلية في أيام العمل فقط: زيارة بعد منتصف الليل في سبت لا تتبع ليل الجمعة، فمональيد
 // الفرع الحالية لا تعطي ذيلاً ليلياً في ذلك اليوم.
@@ -31,10 +32,15 @@ const scheduledRow: RatingRequestRow = {
   sendDeadline: new Date('2026-10-05T20:59:00Z'),
 };
 
-function activeLine(occurredAt: string, recordedAt: string, requestDay: string | null) {
+function activeLine(
+  occurredAt: string,
+  recordedAt: string,
+  requestDay: string | null,
+  lineSessionId: string = sessionId,
+) {
   return {
     lineId: 'line-1',
-    sessionId,
+    sessionId: lineSessionId,
     branchId,
     occurredAt: new Date(occurredAt),
     recordedAt: new Date(recordedAt),
@@ -57,7 +63,9 @@ function harness(options: {
   readonly now: string;
   readonly hours: typeof OVERNIGHT_WEEKDAYS;
   readonly line: ReturnType<typeof activeLine>;
+  readonly extraLines?: readonly ReturnType<typeof activeLine>[];
   readonly existing?: RatingRequestRow | null;
+  readonly refuseSessionIds?: readonly string[];
 }): Harness {
   const locked: RatingRequestKey[] = [];
   const assigned: string[] = [];
@@ -67,14 +75,17 @@ function harness(options: {
       switch: { enabled: async () => true },
       hours: { hours: async () => ({ openingHours: options.hours, timeZone: 'Asia/Kuwait' }) },
       daySessions: {
-        activeLines: async () => [options.line],
+        activeLines: async () => [options.line, ...(options.extraLines ?? [])],
         readRequestDayState: async () => ({
           requestDay: options.requestDay,
           preCutover: options.preCutover,
         }),
         assignRequestDay: async (_tx, _c, _b, id, requestDay) => {
+          if (options.refuseSessionIds?.includes(id) === true) {
+            return { status: 'PRE_CUTOVER_UNRESOLVED' };
+          }
           assigned.push(`${id}:${requestDay}`);
-          return { requestDay, recordedCutoff: null };
+          return { status: 'STORED', requestDay, recordedCutoff: null };
         },
         sessionsSince: async () => [],
         countSince: async () => 0,
@@ -118,6 +129,8 @@ it('PP-286 T-3: a pre-cutover visit without a proven day gets no request, no loc
   });
   // الزيارة الغامضة: لا يوم يُشتق من المواعيد الحالية، ولا طلب تقييم، ولا نسبة.
   expect(outcome).toBe('PRE_CUTOVER_UNRESOLVED');
+  // والنتيجة تُعدّ فتُسجَّل مجمّعةً بلا هوية، فلا تسقط في مسار صامت.
+  expect(useCase.unresolvedPreCutover).toBe(1);
   expect(locked).toEqual([]);
   expect(assigned).toEqual([]);
 });
@@ -143,8 +156,40 @@ it('PP-286 T-3: a pre-cutover visit with a proven day keeps that day and is sche
   });
   // المواعيد الحالية تحسب يوم '2026-10-05' للزيارة، لكن اليوم المثبَّت مسبقاً هو '2026-10-04'.
   expect(outcome).toBe('SCHEDULED');
+  expect(useCase.unresolvedPreCutover).toBe(0);
   expect(locked.map((key) => key.businessDate)).toEqual(['2026-10-04']);
   expect(assigned).toEqual([]);
+});
+
+it('PP-286 T-3: a refused pre-cutover visit in the batch is counted and never joins the request day', async () => {
+  const { useCase, locked, assigned } = harness({
+    requestDay: '2026-10-04',
+    preCutover: true,
+    occurredAt: '2026-10-04T21:15:00Z',
+    now: '2026-10-04T22:00:00Z',
+    hours: OVERNIGHT_WEEKDAYS,
+    line: activeLine('2026-10-04T21:15:00Z', '2026-10-04T21:15:00Z', '2026-10-04'),
+    // زيارة أخرى من الكوكورت بلا يوم مثبَّت، فيرفضها الكتّاب فلا تدخل يوم الطلب.
+    extraLines: [
+      activeLine('2026-10-04T10:00:00Z', '2026-10-04T10:00:00Z', null, otherSessionId),
+    ],
+    existing: scheduledRow,
+    refuseSessionIds: [otherSessionId],
+  });
+  const outcome = await useCase.execute(tx, {
+    companyId,
+    businessId,
+    customerId,
+    branchId,
+    sessionId,
+    occurredAt: new Date('2026-10-04T21:15:00Z'),
+    recordedAt: new Date('2026-10-04T21:15:00Z'),
+  });
+  // الزيارة المرفوضة من الكوكورت لا تُثبَّت لها يوم، وتُعدّ فتدخل العدّ المجموع بلا هوية.
+  expect(outcome).toBe('SCHEDULED');
+  expect(useCase.unresolvedPreCutover).toBe(1);
+  expect(assigned).toEqual([]);
+  expect(locked.map((key) => key.businessDate)).toEqual(['2026-10-04']);
 });
 
 it('PP-286 T-3: a visit recorded after the cutover with a backdated occurrence still resolves on its own day', async () => {
