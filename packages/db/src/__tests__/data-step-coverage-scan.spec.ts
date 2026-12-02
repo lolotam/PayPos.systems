@@ -34,6 +34,7 @@ const REGISTRY_FILE: Record<string, string> = {
   'statement-alert-roles': 'statement-alert-roles.ts',
   'employee-name-keys': 'employee-name-keys.ts',
   'staff-months-back': 'staff-months-back.ts',
+  'service-session-rating-request-days': 'service-session-rating-request-days.ts',
 };
 
 const stepsDir = new URL('../data-steps/', import.meta.url);

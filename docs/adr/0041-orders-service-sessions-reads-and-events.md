@@ -534,6 +534,21 @@ nothing: such a visit keeps its own computed day. The locked recheck applies the
 predicate as the initial lookup, so a cancelled previous-day request fails the recheck and the day is
 resolved again in a fresh transaction.
 
+*Backfill.* The `0274` data step never attaches a visit recorded after the claim, and never infers a
+current-day assignment from a previous-day claim alone; when neither request proves the visit, the session
+stays unstamped and resolves conservatively at runtime (a visit recorded before the cutover stays unresolved for
+good — see the 2026-11-29 addendum). The step mirrors the live overnight rule rather than
+approximating it: the request must belong to the visit's own branch and carry a stored deadline; a claimed
+request proves coverage only for a visit recorded at or before `claimed_at`, while an unclaimed request proves
+coverage only when its stored `due_at` is not capped at the close and the visit was **recorded** no later than
+that instant. A capped due time on an unclaimed request proves nothing, so such a visit keeps its own computed day.
+Cancelled requests are no evidence at all: the step loads only `SENT`, `SENDING` and `SCHEDULED` requests, so a
+cancelled previous-day or current-day request can neither prove a day nor furnish a bound. A claimed
+*current-day* request is no proof of the visit's day either: the claim shows only that the visit was recorded
+before the claim, while the same branch-day rule excluded overnight-tail visits from that request's day state.
+A visit in the previous day's overnight tail therefore stays unstamped instead of being stamped with the next
+civil day.
+
 **Addendum 2026-11-29 — PP-286 T-3 per-visit trusted recording cutoff (`service_sessions.rating_recorded_cutoff`).**
 
 The request-wide recording cutoff above is scoped to the request's own branch, and the request stores the branch of
@@ -547,8 +562,8 @@ frozen on the visit itself.
 `BEFORE INSERT OR UPDATE OF rating_recorded_cutoff`. The trigger allows the cutoff only in the same statement that
 sets `rating_request_day` for the first time (`OLD.rating_request_day IS NULL AND NEW.rating_request_day IS NOT
 NULL`), refuses it without a request day (`requires rating_request_day`), and refuses any later change or clear
-(`is immutable once set`). `0273` is amended in place: it was never applied to a shared environment
-and the manager approved the amendment without a new migration number.
+(`is immutable once set`). `0273` and `0274` are amended in place: neither was ever applied to a shared
+environment and the manager approved the amendment without a new migration number.
 
 **Atomicity and first writer.** `assignSessionRequestDay` (`orders/persistence/session-request-day.writer.ts`) writes
 the day and the cutoff in one statement, conditioned on `rating_request_day IS NULL`, so an already stamped visit
@@ -566,6 +581,14 @@ cutoff from `ActiveLine.ratingRecordedCutoff` and applies it to that visit only;
 recording timestamp and never borrowed from another branch. A `NULL` cutoff grants no additional eligibility: the
 visit falls back to the current hours and to the branch-scoped request cutoff alone.
 
+**Legacy backfill.** The `0274` data step writes the cutoff only with evidence, and the evidence is a persisted
+artifact rather than present-day hours: the cutoff is the `send_deadline` stored on the request that proved the
+visit's day, and only when that request belongs to the *visit's own* branch. A request of another branch proves
+the day but not the bound, a request with no stored deadline proves neither, and the branch's present-day
+`opening_hours` prove nothing about a visit that already happened — so the cutoff stays `NULL` and grants no
+eligibility. An unstamped visit keeps both day and cutoff `NULL`. The cutoff is written in the same bulk
+statement as the day, so the backfill never creates a cutoff without a day.
+
 **No new index.** No query filters on `rating_recorded_cutoff`; it is read only for sessions already selected by
 the existing day-state queries, so no index is added.
 
@@ -579,7 +602,7 @@ clearing them no longer widens the day to the next local midnight. The request-s
 current hours apply only to a visit that carries no stored cutoff, and a null cutoff still grants no additional eligibility.
 
 *Inclusion evidence replaces due-time arithmetic.* An unclaimed request no longer proves coverage from its due
-time alone. `isCoveredByPreviousDayOvernightRequest` now requires the visit to have been
+time alone. `isCoveredByPreviousDayOvernightRequest` and the `0274` data step now require the visit to have been
 **recorded** at or before the request's scheduling instant — the latest session the request was computed from,
 `due_at` minus the rating delay — and only when the stored `due_at` is not capped at the close. The visit's
 occurrence time proves nothing: a visit first recorded after the request was computed was never part of that
@@ -598,6 +621,18 @@ requires the **same branch** for the day and for the bound alike (`isCoveredByPr
 request of another branch may prove the **day** — its direct previous-day match is a customer-day proof, not an
 overnight-tail one — but it never takes the **bound** from another branch either, so the cutoff stays empty.
 
+*Ambiguous overnight stays unstamped in the backfill.* The `0274` data step distinguishes an ambiguous historical
+overnight from a definite mismatch: when the previous day's request could have covered the visit but cannot prove
+it (a capped due time, or an unclaimed request), the visit is not stamped with the next civil day on the
+strength of the next request's timing. Its row stays unstamped: a visit recorded after the cutover resolves at
+runtime with the branch's actual hours, and a visit recorded before the cutover stays without a day for good
+(2026-11-29 addendum).
+
+*Evidence reads lock the request rows.* The `0274` data step locks the candidate `rating_requests` rows it reads
+as evidence (`FOR SHARE OF r`, ordered by `r.id`) before it locks any `service_sessions` row. The deadline it
+writes is immutable, so it must not be read without a lock that keeps it stable, and the request-then-visit lock
+order matches the live path, which also locks requests before sessions.
+
 **Addendum 2026-11-29 — PP-286 T-3 pre-cutover cohort marker (`service_sessions.rating_pre_cutover`).**
 
 The owner's answer (2026-11-29, «ما نبعتش للزيارة دي») settles what happens to a visit recorded before the cutover
@@ -613,9 +648,8 @@ old default for the rows that already carry it, across `VACUUM FULL` and other r
 The marker is sealed against updates by the `BEFORE UPDATE OF rating_pre_cutover` trigger
 (`enforce_service_session_rating_pre_cutover_immutable`), and no runtime role holds `UPDATE` on the column at all: the
 cohort of an existing visit is read, never written. An insert may still name the column, so the runtime's insert path —
-which never names it, and takes the column default — is what keeps a new visit out of the old cohort. The runtime's
-only DML on the visit remains the column-level `UPDATE` on `rating_request_day` and `rating_recorded_cutoff` that
-`0273` grants.
+which never names it, and takes the column default — is what keeps a new visit out of the old cohort. The runtime's only DML on the visit remains the column-level `UPDATE` on
+`rating_request_day` and `rating_recorded_cutoff` that `0273` grants.
 
 *One eligibility predicate.* A visit is eligible for rating scheduling when it is not a pre-cutover visit without a
 stored day, which is exactly `(rating_pre_cutover = false OR rating_request_day IS NOT NULL)`. The predicate is
@@ -654,3 +688,81 @@ staging only) settles the cutover order: the in-flight rating consumers are drai
 verified stopped, a fresh PP-129 snapshot is taken, then `0273` and `0274` run in one and the same `migrate` step, and
 only then does the new worker start. The old worker stays stopped for the whole window, because it would otherwise keep
 writing request rows that the backfill has already read as evidence.
+
+**Addendum 2026-12-02 — PP-286 T-3 fix round: the `0274` backfill proves a visit only from persisted history.**
+
+The published backfill still inferred an assignment from timing that the live path refuses to infer. The corrections
+below keep the two paths in step; they change no schema, no grant and no trigger.
+
+*Proof comes from the stored close, not from the current hours.* Every same-branch overnight match now applies the
+persisted historical close (`send_deadline` minus the recording grace) and the persisted minimum due time: a visit that
+occurred at or after the request's own close is not covered by that request, even when it occurred before the stored
+`send_deadline`, and the minimum due time applies to the direct match as well as to the overnight fallback. The current
+branch hours never widen a match.
+
+*Coverage proof applies to the current-day request too.* A current-day candidate needs the same coverage proof the
+live path uses: a claimed request proves coverage only for a visit recorded at or before `claimed_at`, an unclaimed
+request only when its stored `due_at` is not capped at the close and the visit was **recorded** no later than the
+request's scheduling instant. A request with no stored deadline has no close and no scheduling instant, so it proves
+nothing at all, claimed or not: the stored deadline is the only persisted bound the step can read, and without it
+there is neither proof nor a cutoff.
+
+*The same-day request accepts the thirty-minute recording grace.* A visit that occurred inside the grace after the
+request's persisted close is still inside that request's day, so a claimed same-day request proves it. The overnight
+tail stays protected: the tail belongs to the previous civil day, and a request whose persisted close crosses midnight
+cannot prove a visit that falls in it.
+
+*The current hours attribute nothing.* The branch's present hours no longer gate a match, in either direction. A
+visit whose day is proved by a stored request keeps that day even when the hours were edited before the migration —
+under the old rule an edited branch left such a proved visit unstamped for good, and the live path and the backfill
+disagreed about the same visit. Conversely, hours that once favoured a day no request proves no longer give it one.
+The day comes from the persisted request evidence alone, and the branch hours are not read by the step at all.
+
+*Ambiguity is not mismatch.* The previous day's request vetoes a current-day attribution only while it could have
+covered the visit. A request claimed before the visit was recorded cannot have covered it, so the veto is not a veto:
+the current-day request that independently proves the visit keeps it. The veto does not depend on the branch: a request
+of another branch can still have covered the visit, so it keeps the day ambiguous, while the bound is never taken from
+another branch in any case.
+
+*Two proofs leave the visit unstamped.* The step pins one day per visit, so a visit whose stored evidence supports two
+different days keeps both `rating_request_day` and `rating_recorded_cutoff` `NULL` instead of one of the two days. A
+current-day request that proves the visit is such a competing proof whether it is claimed or unclaimed: while the
+previous day's request pins the previous civil day, the current-day request would pin the current one, so neither is
+pinned and the visit is counted as ambiguous. The claim is not the test — the stored coverage proof is — so an
+unclaimed current-day request that proves coverage competes exactly like a claimed one. A current-day request with no
+stored deadline proves nothing and therefore never competes.
+
+*Bounded request locks.* The backfill locks only the request rows it reads as evidence, and it now reads only the
+`(business_id, customer_id, business_date)` keys the batch actually needs — two candidate dates per visit. A backdated
+outlier no longer drags years of unrelated requests into one transaction, and the lock no longer blocks the running
+worker's request updates beyond the batch. The lock order stays request-then-session, matching the live path.
+
+*Deterministic lock proof.* The concurrency regression test now uses a separate connection for the concurrent deadline
+change, observes the blocked evidence read in `pg_stat_activity` with a bounded wait instead of a fixed sleep, and
+releases the gate and closes the connection in `finally`. It therefore fails when the request lock is removed, and it
+never strands the owner transaction when the assertion fails. The observer is scoped to the test's own database
+(`datname = current_database()`), excludes its own backend, and waits for the expected statement, so a blocked
+session of another worktree on the shared server can neither fail nor satisfy the assertion. The pre-`0273` write
+path runs as the runtime role inside the tenant transaction, not as the migration owner, so the test proves that the
+old application can still write on the migrated schema.
+
+*Every visit that stays without a stored day is counted.* The step prints one aggregate line with the number of
+visits that no request proves and the number that stay ambiguous, both without any identity: no company, no customer,
+no session, no row. The runbook records the line, so an operator can see the shape of the backfill without reading a
+single visit.
+
+*Old-worker compatibility.* The `0273` schema is additive: the pre-`0273` write path still commits on the migrated
+schema, because the new columns are nullable or defaulted, no runtime role gained a DML privilege on them, and the
+set-once triggers fire only on the columns they guard. A visit written by the old worker after the migration takes the
+`rating_pre_cutover = false` default, so it is a live visit for the upgraded worker, and the `0274` backfill leaves it
+alone because it only touches the pre-cutover cohort. The regression test exercises that write path against the
+migrated schema, and against a held `ACCESS EXCLUSIVE` lock, to show that an old write waits for the migration and
+commits after it.
+
+*Deployment and the drain decision.* The DEP-1 procedure keeps the old worker running through `migrate` and until
+the new image is recreated in staging and production, which is compatible with the schema but not with the evidence:
+the old worker can still change the request rows the backfill reads, and it ignores the days the backfill pinned. The
+owner's card of 2026-12-02 (~01:40 Kuwait, «Drain كامل (المقترح)», staging only) decides that window: the rating
+consumers are drained before the migration and stay paused until the upgraded worker takes over. The order itself
+(drain, every old replica verified stopped, a fresh PP-129 snapshot, `0273` and `0274` in one `migrate`, then the new
+worker) is recorded in `docs/specs/060-ratings-and-staff-app/owner-questions.ar.md` and in `docs/runbook.md`.
