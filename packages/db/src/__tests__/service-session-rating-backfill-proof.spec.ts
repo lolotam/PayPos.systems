@@ -377,3 +377,142 @@ it('PP-286 T-3: a previous-day request of another branch still blocks an ambiguo
   await claimRequest(seedId(4486), '2026-06-15T01:00:00Z');
   expect(await backfillRows(customer)).toEqual([{ id: session, day: null, cutoff: null }]);
 });
+
+/**
+ * مواعيد الفروع في كل حالات الجدول: ليلية 18:00-02:00. فهي مواعيد الفرع الحالية بعد
+ * التعديل، فلا يقرّرها شيء: يوم الزيارة يثبته الدليل المحفوظ وحده.
+ */
+const EDITED_OVERNIGHT_HOURS: SeededHours = [7, 1, 2, 3, 4, 5, 6].map((w) => ({
+  weekday: w,
+  intervals: [{ opens: '18:00', closes: '02:00' }],
+}));
+
+/**
+ * طلب تقييم محفوظ في حالة الجدول: [يوم الطلب، موعد الاستحقاق، الموعد النهائي أو null، لحظة
+ * المطالبات أو null، رقم الفرع]. ورقم الفرع صفر هو فرع الزيارة، والرقم واحد فرع آخر.
+ */
+type SeededRequest = readonly [string, string, string | null, string | null, number];
+
+/** حالة حسم يوم الزيارة: عنوانها وزيارتها وطلباتها المحفوظة والنتيجة المتوقعة. */
+interface DayProofCase {
+  readonly label: string;
+  readonly occurredAt: string;
+  readonly recordedAt: string;
+  readonly requests: readonly SeededRequest[];
+  readonly expectedDay: string | null;
+  readonly expectedCutoff: string | null;
+}
+
+/**
+ * حالات حسم يوم الزيارة من الدليل المحفوظ وحده، بكل نتيجة متوقعة: يوم مثبَّت أو لا شيء.
+ *
+ * - موعد نهائي فارغ لا يثبت شيئاً: لا الطلب الليلي السابق ولا الطلب اليومي المُطالب به.
+ * - الدليلان المتنافسان: يومان مدعومان فلا يُثبَّت يوم واحد، في الاسترداد الليلي وفي المطابقة
+ *   المباشرة.
+ * - المواعيد الحالية بعد التعديل لا تقرّر: الطلب المحفوظ لثلاثاء يثبت الثلاثاء.
+ * - يوم证明了 به طلب فرع آخر: اليوم يُثبَّت ولا يُستعير حدّ ذلك الفرع.
+ * - مهلة اليوم نفسه: زيارة بعد الإغلاق بدقائق يغطيها الطلب اليومي المُطالب به.
+ */
+const DAY_PROOF_CASES: readonly DayProofCase[] = [
+  {
+    label: 'a null deadline proves nothing, so the overnight visit stays unstamped',
+    occurredAt: '2026-06-14T21:30:00Z',
+    recordedAt: '2026-06-14T21:35:00Z',
+    requests: [
+      ['2026-06-14', '2026-06-14T22:30:00Z', null, '2026-06-14T23:00:00Z', 0],
+      ['2026-06-15', '2026-06-15T01:00:00Z', null, '2026-06-15T01:30:00Z', 0],
+    ],
+    expectedDay: null,
+    expectedCutoff: null,
+  },
+  {
+    label: 'a claimed current-day request competes with the proven overnight previous day',
+    occurredAt: '2026-06-14T21:30:00Z',
+    recordedAt: '2026-06-14T21:35:00Z',
+    requests: [
+      ['2026-06-14', '2026-06-14T22:30:00Z', '2026-06-15T02:30:00Z', '2026-06-14T23:00:00Z', 0],
+      ['2026-06-15', '2026-06-15T15:00:00Z', '2026-06-15T20:30:00Z', '2026-06-15T01:00:00Z', 0],
+    ],
+    expectedDay: null,
+    expectedCutoff: null,
+  },
+  {
+    label: 'a claimed current-day request competes with the proven direct previous day',
+    occurredAt: '2026-06-15T00:30:00Z',
+    recordedAt: '2026-06-15T00:35:00Z',
+    requests: [
+      ['2026-06-14', '2026-06-15T02:00:00Z', '2026-06-15T05:00:00Z', '2026-06-15T01:00:00Z', 1],
+      ['2026-06-15', '2026-06-15T15:00:00Z', '2026-06-15T20:30:00Z', '2026-06-15T01:00:00Z', 0],
+    ],
+    expectedDay: null,
+    expectedCutoff: null,
+  },
+  {
+    label: 'the persisted Tuesday request proves the day although the branch hours were edited',
+    occurredAt: '2026-06-15T21:30:00Z',
+    recordedAt: '2026-06-15T21:35:00Z',
+    requests: [
+      ['2026-06-16', '2026-06-16T00:30:00Z', '2026-06-16T21:00:00Z', '2026-06-16T01:00:00Z', 0],
+    ],
+    expectedDay: '2026-06-16',
+    expectedCutoff: '2026-06-16 21:00:00+00',
+  },
+  {
+    label: 'a Monday proven by another branch pins the day without borrowing its cutoff',
+    occurredAt: '2026-06-15T10:00:00Z',
+    recordedAt: '2026-06-15T10:05:00Z',
+    requests: [
+      ['2026-06-15', '2026-06-15T11:00:00Z', '2026-06-15T16:00:00Z', '2026-06-15T11:00:00Z', 1],
+    ],
+    expectedDay: '2026-06-15',
+    expectedCutoff: null,
+  },
+  {
+    label: 'a claimed current-day request covers a visit inside the same-day grace',
+    occurredAt: '2026-06-16T07:20:00Z',
+    recordedAt: '2026-06-16T07:25:00Z',
+    requests: [
+      ['2026-06-16', '2026-06-16T08:20:00Z', '2026-06-16T07:30:00Z', '2026-06-16T08:00:00Z', 0],
+    ],
+    expectedDay: '2026-06-16',
+    expectedCutoff: '2026-06-16 07:30:00+00',
+  },
+];
+
+/**
+ * يزرع حالة حسم واحدة: فروعها وزيارتها وطلباتها المحفوظة، ثم يطالب بما فيها.
+ *
+ * @param index رقم الحالة داخل الجدول
+ * @param c الحالة المزروعة
+ * @returns معرّف العميل ومعرّف الزيارة المزروعة
+ */
+async function seedDayProofCase(
+  index: number,
+  c: DayProofCase,
+): Promise<{ readonly customer: string; readonly session: string }> {
+  const visitBranch = seedId(5800 + index * 2);
+  const otherBranch = seedId(5801 + index * 2);
+  const customer = seedId(5900 + index);
+  const session = seedId(6000 + index);
+  const branchOf = (branchIndex: number): string => (branchIndex === 0 ? visitBranch : otherBranch);
+  await owner.begin(async (tx) => {
+    for (const branch of [visitBranch, otherBranch])
+      await tx`INSERT INTO branches (company_id,id,business_id,name_en,timezone,opening_hours) VALUES (${A.company},${branch},${A.business},'Synthetic branch','Asia/Kuwait',${tx.json(EDITED_OVERNIGHT_HOURS)})`;
+    await tx`INSERT INTO customers (company_id,id,name,phone,locale,created_at,updated_at) VALUES (${A.company},${customer},'Synthetic',${`+9655000${6200 + index}`},'en',now(),now())`;
+    await tx`INSERT INTO service_sessions (company_id,id,business_id,branch_id,customer_id,customer_name,customer_phone_masked,recorded_by,recorded_by_membership_id,occurred_at,recorded_at,business_date,business_timezone,late,rating_pre_cutover) VALUES (${A.company},${session},${A.business},${visitBranch},${customer},'Synthetic','***123',${USER},${ids.membership},${c.occurredAt}::timestamptz,${c.recordedAt}::timestamptz,'2026-06-14','Asia/Kuwait',false,true)`;
+    for (const [i, r] of c.requests.entries())
+      await tx`INSERT INTO rating_requests (company_id,id,business_id,customer_id,business_date,branch_id,due_at,send_deadline,status) VALUES (${A.company},${seedId(6100 + index * 4 + i)},${A.business},${customer},${r[0]},${branchOf(r[4])},${r[1]}::timestamptz,${r[2]}::timestamptz,'SCHEDULED')`;
+  });
+  for (const [i, r] of c.requests.entries())
+    if (r[3] !== null) await claimRequest(seedId(6100 + index * 4 + i), r[3]);
+  return { customer, session };
+}
+
+it('PP-286 T-3: the persisted proof alone decides the backfilled day, or leaves it null', async () => {
+  for (const [index, c] of DAY_PROOF_CASES.entries()) {
+    const { customer, session } = await seedDayProofCase(index, c);
+    expect(await backfillRows(customer), c.label).toEqual([
+      { id: session, day: c.expectedDay, cutoff: c.expectedCutoff },
+    ]);
+  }
+});
