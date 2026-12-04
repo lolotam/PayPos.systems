@@ -208,5 +208,5 @@ export function splitKey(text) {
  * @returns {boolean}
  */
 export function isSequenceItem(text) {
-  return text === '-' || text.startsWith('- ');
+  return /^-(?:[ \t]|$)/.test(text);
 }

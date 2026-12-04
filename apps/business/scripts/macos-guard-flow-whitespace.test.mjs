@@ -91,10 +91,16 @@ describe('block scalar headers with tab separators and standalone headers (#1434
       ['      -\t|'],
       ['      - run: &script', '          |'],
       ['      - run: !!str', '          >-'],
+      ['      - run: !', '          |'],
       ['      - &script', '        |2'],
+      ['      - !', '        |'],
     ]) {
       assert.deepEqual(scan(...stepsJob(...header, '            \tok')), [], header.join('\n'));
     }
+    assert.deepEqual(
+      scan('jobs:', '  a:', '    runs-on: ubuntu-latest', '    needs:', '    -\t|-', '      \tok'),
+      [],
+    );
   });
 
   it('keeps structural tab validation around a standalone header', () => {
@@ -209,6 +215,7 @@ describe('hosted runner label combinations (#1411)', () => {
       ['    runs-on: [ubuntu-latest, ubuntu-24.04]'],
       ['    runs-on: [windows-latest, windows-2022]'],
       ['    runs-on:', '      - windows-2025', '      - windows-2022'],
+      ['    runs-on:', '      - windows-2025', '      -\twindows-2022'],
       ['    runs-on:', '    - ubuntu-22.04', '    - ubuntu-latest'],
     ]) {
       const findings = scan('jobs:', '  a:', ...selector);
