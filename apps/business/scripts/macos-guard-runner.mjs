@@ -16,21 +16,27 @@ import {
 const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /**
- * إعدادات الـ runner المعتمدة: GitHub-hosted على Linux أو Windows بس.
+ * إعدادات الـ runner المعتمدة: GitHub-hosted على Linux أو Windows بس، وكل label معاه image
+ * الـ hosted اللي بيمثله.
  *
  * اسم label لوحده مش دليل على نظام التشغيل: label زي `self-hosted` أو أي اسم يختاره
  * المشرف ممكن يمثّل جهاز macOS، والـ guard بيعدّ تشغيلات `mobile.yml` بس — فشغانة
  * macOS بره منه ما بتتقرأش ولا تتحسب. فالفاحص بيقبل بس الأسماء المعتمدة دي: أي label
  * تاني (self-hosted، أو runner أكبر، أو اسم مجهول) بيتقفل (fail closed) لحد ما يبقى
  * فيه سياق صريح له (#1411).
+ *
+ * قائمة labels في `runs-on` لازم يستوفيها runner واحد، فكل labels القائمة لازم تتحل لنفس الـ
+ * image: `ubuntu-latest` بيشير لـ `ubuntu-26.04` و`windows-latest` لـ `windows-2025`
+ * (الوضع في 2026-12-01؛ لو GitHub حرّكت الاسم المستعار، تحديث الجدول ده هو التغيير
+ * الوحيد المطلوب)، لكن `ubuntu-24.04` مع `ubuntu-22.04` ما يستوفيهمش runner (#1434).
  */
-const SUPPORTED_RUNNER_LABELS = new Set([
-  'ubuntu-latest',
-  'ubuntu-24.04',
-  'ubuntu-22.04',
-  'windows-latest',
-  'windows-2025',
-  'windows-2022',
+const SUPPORTED_RUNNER_IMAGES = new Map([
+  ['ubuntu-latest', 'ubuntu-26.04'],
+  ['ubuntu-24.04', 'ubuntu-24.04'],
+  ['ubuntu-22.04', 'ubuntu-22.04'],
+  ['windows-latest', 'windows-2025'],
+  ['windows-2025', 'windows-2025'],
+  ['windows-2022', 'windows-2022'],
 ]);
 
 /**
@@ -118,7 +124,7 @@ function checkRunnerTokens(context, tokens, understood, lineIndex) {
       );
     } else if (!LABEL_PATTERN.test(token)) {
       findings.push(unreadable(context, lineIndex, 'runner selector'));
-    } else if (!SUPPORTED_RUNNER_LABELS.has(token)) {
+    } else if (!SUPPORTED_RUNNER_IMAGES.has(token)) {
       findings.push(
         finding(
           context,
@@ -128,21 +134,45 @@ function checkRunnerTokens(context, tokens, understood, lineIndex) {
       );
     }
   }
-  if (findings.length === 0 && new Set(tokens.map(osFamily)).size > 1) {
-    findings.push(
-      finding(
-        context,
-        lineIndex,
-        `${filename}:${lines[lineIndex].line} combines runner labels of different operating systems, which no GitHub-hosted runner satisfies`,
-      ),
-    );
-  }
+  if (findings.length === 0) findings.push(...checkLabelCompatibility(context, tokens, lineIndex));
   return findings;
 }
 
 /** عائلة نظام التشغيل من اسم label معتمد (`ubuntu-24.04` → `ubuntu`). */
 function osFamily(label) {
   return label.split('-')[0];
+}
+
+/**
+ * labels القائمة الواحدة لازم يستوفيها runner hosted واحد: نظام تشغيل واحد وimage واحد.
+ *
+ * @param {object} context الملف وسطوره
+ * @param {string[]} tokens labels معتمدة (اتفحصت قبل كده)
+ * @param {number} lineIndex سطر الملاحظة
+ * @returns {object[]} الملاحظات
+ */
+function checkLabelCompatibility(context, tokens, lineIndex) {
+  const { filename, lines } = context;
+  const where = `${filename}:${lines[lineIndex].line}`;
+  if (new Set(tokens.map(osFamily)).size > 1) {
+    return [
+      finding(
+        context,
+        lineIndex,
+        `${where} combines runner labels of different operating systems, which no GitHub-hosted runner satisfies`,
+      ),
+    ];
+  }
+  if (new Set(tokens.map((token) => SUPPORTED_RUNNER_IMAGES.get(token))).size > 1) {
+    return [
+      finding(
+        context,
+        lineIndex,
+        `${where} combines runner labels of different hosted image versions, which no GitHub-hosted runner satisfies`,
+      ),
+    ];
+  }
+  return [];
 }
 
 /**

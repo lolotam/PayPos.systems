@@ -202,11 +202,11 @@ export function splitKey(text) {
 }
 
 /**
- * سطر بيبدأ بعنصر قائمة (`- `)؟ عناصر القوائم من غير مسافة بعد الشرطة مش عناصر YAML.
+ * عنصر القائمة بيبدأ بشرطة بعدها مسافة أو Tab، والشرطة لوحدها عنصر فاضي.
  *
  * @param {string} text نص السطر بعد إزالة التعليق ومقلّم
  * @returns {boolean}
  */
 export function isSequenceItem(text) {
-  return text === '-' || text.startsWith('- ');
+  return /^-(?:[ \t]|$)/.test(text);
 }
