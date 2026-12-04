@@ -86,6 +86,17 @@ describe('block scalar headers with tab separators and standalone headers (#1434
     );
   });
 
+  it('accepts scalar separators after a dash and properties on the owner line', () => {
+    for (const header of [
+      ['      -\t|'],
+      ['      - run: &script', '          |'],
+      ['      - run: !!str', '          >-'],
+      ['      - &script', '        |2'],
+    ]) {
+      assert.deepEqual(scan(...stepsJob(...header, '            \tok')), [], header.join('\n'));
+    }
+  });
+
   it('keeps structural tab validation around a standalone header', () => {
     const cases = [
       // السطر السابق مش مفتاح فاضي: الرأس اللي لوحده مش صاحبه.

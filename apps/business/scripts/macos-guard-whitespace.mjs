@@ -11,13 +11,14 @@ import { indentOf, stripYamlComment } from './macos-guard-yaml.mjs';
  * 5 و7 chomping، 6 رقم الإزاحة.
  */
 const BLOCK_HEADER =
-  /^( *)((?:- +)*)(?:("[^"]*"|'[^']*'|[^\s:'"#&*!|>%@`?-][^:]*?)[ \t]*:[ \t]+)?(?:(?:&\S+|!\S*)[ \t]+)*([|>])([+-]?)([1-9]?)([+-]?)[ \t]*$/;
+  /^( *)((?:- +)*(?:- *\t[ \t]*)?)(?:("[^"]*"|'[^']*'|[^\s:'"#&*!|>%@`?-][^:]*?)[ \t]*:[ \t]+)?(?:(?:&\S+|!\S*)[ \t]+)*([|>])([+-]?)([1-9]?)([+-]?)[ \t]*$/;
 
 /** مفتاح قيمته فاضية على سطره (`key:` أو `- key:`): صاحب block scalar على سطر تاني. */
-const EMPTY_KEY_LINE = /^( *)((?:- +)*)(?:"[^"]*"|'[^']*'|[^\s:'"#&*!|>%@`?-][^:]*?)[ \t]*:[ \t]*$/;
+const EMPTY_KEY_LINE =
+  /^( *)((?:- +)*)(?:"[^"]*"|'[^']*'|[^\s:'"#&*!|>%@`?-][^:]*?)[ \t]*:(?:[ \t]+(?:&\S+|!\S+))*$/;
 
 /** عنصر قائمة فاضي (`-` أو `- -`): صاحب block scalar على سطر تاني. */
-const EMPTY_ITEM_LINE = /^( *)((?:- +)*)-[ \t]*$/;
+const EMPTY_ITEM_LINE = /^( *)((?:- +)*)-(?:[ \t]+(?:&\S+|!\S+))*$/;
 
 /**
  * مسافة صاحب block scalar لما رأسه بيجي لوحده على سطر بعده: السطر السابق مفتاح قيمته فاضية
@@ -49,6 +50,7 @@ function parseBlockHeader(raw, previous) {
   const match = BLOCK_HEADER.exec(stripYamlComment(raw).trimEnd());
   if (match === null) return null;
   const [, spaces, dashes, key, , chompBefore, digit, chompAfter] = match;
+  if (key !== undefined && dashes.includes('\t')) return null;
   if (chompBefore !== '' && chompAfter !== '') return null;
   const explicit = digit === '' ? null : Number(digit);
   if (key === undefined && dashes === '') {
