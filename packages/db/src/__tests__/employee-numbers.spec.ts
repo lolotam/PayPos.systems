@@ -9,7 +9,6 @@ import { createTestDatabase, type TestDatabase } from '../../test/test-database.
 import { createDatabase, type Database } from '../client.ts';
 import { sanitizedStepError } from '../data-steps/index.ts';
 import {
-  assignEmployeeNumbers,
   EmployeeNumbersBatchAbandonedError,
   EmployeeNumbersExhaustedError,
   EmployeeNumbersRoleRefusedError,
@@ -26,6 +25,7 @@ import {
   runBoundedRefusal,
   sequenceCounter,
   suspendEmployeeNumberContract,
+  trackedAssignEmployeeNumbers as assignEmployeeNumbers,
 } from './employee-numbers.harness.ts';
 import {
   dropFollowingTenant,

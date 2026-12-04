@@ -24,12 +24,21 @@ import {
   clampStaffMonthsBack,
   StaffMonthsBackRoleRefusedError,
 } from './staff-months-back.ts';
+import {
+  backfillServiceSessionRatingRequestDays,
+  ServiceSessionRatingRequestDaysRoleRefusedError,
+} from './service-session-rating-request-days.ts';
 
 export {
   clampStaffMonthsBack,
   StaffMonthsBackRoleRefusedError,
   type StaffMonthsBackResult,
 } from './staff-months-back.ts';
+export {
+  backfillServiceSessionRatingRequestDays,
+  ServiceSessionRatingRequestDaysRoleRefusedError,
+  type ServiceSessionRatingRequestDaysResult,
+} from './service-session-rating-request-days.ts';
 
 // قاعدة لمؤلفي خطوات البيانات (ADR-0038 + ADR-0054 §5): اتصال المالك لغرضه الوحيد فقط — فحص
 // الدور وقراءة companies.id؛ كل قراءة tenant وكل كتابة تعيش داخل withTenant على الكائن الضيق
@@ -65,7 +74,8 @@ export function sanitizedStepError(step: string, error: unknown): Error {
     error instanceof EmployeeNumbersExhaustedError ||
     error instanceof EmployeeNumbersBatchAbandonedError ||
     error instanceof StatementAlertRolesRoleRefusedError ||
-    error instanceof StaffMonthsBackRoleRefusedError
+    error instanceof StaffMonthsBackRoleRefusedError ||
+    error instanceof ServiceSessionRatingRequestDaysRoleRefusedError
   )
     return error;
   const codeOf = (value: unknown): unknown =>
@@ -172,6 +182,22 @@ export const REVIEWED_DATA_STEPS: Readonly<Record<string, DataStepEntry>> = {
         );
       } catch (error) {
         throw sanitizedStepError('staff-months-back', error);
+      } finally {
+        await app.close();
+      }
+    },
+  },
+  'service-session-rating-request-days': {
+    coverage: 'NONE',
+    run: async (owner, app) => {
+      try {
+        const { companies, read, assigned, unresolved } =
+          await backfillServiceSessionRatingRequestDays(owner, app);
+        console.log(
+          `[data-step:service-session-rating-request-days] companies=${companies} read=${read} assigned=${assigned} unresolvedNoProof=${unresolved.NO_COVERAGE_PROOF} unresolvedAmbiguous=${unresolved.PREVIOUS_DAY_AMBIGUOUS}`,
+        );
+      } catch (error) {
+        throw sanitizedStepError('service-session-rating-request-days', error);
       } finally {
         await app.close();
       }

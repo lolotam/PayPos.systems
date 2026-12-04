@@ -22,6 +22,8 @@ export interface SessionOptions {
   businessDate?: string;
   company?: string;
   performers?: PerformerInput[];
+  /** true تُسقط الزيارة في كوكورت ما قبل القطع؛ الافتراضي زيارة بعد القطع. */
+  preCutover?: boolean;
 }
 
 /** منفذ واحد في بند: حصته بال-basis points، ومجموع الحصة لازم يبقى عشرة آلاف. */
@@ -129,7 +131,8 @@ async function createSession(
     await tx`INSERT INTO service_sessions SELECT (jsonb_populate_record(NULL::service_sessions,
       to_jsonb(s)||jsonb_build_object('id',${sessionId}::text,'occurred_at',${occurredAt}::timestamptz,
         'recorded_at',${recordedAt}::timestamptz,'business_id',${businessId}::text,'branch_id',${branchId}::text,
-        'customer_id',${customerId}::text,'business_date',${businessDate}::date))).* FROM service_sessions s
+        'customer_id',${customerId}::text,'business_date',${businessDate}::date,
+        'rating_pre_cutover',${options.preCutover === true}::boolean))).* FROM service_sessions s
       WHERE s.company_id=${company} AND s.id=${ORDER_IDS.session}`;
     await tx`INSERT INTO service_lines SELECT (jsonb_populate_record(NULL::service_lines,
       to_jsonb(l)||jsonb_build_object('id',${lineId}::text,'session_id',${sessionId}::text,

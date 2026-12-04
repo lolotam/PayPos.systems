@@ -14,16 +14,23 @@ import {
 import type { TenantOptions, Tx } from '../with-tenant.ts';
 
 import {
-  assertNoLiveBackfill,
+  awaitNoLiveBackfill,
   drainBackfill,
+  takeGate,
   terminateAppBackends,
+  trackBackfill,
+  TransactionGate,
   within,
 } from './employee-numbers.waits.ts';
 
 export {
+  awaitNoLiveBackfill,
   deferred,
   drainBackfill,
+  SETTLE_AFTER_STOP_MS,
+  STOP_TIMEOUT_MS,
   terminateAppBackends,
+  trackBackfill,
   WAIT_TIMEOUT_MS,
   within,
 } from './employee-numbers.waits.ts';
@@ -118,7 +125,7 @@ async function restoreEmployeeNumberContract(owner: postgres.Sql): Promise<void>
  * @param owner اتصال المالك
  */
 export async function resetEmployeeNumberFixture(owner: postgres.Sql): Promise<void> {
-  assertNoLiveBackfill();
+  await awaitNoLiveBackfill();
   await owner`DELETE FROM employee_number_sequences`;
   await owner`DELETE FROM attendance_states`;
   await owner`DELETE FROM employees`;
@@ -133,6 +140,19 @@ export interface EmployeeNumbersHarness {
 }
 
 /**
+ * نسخة متتبَّعة من assignEmployeeNumbers للنداءات المباشرة في الاختبارات: لو اختبار عدّى مهلته
+ * والـ backfill لسه شغّال، إعادة ضبط الـ fixture في الاختبار اللي بعده بتستناه بدل ما تمسح بياناته.
+ *
+ * @param args نفس معاملات assignEmployeeNumbers
+ * @returns نفس نتيجة assignEmployeeNumbers أو رفضها
+ */
+export function trackedAssignEmployeeNumbers(
+  ...args: Parameters<typeof assignEmployeeNumbers>
+): ReturnType<typeof assignEmployeeNumbers> {
+  return trackBackfill(assignEmployeeNumbers(...args));
+}
+
+/**
  * نتيجة الـ backfill كوعد مش بيترفض أبداً: الخطأ بيتلمّ في النتيجة بدل ما يطلع استثناء.
  * @param run الـ backfill المراد تشغيله
  * @param gated الواجهة المقيَّدة بالبوابة
@@ -142,9 +162,11 @@ export function settledBackfill(
   run: (gated: DataStepApp) => Promise<EmployeeNumbersCounts>,
   gated: DataStepApp,
 ): Promise<{ ok: true; counts: EmployeeNumbersCounts } | { ok: false; error: unknown }> {
-  return run(gated).then(
-    (counts) => ({ ok: true as const, counts }),
-    (error: unknown) => ({ ok: false as const, error }),
+  return trackBackfill(
+    run(gated).then(
+      (counts) => ({ ok: true as const, counts }),
+      (error: unknown) => ({ ok: false as const, error }),
+    ),
   );
 }
 
@@ -216,72 +238,7 @@ export async function waitForBlockedBackend(
   throw new Error(`the backfill never blocked on a lock: ${JSON.stringify(waiting)}`);
 }
 
-/**
- * بوابة تفتح معاملة واحدة في كل مرة: الـ backfill بيستنى التصريح، والـ harness بيفتح البوابة بعد ما
- * يتبني حالته، فالمزامنة مضمونة بالأقفال مش بانتظار زمني.
- */
-export class TransactionGate {
-  private readonly waiting: Array<() => void> = [];
-  private readonly taken: Array<() => void> = [];
-  private open: () => void = () => {};
-  private signalled: Promise<void> = new Promise<void>((resolve) => {
-    this.open = resolve;
-  });
-  private released = false;
-
-  /** يسجّل طلب معاملة من الـ backfill ويفتح التصريح ليه. */
-  request(): Promise<void> {
-    if (this.released) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      this.waiting.push(resolve);
-      this.open();
-    });
-  }
-
-  /** ينتظر الطلب القادم من الـ backfill ويرجّع دالة تصديره. */
-  async take(): Promise<() => void> {
-    for (;;) {
-      const open = this.waiting.shift();
-      if (open !== undefined) {
-        this.taken.push(open);
-        return open;
-      }
-      this.signalled = new Promise<void>((resolve) => {
-        this.open = resolve;
-      });
-      if (this.waiting.length > 0) continue;
-      await this.signalled;
-    }
-  }
-
-  /** يفتح البوابة للكل: التصاريح المأخوذة لازم ترجع حتى لو التجهيز فشل، والجولات الباقية ما تنتظرش. */
-  release(): void {
-    this.released = true;
-    for (const resolve of [...this.taken.splice(0), ...this.waiting.splice(0)]) resolve();
-  }
-}
-
-/**
- * ياخد تصريح الجولة الجاية من البوابة بمهلة: لو الـ backfill خلص أو رفض قبل الجولة، ما فيش تصريح
- * هيجيلنا، فبنخرج بدل ما نستنى.
- *
- * @param gate بوابة المعاملات
- * @param settled نتيجة الـ backfill (مش بترفض أبداً)
- * @param what اسم الجولة، للرسالة
- * @returns دالة تصدير التصريح
- */
-export async function takeGate(
-  gate: TransactionGate,
-  settled: ReturnType<typeof settledBackfill>,
-  what: string,
-): Promise<() => void> {
-  const stopped = settled.then((result) => {
-    if (!result.ok) throw result.error;
-  });
-  const open = await within(Promise.race([gate.take(), stopped]), what);
-  if (open === undefined) throw new Error(`the backfill stopped before ${what}`);
-  return open;
-}
+export { TransactionGate, takeGate } from './employee-numbers.waits.ts';
 
 /**
  * يشغّل الـ backfill أمام قفل محتجَز: المعاملة المحتجَزة بتمسك القفل الأول، والبوابة بتتفتح في كل
@@ -323,9 +280,11 @@ export async function runAgainstHeldLock(
   try {
     await within(hasLock, 'the held lock');
     const pidRow = await appBackendPid(app);
-    const settled = run().then(
-      (value) => ({ ok: true as const, value }),
-      (error: unknown) => ({ ok: false as const, error }),
+    const settled = trackBackfill(
+      run().then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
     );
     try {
       await waitForBlockedBackend(owner, pidRow);
@@ -340,7 +299,7 @@ export async function runAgainstHeldLock(
       } finally {
         // لو الـ backfill فضل شغّال حتى بعد إيقافه، خطأ التصريف بيغلب الخطأ الأصلي عن قصد:
         // الاختبار اللي بعده لازم ما يبدأش على fixture لسه backfill حي بيعدّل فيه.
-        await drainBackfill(settled, () => terminateAppBackends(owner));
+        await drainBackfill(settled, () => terminateAppBackends(testDb.ownerUrl));
       }
     }
   } finally {
@@ -499,7 +458,7 @@ export async function runAgainstDisplacingWriter(
   } finally {
     gate.release();
     try {
-      await drainBackfill(settled, () => terminateAppBackends(owner));
+      await drainBackfill(settled, () => terminateAppBackends(testDb.ownerUrl));
     } finally {
       await closeWithTimeout(locker, 'the locker');
     }

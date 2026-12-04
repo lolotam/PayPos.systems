@@ -1,4 +1,7 @@
-import type { ActiveLine } from '../domain/sessions-of-day.ts';
+import type {
+  ActiveLine,
+  AssignedRequestDayResult,
+} from '../domain/sessions-of-day.ts';
 
 /** نطاق مجمد يمنع اختلاط كتابات حية جديدة بصفحات الـ bootstrap. */
 export interface BootstrapRange {
@@ -14,6 +17,16 @@ export interface BootstrapSession {
   readonly customerId: string;
   readonly branchId: string;
   readonly occurredAt: Date;
+  readonly recordedAt?: Date | undefined;
+  readonly requestDay?: string | null;
+}
+
+/** حالة يوم طلب التقييم المحفوظ على الزيارة: يومها إن ثبت، وكونها من كوكورت ما قبل القطع. */
+export interface SessionRequestDayState {
+  /** يوم الطلب المحفوظ على الزيارة أو null قبل تثبيته. */
+  readonly requestDay: string | null;
+  /** true عندما تكون الزيارة من الكوكورت الذي سبق القطع فلا يُشتق لها يوم بعدها. */
+  readonly preCutover: boolean;
 }
 
 /** حالة الزيارات الموجودة في orders، وتصل بحقن callback حتى لا يستوردها customers. */
@@ -37,6 +50,57 @@ export interface DaySessionsPort<Transaction = unknown> {
     fromInstant: Date,
     toInstant: Date,
   ): Promise<readonly ActiveLine[]>;
+  /**
+   * يقرأ حالة يوم طلب التقييم المحفوظ للزيارة: يومها إن ثبت، وكونها من كوكورت ما قبل القطع.
+   *
+   * @param tx معاملة المستأجر
+   * @param companyId الشركة المالكة للزيارة
+   * @param businessId النشاط المطلوب
+   * @param sessionId معرّف الزيارة
+   * @returns حالة الزيارة المحفوظة أو null عند غياب الزيارة
+   */
+  readRequestDayState?(
+    tx: Transaction,
+    companyId: string,
+    businessId: string,
+    sessionId: string,
+  ): Promise<SessionRequestDayState | null>;
+  /**
+   * يقرأ لحظة تسجيل الزيارة الأصلية من سجل الزيارات لتفادي الاعتماد على وقت تعديل أو إضافة لاحقة للبنود.
+   *
+   * @param tx معاملة المستأجر
+   * @param companyId الشركة المالكة للزيارة
+   * @param businessId النشاط المطلوب
+   * @param sessionId معرّف الزيارة
+   * @returns لحظة تسجيل الزيارة الأصلية أو null عند عدم العثور على الزيارة
+   */
+  readRecordedAt?(
+    tx: Transaction,
+    companyId: string,
+    businessId: string,
+    sessionId: string,
+  ): Promise<Date | null>;
+  /**
+   * يحفظ يوم طلب التقييم للزيارة أول مرة مع حد التسجيل الموثوق لفرعها، في كتابة واحدة ذرّية،
+   * ويُعيد القيم المحفوظة فعلاً عند الاستدعاءات اللاحقة.
+   *
+   * @param tx معاملة المستأجر
+   * @param companyId الشركة المالكة للزيارة
+   * @param businessId النشاط المطلوب
+   * @param sessionId معرّف الزيارة
+   * @param requestDay يوم الطلب المحسوب لأول مرة بصيغة YYYY-MM-DD
+   * @param recordedCutoff حد التسجيل الموثوق لفرع الزيارة أو null بلا إغلاق معروف
+   * @returns القيم المحفوظة على الزيارة، أو `PRE_CUTOVER_UNRESOLVED` إن كانت الزيارة من كوكورت
+   *   ما قبل القطع بلا يوم مثبَّت فلا يُكتب لها يوم
+   */
+  assignRequestDay?(
+    tx: Transaction,
+    companyId: string,
+    businessId: string,
+    sessionId: string,
+    requestDay: string,
+    recordedCutoff: Date | null,
+  ): Promise<AssignedRequestDayResult>;
   /**
    * يرجع صفحة keyset من كل زيارات النطاق المجمد؛ الجدولة تفحص البنود النشطة عشان الإلغاء ما يغيّرش عدّ التغطية.
    *

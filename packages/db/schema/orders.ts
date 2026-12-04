@@ -18,6 +18,15 @@ export const serviceSessions = pgTable('service_sessions', {
   // الاسم والهاتف المقنّع لقطة عرض آمنة؛ لا نحتاج قراءة سياق العملاء لبناء زيارة محفوظة.
   customerName: text('customer_name').notNull(), customerPhoneMasked: text('customer_phone_masked').notNull(),
   occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(), businessDate: date('business_date').notNull(),
+  // يوم طلب التقييم يُحفظ مرة واحدة عند أول حساب حتى لا يغيّر تعديل ساعات العمل الليلية يوم زيارة قائمة.
+  ratingRequestDay: date('rating_request_day', { mode: 'string' }),
+  // حد التسجيل الموثوق لفرع الزيارة وقت تثبيت يوم الطلب: يُثبَّت مع اليوم ولا يتغير بعده، فلا يبقى
+  // تجديد ساعات فرع الطلب سنداً لأهلية زيارة فرع آخر.
+  ratingRecordedCutoff: timestamp('rating_recorded_cutoff', { withTimezone: true }),
+  // كوكورت ما قبل القطع: true لكل زيارة كانت موجودة وقت ترحيل 0273، وfalse لكل زيارة بعدها.
+  // الزيارة القديمة بلا يوم مثبَّت تبقى بلا يوم ولا طلب تقييم، فلا يُشتق لها يوم من المواعيد
+  // الحالية، والعلامة نفسها لا تتغير.
+  ratingPreCutover: boolean('rating_pre_cutover').notNull().default(false),
   // تاريخ المحاسبة ثابت حتى لو تغيّرت منطقة النشاط لاحقاً.
   businessTimezone: text('business_timezone').notNull(), createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
